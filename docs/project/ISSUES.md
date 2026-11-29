@@ -18,15 +18,21 @@ that revision.
 
 ## Bugs
 
-### ISS-001 · config, system · critical · open
-**Device does not boot when config is missing or invalid.** `data/tag_config.json` is 0
-bytes, so `deserializeJson` fails, `config_init` fails and `setup()` returns before Wi-Fi or
-the web server start (`src/main.cpp:200`). No hotspot, no portal: USB is the only recovery.
-Any corrupt or invalid config file has the same effect.
+### ISS-001 · config, system, web · critical · fixed (`fix/iss-001-safe-boot`)
+**Device does not boot when config is missing or invalid.** A missing or corrupt config file
+made `config_init` fail and `setup()` return before Wi-Fi or the web server started
+(`src/main.cpp:200`): no hotspot, no portal, USB the only recovery. (Correction: the original
+review said `data/tag_config.json` is 0 bytes; it has always been `[]`, a valid array. It was
+kept as `[]`; `tags.json` stays the example file.)
 Done when: missing, empty, corrupt or schema-invalid config files fall back to safe defaults
 (invalid tags skipped), the setup hotspot and portal always come up, and the fault is
 visible in `/api/system`. Host tests cover each bad-file case. The shipped
-`data/tag_config.json` is a valid array (move or merge `tags.json`).
+`data/tag_config.json` is a valid array.
+Verified: host tests (`test_config_parse`, `test_system_boot`, `test_system_boot_table`,
+`test_web_status`), firmware build, per-step and end-to-end reviews. **Not verified on
+hardware** yet (`hardware-test` checklist test 2). Known limits: a corrupt LittleFS partition
+(ISS-029); recovery login is `admin`/`admin` when `system_config.json` is unreadable
+(documented in README; see Q-007).
 
 ### ISS-002 · config, web · critical · open
 **Config writes are not atomic or validated.** `POST /api/config` and `/api/upload-tags`
@@ -37,11 +43,14 @@ Done when: write `.tmp` → validate → rename, keep `.bak` of the last good fi
 invalid content with 400 and do not reboot, report upload failures.
 
 ### ISS-003 · config · high · open
-**No validation of tag and system config content.** Accepted today: duplicate `tagId` or
-`topic`, unknown `dataType` (becomes 0), `quantity` not matching the data type, missing
-`modbus` block (slaveId 0 = broadcast), unknown enum strings silently defaulted, out-of-range
-numbers.
-Done when: a host-tested validator rejects/skips each case with a logged reason.
+**Incomplete validation of tag and system config content.** Done by ISS-001: invalid/missing/
+duplicate `tagId`, unknown `dataType`, `quantity` mismatch, missing `modbus` block, slaveId
+outside 1..247, invalid address/functionCode, empty topic, out-of-range numbers, over-long
+strings. Still open: duplicate `topic`; function code vs `access` (e.g. a write FC on a
+READ_ONLY tag); missing system fields are filled with defaults without a fault, so a
+truncated file or `{}` reports `config.ok=true` (record at least wifi.ssid, mqtt.broker and
+portal credentials as faults); empty portal username/password is accepted (see ISS-030).
+Done when: a host-tested validator rejects/skips each remaining case with a logged reason.
 
 ### ISS-004 · config · low · open
 `tag_find_by_id(uint16_t)` while `tagId` is `uint32_t` (`include/tag_registry.h`): IDs above
@@ -177,6 +186,41 @@ module: done in the main session.
 ### ISS-028 · acquisition · low · open
 `changed` flag in `tag_runtime` is set on every read and never used (no report-by-exception;
 see FEAT-004).
+
+### ISS-029 · config, web · high · open
+**Corrupt filesystem is silently reformatted and the portal page is lost.**
+`LittleFS.begin(true)` (`src/config_service.cpp`) formats the partition when mount fails. The
+device then reports "file missing" instead of a filesystem fault, and `GET /` returns 404
+because `index.html` was erased; only `/api/system` remains. Found in the ISS-001 review.
+Done when: mount without auto-format, format explicitly and record a file-level fault
+("LittleFS formatted"); the web server serves a minimal built-in page at `/` when
+`index.html` is missing (status link, plain config form).
+
+### ISS-030 · config, web · high · open
+**Empty portal credentials disable authentication.** `"portal":{"password":""}` is accepted,
+and PsychicHttp's AuthenticationMiddleware skips auth when username or password is empty:
+the whole portal, including `GET /api/config` with Wi-Fi/MQTT passwords, is open on the
+hotspot. Done when: empty credentials are rejected (default + fault) in config parsing and
+`web_server_init` refuses them.
+
+### ISS-031 · modbus, acquisition · low · open
+If `modbus init` fails at boot, acquisition still runs and every scan logs 2–3 ERROR lines per
+Modbus tag forever (`modbus_read_request` "Invalid state" + dispatcher errors): a hot-path
+log flood (USB-CDC can block, ISS-024). Done when: the not-initialised state is logged once,
+or Modbus tags are skipped while Modbus is not initialised.
+
+### ISS-032 · network · low · open
+`wifi_init` returns early on SoftAP or queue failure without cleaning up the timer/queue or
+setting a state that allows a retry (`src/wifi_service.cpp`). No crash (wifi start is then
+skipped by the boot table), but no recovery either.
+
+### ISS-033 · web · medium · open
+Portal hygiene found in the ISS-001 web step: `showToast` puts its message into `innerHTML`
+(`portal/src/components/toast.js:12`), unsafe if ever given device text; the dashboard only
+logs a failed `/api/system` fetch to the console instead of showing a toast. The static
+`/api/system` response buffer in `src/web_server.cpp` assumes PsychicHttp runs handlers on
+one task: add `#ifdef ENABLE_ASYNC #error ...` or a mutex. `src/main.cpp:142` still has an
+outdated comment "web_server_init does not check".
 
 ---
 

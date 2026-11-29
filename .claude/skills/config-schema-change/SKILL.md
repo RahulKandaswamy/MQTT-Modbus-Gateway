@@ -13,9 +13,11 @@ A firmware that cannot read the config already on a device bricks that device re
 | Piece | File |
 |---|---|
 | Default system config shipped in the FS image | `data/system_config.json` |
-| Default tag list shipped in the FS image | `data/tag_config.json` (currently 0 bytes: a known boot blocker) |
+| Default tag list shipped in the FS image | `data/tag_config.json` (`[]`, no tags) |
 | Example tag list | `tags.json` |
-| Parsing + defaults (`doc["x"] \| default`) | `src/config_service.cpp` |
+| Parsing, defaults, validation (host-tested) | `src/config_parse.cpp`, `include/config_parse.h`, tests in `test/test_config_parse/` |
+| File reading, size limits, LittleFS, registry hand-over | `src/config_service.cpp` |
+| Fault reporting to users | `config_get_status()` → `/api/system` `config` object (`src/web_status.cpp`) |
 | Structs the services consume | `include/*_service.h`, `include/tag_registry.h`, `include/tag_types.h` |
 | Portal forms | `portal/src/pages/*.js`, `portal/src/main.js` (load/save) |
 | Save endpoint | `POST /api/config`, `POST /api/upload-tags` in `src/web_server.cpp` |
@@ -28,7 +30,7 @@ only its part; list the other parts in its report so they can be done in the sam
 
 1. **Classify** (`docs/VERSIONING.md`): new optional field with a safe default = feature;
    rename/remove/change meaning or unit = breaking.
-2. **Default**: every field has a default in `config_service.cpp` that is safe on real
+2. **Default**: every field has a default in `config_system_defaults()` (`config_parse.cpp`) that is safe on real
    hardware (no output switched on, conservative timeouts, no broadcast slave ID).
 3. **Validate** after parsing: type, range, string length, enum spelling, cross-field rules
    (tag `quantity` matches `dataType`, unique `tagId`, unique `topic`, slave 1..247,
