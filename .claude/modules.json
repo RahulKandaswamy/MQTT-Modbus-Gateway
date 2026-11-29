@@ -1,0 +1,91 @@
+{
+  "$comment": "Source of truth for module ownership. Every file in src/ and include/ must belong to exactly one module (check: node scripts/check_scope.mjs --verify). Globs: * = within one path segment, ** = any depth.",
+  "shared": {
+    "description": "Files any module may change, within the rules in the module-dev agent.",
+    "paths": [
+      "platformio.ini",
+      "test/fakes/**",
+      "test/README"
+    ]
+  },
+  "modules": {
+    "modbus": {
+      "description": "Modbus RTU client, register codec, request dispatcher",
+      "skills": ["modbus-reference"],
+      "paths": [
+        "src/modbus_service.cpp", "include/modbus_service.h",
+        "src/modbus_codec.cpp", "include/modbus_codec.h",
+        "src/protocol_dispatcher.cpp", "include/protocol_dispatcher.h",
+        "src/modbus_*.cpp", "include/modbus_*.h",
+        "test/test_modbus*/**", "test/test_protocol_dispatcher*/**"
+      ],
+      "tests": ["test_modbus*", "test_protocol_dispatcher*"]
+    },
+    "mqtt": {
+      "description": "MQTT client, telemetry publisher, command subscriber",
+      "skills": ["mqtt-contract"],
+      "paths": [
+        "src/mqtt_*.cpp", "include/mqtt_*.h",
+        "src/publisher*.cpp", "include/publisher*.h",
+        "src/subscriber*.cpp", "include/subscriber*.h",
+        "test/test_mqtt*/**", "test/test_publisher*/**", "test/test_subscriber*/**"
+      ],
+      "tests": ["test_mqtt*", "test_publisher*", "test_subscriber*"]
+    },
+    "network": {
+      "description": "Wi-Fi STA/AP state machine, HTTP client (downloads, OTA fetch)",
+      "skills": [],
+      "paths": [
+        "src/wifi_*.cpp", "include/wifi_*.h",
+        "src/http_client*.cpp", "include/http_client*.h",
+        "test/test_wifi*/**", "test/test_network*/**", "test/test_http_client*/**"
+      ],
+      "tests": ["test_wifi*", "test_network*", "test_http_client*"]
+    },
+    "config": {
+      "description": "Config loading/validation, tag registry, tag data types, default config files",
+      "skills": ["config-schema-change"],
+      "paths": [
+        "src/config_*.cpp", "include/config_*.h",
+        "src/tag_registry*.cpp", "include/tag_registry*.h",
+        "include/tag_types.h",
+        "data/system_config.json", "data/tag_config.json", "tags.json",
+        "test/test_config*/**", "test/test_tag_registry*/**"
+      ],
+      "tests": ["test_config*", "test_tag_registry*"]
+    },
+    "acquisition": {
+      "description": "Cyclic tag scanning and the shared tag runtime store",
+      "skills": ["modbus-reference"],
+      "paths": [
+        "src/acquisition*.cpp", "include/acquisition*.h",
+        "src/tag_runtime*.cpp", "include/tag_runtime*.h",
+        "test/test_acquisition*/**", "test/test_tag_runtime*/**"
+      ],
+      "tests": ["test_acquisition*", "test_tag_runtime*"]
+    },
+    "web": {
+      "description": "HTTP server / REST API and the web portal",
+      "skills": ["portal-change"],
+      "paths": [
+        "src/web_*.cpp", "include/web_*.h",
+        "portal/**", "data/index.html",
+        "test/test_web*/**"
+      ],
+      "tests": ["test_web*"]
+    },
+    "system": {
+      "description": "Boot sequence, logger, event bus, system tags, alerts, error codes",
+      "skills": [],
+      "paths": [
+        "src/main.cpp",
+        "src/logger*.cpp", "include/logger*.h",
+        "src/event_*.cpp", "include/event_*.h",
+        "src/system_*.cpp", "include/system_*.h",
+        "src/alert_*.cpp", "include/alert_*.h",
+        "test/test_system*/**", "test/test_logger*/**", "test/test_event*/**", "test/test_alert*/**"
+      ],
+      "tests": ["test_system*", "test_logger*", "test_event*", "test_alert*"]
+    }
+  }
+}
