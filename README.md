@@ -22,6 +22,7 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 | MCU board | Waveshare ESP32-S3R8 (16 MB flash, 8 MB octal PSRAM) |
 | Modbus RS485 | `Serial1`, RX/TX pins from config (default RX 18, TX 17), DE/RE on GPIO 21 |
 | Setup hotspot | SSID `Xpredict_Gateway`, portal at http://192.168.4.1 |
+| Portal login | from `portal` in `system_config.json` (shipped: `admin` / `change-me`). If that file is missing or unreadable, the built-in recovery login `admin` / `admin` applies. Change both before deployment. |
 
 ## Repository layout
 
@@ -93,6 +94,39 @@ and portal credentials. `data/tag_config.json` is the tag list. Each tag looks l
 Supported values: `topicType` PUBLISH | SUBSCRIBE; `access` READ_ONLY | WRITE_ONLY | READ_WRITE;
 `dataType` TAG_BOOL | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_INT32 | TAG_FLOAT32 | TAG_STRING;
 `wordOrder` WORD_ABCD | WORD_CDAB (BADC/DCBA are parsed but not yet decoded correctly).
+
+### Tag rules
+
+A tag is loaded only if it is valid; otherwise it is skipped and the reason is reported
+(see below). Required: `tagId` (unique integer, 0..4294967295), `dataType`, a non-empty
+`topic`, and for `source` MODBUS a `modbus` object with `slaveId` 1..247 (default 1),
+`address` 0..65535 and `functionCode` 0..255. `quantity` defaults from the data type
+(1 for BOOL/UINT16/INT16/STRING, 2 for UINT32/INT32/FLOAT32); an explicit value must match
+the type. Unknown `topicType`, `access`, `source` or `wordOrder` values fall back to the
+defaults above and are reported.
+
+### When configuration is missing or invalid
+
+The gateway always boots to the setup hotspot and portal. A missing, empty, corrupt or
+oversized `system_config.json` means built-in defaults are used (including the recovery
+portal login above); single invalid fields fall back to their default. A problem with
+`tag_config.json` means 0 tags or skipped tags. Field services (Modbus, MQTT, ...) that fail
+to start are recorded and do not stop the portal.
+
+Every such problem is listed in `GET /api/system` and shown as a banner on the portal
+dashboard:
+
+```json
+"config": { "ok": false, "fsMounted": true, "system": "file", "tags": "file",
+            "tagsLoaded": 11, "tagsSkipped": 1, "faultTotal": 1,
+            "faults": ["tag[3]: unknown dataType, skipped"] },
+"boot":   { "complete": true, "degraded": false, "recoveryFailed": false,
+            "faultTotal": 0, "faults": [] }
+```
+
+`boot.faults` entries are `{ "step", "status", "error", "skipped" }`. Known limit: if the
+LittleFS partition itself is corrupt it is reformatted at boot, which also erases the portal
+page (ISS-029).
 
 ## Dependencies
 

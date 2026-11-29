@@ -10,6 +10,9 @@ let refreshTimer = null;
 
 export function render() {
   return `
+    <!-- ── Config / boot faults (filled by updateFaultBanner) ── -->
+    <div class="fault-banner" id="fault-banner" role="alert" hidden></div>
+
     <!-- ── System Overview ── -->
     <div class="dashboard-section">
       <div class="dashboard-section-header">
@@ -126,6 +129,8 @@ async function fetchSystemInfo() {
   try {
     const info = await getSystemInfo();
 
+    updateFaultBanner(info);
+
     // ── System Overview ──
     const fwEl = document.getElementById('kpi-fw');
     if (fwEl && info.fwVersion) fwEl.textContent = `v${info.fwVersion}`;
@@ -208,6 +213,59 @@ async function fetchSystemInfo() {
 
   } catch (e) {
     console.error('Failed to fetch system info', e);
+  }
+}
+
+// Warning banner for config load faults and failed boot steps.
+// Device text is only ever set with textContent. Hidden when everything is OK
+// or when the firmware does not send `config` / `boot` (older versions).
+function updateFaultBanner(info) {
+  const el = document.getElementById('fault-banner');
+  if (!el) return;
+  const cfg = info && info.config && typeof info.config === 'object' ? info.config : null;
+  const boot = info && info.boot && typeof info.boot === 'object' ? info.boot : null;
+  const cfgBad = !!cfg && cfg.ok === false;
+  const bootBad = !!boot && boot.degraded === true;
+
+  el.replaceChildren();
+  el.hidden = !(cfgBad || bootBad);
+  if (el.hidden) return;
+
+  const add = (parent, tag, text) => {
+    const n = document.createElement(tag);
+    n.textContent = text;
+    parent.appendChild(n);
+    return n;
+  };
+  const addList = (items, total) => {
+    const ul = add(el, 'ul', '');
+    items.forEach((t) => add(ul, 'li', t));
+    if (total > items.length) add(ul, 'li', `... and ${total - items.length} more`);
+  };
+
+  if (cfgBad) {
+    add(el, 'strong', 'Configuration problems');
+    const skipped = Number(cfg.tagsSkipped) || 0;
+    const total = Number(cfg.faultTotal) || 0;
+    // Every fault that is not a skipped tag means a default replaced a value.
+    if (cfg.system === 'defaults' || cfg.tags === 'defaults' || total > skipped || skipped === 0) {
+      add(el, 'p', 'Defaults are in use: check the configuration pages');
+    }
+    if (skipped > 0) add(el, 'p', 'Some tags were skipped: check the tag file');
+    const faults = Array.isArray(cfg.faults) ? cfg.faults.map(String) : [];
+    addList(faults, total);
+  }
+
+  if (bootBad) {
+    add(el, cfgBad ? 'p' : 'strong', 'Some services did not start');
+    const steps = Array.isArray(boot.faults) ? boot.faults : [];
+    addList(
+      steps.map((f) => {
+        const s = f || {};
+        return `${String(s.step)}: ${s.skipped ? 'skipped, a step it needs failed' : `failed (${String(s.error ?? s.status)})`}`;
+      }),
+      Number(boot.faultTotal) || 0
+    );
   }
 }
 

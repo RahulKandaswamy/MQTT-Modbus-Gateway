@@ -1,0 +1,41 @@
+#include "system_boot_table.h"
+
+/* Boot order as data; see include/system_boot_table.h for the rules.
+ * Names are what the portal shows. alert init / alert start are disabled
+ * (they would go in the FIELD group, alert start depending on alert init). */
+static const boot_step_desc_t kBootTable[] = {
+  // RECOVERY: must come up so the device can be reached without USB.
+  {BOOT_STEP_LOGGER_INIT,       "logger init",            BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  {BOOT_STEP_CONFIG_INIT,       "config init",            BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  {BOOT_STEP_EVENT_INIT,        "event init",             BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  {BOOT_STEP_EVENT_REGISTER,    "event handler register", BOOT_GROUP_RECOVERY, {"event init", NULL}},
+  {BOOT_STEP_WIFI_INIT,         "wifi init",              BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  {BOOT_STEP_WEB_SERVER_INIT,   "web server init",        BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  {BOOT_STEP_WEB_SERVER_START,  "web server start",       BOOT_GROUP_RECOVERY, {"web server init", NULL}},
+
+  // FIELD inits: may fail; the hotspot and portal keep running.
+  {BOOT_STEP_TAG_RUNTIME_INIT,  "tag runtime init",       BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_MODBUS_INIT,       "modbus init",            BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_DISPATCHER_INIT,   "dispatcher init",        BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_ACQUISITION_INIT,  "acquisition init",       BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_PUBLISHER_INIT,    "publisher init",         BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_SUBSCRIBER_INIT,   "subscriber init",        BOOT_GROUP_FIELD,    {NULL, NULL}},
+  {BOOT_STEP_MQTT_INIT,         "mqtt init",              BOOT_GROUP_FIELD,    {NULL, NULL}},
+
+  // STA connection after mqtt init, so NETWORK_UP finds MQTT initialised.
+  {BOOT_STEP_WIFI_START,        "wifi start",             BOOT_GROUP_RECOVERY, {"wifi init", NULL}},
+
+  // FIELD starts.
+  {BOOT_STEP_DISPATCHER_START,  "dispatcher start",       BOOT_GROUP_FIELD,    {"dispatcher init", NULL}},
+  {BOOT_STEP_ACQUISITION_START, "acquisition start",      BOOT_GROUP_FIELD,    {"acquisition init", "dispatcher start"}},
+};
+
+static_assert(sizeof(kBootTable) / sizeof(kBootTable[0]) == BOOT_STEP_COUNT,
+              "boot table must have one entry per boot_step_id_t");
+static_assert(BOOT_STEP_COUNT <= BOOT_MAX_STEPS,
+              "dependencies resolve only within the first BOOT_MAX_STEPS steps");
+
+const boot_step_desc_t* system_boot_table(size_t* count) {
+  if (count != NULL) *count = BOOT_STEP_COUNT;
+  return kBootTable;
+}

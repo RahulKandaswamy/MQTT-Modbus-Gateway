@@ -32,7 +32,7 @@ Routes in `src/web_server.cpp` today:
 | POST | `/api/config` | `main.js` | overwrites config, reboots after 2 s |
 | POST | `/api/upload-tags` | `pages/tags.js` | multipart upload of tag_config.json, reboots |
 | POST | `/api/reboot` | `main.js` | |
-| GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion` |
+| GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion`, plus `config` and `boot` fault objects (shape in README "When configuration is missing or invalid"; built by `src/web_status.cpp`) |
 | - | `/api/update` | `api/ota.js` | **missing in firmware**: portal OTA upload is broken |
 
 When adding or changing an endpoint, update this table, the firmware route and the portal

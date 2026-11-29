@@ -9,9 +9,21 @@
 #include "tag_registry.h"
 #include "publisher.h"
 #include "system_service.h"
+#include "config_service.h"
+#include "system_boot.h"
+#include "web_status.h"
 
 #define MODULE "WEB_SERVER"
 #define JSON_BUF_SIZE 2056
+
+// /api/system: budget for the fields other than "config"/"boot" (14 short
+// keys, numbers, IP string, fwVersion), plus the worst case of those two.
+#define SYSTEM_JSON_BASE_MAX_LEN 512
+#define SYSTEM_JSON_MAX_LEN (SYSTEM_JSON_BASE_MAX_LEN + WEB_STATUS_JSON_MAX_LEN)
+
+// Serialized /api/system response. Static (not on the httpd task stack);
+// httpd runs handlers one at a time on its single task.
+static char gSystemJson[SYSTEM_JSON_MAX_LEN];
 
 static PsychicHttpServer server;
 static File uploadFile;
@@ -22,6 +34,10 @@ static portal_config_t gConfig;
 static AuthenticationMiddleware basicAuth;
 
 sys_status_t web_server_init(const portal_config_t* cfg) {
+  if (cfg == NULL || cfg->username == NULL || cfg->password == NULL) {
+    LOG_ERROR(MODULE, "Invalid portal config");
+    return SYS_ERR_INVALID_PARAM;
+  }
   LOG_INFO(MODULE, "Initializing...");
   memcpy(&gConfig, cfg, sizeof(portal_config_t));
 
@@ -176,11 +192,24 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     // ── Fieldbus ──
     doc["activeTags"] = tag_count();
     doc["publisherStatus"] = (publisher_get_state() == PUBLISHER_STATE_RUNNING);
-    String jsonResponse;
-    serializeJson(doc, jsonResponse);
+    // ── Config load and boot faults (ISS-001) ──
+    JsonObject root = doc.as<JsonObject>();
+    web_status_add_config(root, config_get_status());
+    bool bootComplete = system_boot_is_complete();  // read before the status
+    web_status_add_boot(root, system_get_boot_status(), bootComplete);
+
+    size_t len = measureJson(doc);
+    if (doc.overflowed() || len >= sizeof(gSystemJson) ||
+        serializeJson(doc, gSystemJson, sizeof(gSystemJson)) != len) {
+      LOG_ERROR(MODULE, "/api/system response too large (%lu bytes)", (unsigned long)len);
+      response->setCode(500);
+      response->setContentType("application/json");
+      response->setContent("{\"status\":\"error\",\"message\":\"System status too large\"}");
+      return response->send();
+    }
     response->setCode(200);
     response->setContentType("application/json");
-    response->setContent(jsonResponse.c_str());
+    response->setContent(gSystemJson);
     return response->send();
   })->addMiddleware(&basicAuth);
 

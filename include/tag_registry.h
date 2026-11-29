@@ -3,41 +3,15 @@
 
 #include <Arduino.h>
 #include <system_err.h>
-#include "tag_types.h"
-
-
-typedef struct {
-  uint8_t slaveId;
-  uint16_t address;
-  uint16_t quantity;
-  uint8_t functionCode;
-  word_order_t wordOrder;
-} tag_modbus_config_t;
-
-typedef struct {
-  uint8_t pin;
-} tag_gpio_config_t;
-
-typedef union {
-  tag_modbus_config_t modbus;
-  tag_gpio_config_t gpio;
-} tag_source_config_t;
-
-// LEAN TAG CONFIGURATION
-typedef struct {
-  uint32_t tagId;
-  const char* name;
-  const char* unit;
-  const char* topic;
-  tag_topic_type_t topicType;
-  tag_source_t source;
-  tag_access_t access;
-  tag_type_t dataType; 
-  tag_source_config_t sourceConfig;
-} tag_config_t;
+#include "tag_types.h"  /* tag_config_t and the tag enums live there */
 
 /* API */
+/* Frees all tags currently held (including their name/unit/topic strings)
+ * and allocates room for `capacity` tags. capacity 0 = empty registry. */
 sys_status_t tag_registry_init(uint16_t capacity);
+/* Copies *tag into the registry. On SYS_OK the registry takes ownership of
+ * tag->name/unit/topic (malloc'd) and frees them later; on error the caller
+ * still owns them. */
 sys_status_t tag_registry_add(const tag_config_t* tag);
 const tag_config_t* tag_find_by_id(uint16_t tagId);
 const tag_config_t* tag_find_by_name(const char* name);

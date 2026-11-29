@@ -57,4 +57,42 @@ typedef union {
   char strv[64];
 } tag_value_t;
 
+typedef struct {
+  uint8_t slaveId;
+  uint16_t address;
+  uint16_t quantity;
+  uint8_t functionCode;
+  word_order_t wordOrder;
+} tag_modbus_config_t;
+
+typedef struct {
+  uint8_t pin;
+} tag_gpio_config_t;
+
+typedef union {
+  tag_modbus_config_t modbus;
+  tag_gpio_config_t gpio;
+} tag_source_config_t;
+
+/**
+ * Tag configuration.
+ *
+ * String ownership: `name`, `unit` and `topic` are heap copies made with
+ * malloc() by config_parse_tags(). While they sit in a config_tag_list_t they
+ * belong to that list (released by config_tag_list_free()). tag_registry_add()
+ * takes ownership of them; the registry releases them with free() when it is
+ * re-initialised. Never point them at string literals or stack memory.
+ */
+typedef struct {
+  uint32_t tagId;
+  const char* name;
+  const char* unit;
+  const char* topic;
+  tag_topic_type_t topicType;
+  tag_source_t source;
+  tag_access_t access;
+  tag_type_t dataType;
+  tag_source_config_t sourceConfig;
+} tag_config_t;
+
 #endif
