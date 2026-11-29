@@ -1,0 +1,14 @@
+# Architecture decision records
+
+One file per decision: `NNNN-short-title.md`, numbered in order, copied from
+`0000-template.md`. An accepted ADR is not edited later except for its status line; a
+changed decision gets a new ADR that says `Supersedes NNNN`, and the old one becomes
+`Superseded by NNNN`.
+
+| ADR | Decision | Status |
+|---|---|---|
+| [0001](0001-public-repo-without-company-history.md) | Public repo without company history | Accepted |
+| [0002](0002-semver-and-simplified-git-flow.md) | SemVer + simplified Git Flow | Accepted |
+| [0003](0003-git-tag-is-the-version-source.md) | Git tag is the single version source | Accepted (not implemented: ISS-026) |
+| [0004](0004-json-config-on-littlefs.md) | Configuration as JSON files on LittleFS | Accepted (pre-existing) |
+| [0005](0005-module-scoped-agents-and-repo-state.md) | Module-scoped agents, project state in the repo | Accepted |
