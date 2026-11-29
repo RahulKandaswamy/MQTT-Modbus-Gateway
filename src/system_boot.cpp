@@ -6,10 +6,18 @@
  * in test/test_system_boot. */
 
 static system_boot_status_t gStatus;
+static bool gComplete = false;
 
 const system_boot_status_t* system_get_boot_status(void) { return &gStatus; }
 
-void system_boot_reset(void) { memset(&gStatus, 0, sizeof(gStatus)); }
+bool system_boot_is_complete(void) { return __atomic_load_n(&gComplete, __ATOMIC_ACQUIRE); }
+
+void system_boot_mark_complete(void) { __atomic_store_n(&gComplete, true, __ATOMIC_RELEASE); }
+
+void system_boot_reset(void) {
+  __atomic_store_n(&gComplete, false, __ATOMIC_RELEASE);
+  memset(&gStatus, 0, sizeof(gStatus));
+}
 
 static void record_fault(const char* name, sys_status_t status, bool skipped) {
   gStatus.degraded = true;
@@ -24,7 +32,10 @@ static void record_fault(const char* name, sys_status_t status, bool skipped) {
   f->step[sizeof(f->step) - 1] = '\0';
   f->status = status;
   f->skipped = skipped;
-  gStatus.faultCount++; /* entry complete before it is counted */
+  /* Entry complete before it is counted: readers on other tasks pair this
+   * with an acquire load of faultCount. Single writer (setup()). */
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&gStatus.faultCount, (uint8_t)(gStatus.faultCount + 1), __ATOMIC_RELAXED);
 }
 
 /* True if dep names an earlier step (index < upTo) of this table that ran OK. */

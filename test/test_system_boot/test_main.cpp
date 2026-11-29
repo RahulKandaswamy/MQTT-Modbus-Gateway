@@ -1,6 +1,7 @@
 // Host-side unit tests for the boot sequencing runner (system_boot).
 // Run with:  pio test -e native -f test_system_boot
 
+#include <stdio.h>
 #include <string.h>
 #include <unity.h>
 
@@ -273,6 +274,84 @@ void test_skipped_recovery_step_sets_recovery_failed(void) {
   TEST_ASSERT_TRUE(s->faults[1].skipped);
 }
 
+void test_duplicate_name_first_step_decides_when_it_failed(void) {
+  gResult[0] = SYS_ERR_FAIL;  // first "a" fails, second "a" succeeds
+  const boot_step_t steps[] = {
+      {"a", BOOT_GROUP_FIELD, fake0, {NULL, NULL}},
+      {"a", BOOT_GROUP_FIELD, fake1, {NULL, NULL}},
+      {"b", BOOT_GROUP_FIELD, fake2, {"a", NULL}},
+  };
+  system_boot_run(steps, 3, NULL);
+  TEST_ASSERT_EQUAL(1, count_calls(1));  // both "a" steps run
+  TEST_ASSERT_EQUAL(0, count_calls(2));  // first "a" decides: b skipped
+  TEST_ASSERT_TRUE(system_get_boot_status()->faults[1].skipped);
+}
+
+void test_duplicate_name_first_step_decides_when_it_succeeded(void) {
+  gResult[1] = SYS_ERR_FAIL;  // first "a" succeeds, second "a" fails
+  const boot_step_t steps[] = {
+      {"a", BOOT_GROUP_FIELD, fake0, {NULL, NULL}},
+      {"a", BOOT_GROUP_FIELD, fake1, {NULL, NULL}},
+      {"b", BOOT_GROUP_FIELD, fake2, {"a", NULL}},
+  };
+  system_boot_run(steps, 3, NULL);
+  TEST_ASSERT_EQUAL(1, count_calls(2));  // first "a" decides: b runs
+  TEST_ASSERT_EQUAL(1, system_get_boot_status()->faultCount);
+}
+
+void test_dependency_beyond_max_steps_is_unresolved(void) {
+  const int n = BOOT_MAX_STEPS + 2;
+  static boot_step_t steps[BOOT_MAX_STEPS + 2];
+  static char names[BOOT_MAX_STEPS + 2][8];
+  for (int i = 0; i < n; i++) {
+    snprintf(names[i], sizeof(names[i]), "s%d", i);
+    steps[i].name = names[i];
+    steps[i].group = BOOT_GROUP_FIELD;
+    steps[i].fn = (i == BOOT_MAX_STEPS + 1) ? fake1 : fake0;
+    steps[i].dependsOn[0] = NULL;
+    steps[i].dependsOn[1] = NULL;
+  }
+  steps[BOOT_MAX_STEPS].dependsOn[0] = "s0";                       // late step, early dependency
+  steps[BOOT_MAX_STEPS + 1].dependsOn[0] = names[BOOT_MAX_STEPS];  // dependency at index 32
+
+  system_boot_run(steps, (size_t)n, NULL);
+  TEST_ASSERT_EQUAL(n - 1, count_calls(0));  // every step but the last ran, incl. index 32
+  TEST_ASSERT_EQUAL(0, count_calls(1));      // dependency at index >= BOOT_MAX_STEPS: skipped
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_EQUAL(1, s->faultCount);
+  TEST_ASSERT_TRUE(s->faults[0].skipped);
+  TEST_ASSERT_EQUAL_STRING(names[BOOT_MAX_STEPS + 1], s->faults[0].step);
+}
+
+// ------------------------------------------------------------ completion
+
+void test_not_complete_after_reset_and_run(void) {
+  TEST_ASSERT_FALSE(system_boot_is_complete());
+  const boot_step_t steps[] = {{"a", BOOT_GROUP_FIELD, fake0, {NULL, NULL}}};
+  system_boot_run(steps, 1, NULL);
+  TEST_ASSERT_FALSE(system_boot_is_complete());  // the runner never marks complete
+}
+
+void test_mark_complete_then_reset_clears_it(void) {
+  system_boot_mark_complete();
+  TEST_ASSERT_TRUE(system_boot_is_complete());
+  system_boot_reset();
+  TEST_ASSERT_FALSE(system_boot_is_complete());
+}
+
+void test_fault_count_acquire_load_matches_stored_entries(void) {
+  gResult[0] = SYS_ERR_FAIL;
+  const boot_step_t steps[] = {
+      {"a", BOOT_GROUP_FIELD, fake0, {NULL, NULL}},
+      {"b", BOOT_GROUP_FIELD, fake0, {NULL, NULL}},
+  };
+  system_boot_run(steps, 2, NULL);
+  const system_boot_status_t* s = system_get_boot_status();
+  uint8_t n = __atomic_load_n(&s->faultCount, __ATOMIC_ACQUIRE);
+  TEST_ASSERT_EQUAL(2, n);
+  TEST_ASSERT_EQUAL_STRING("b", s->faults[n - 1].step);
+}
+
 // ------------------------------------------------------------ limits
 
 void test_more_failures_than_capacity_caps_count_and_totals_all(void) {
@@ -395,6 +474,12 @@ int main(int, char**) {
   RUN_TEST(test_skipped_dependency_propagates_skip);
   RUN_TEST(test_unknown_or_later_dependency_skips_dependent);
   RUN_TEST(test_skipped_recovery_step_sets_recovery_failed);
+  RUN_TEST(test_duplicate_name_first_step_decides_when_it_failed);
+  RUN_TEST(test_duplicate_name_first_step_decides_when_it_succeeded);
+  RUN_TEST(test_dependency_beyond_max_steps_is_unresolved);
+  RUN_TEST(test_not_complete_after_reset_and_run);
+  RUN_TEST(test_mark_complete_then_reset_clears_it);
+  RUN_TEST(test_fault_count_acquire_load_matches_stored_entries);
   RUN_TEST(test_more_failures_than_capacity_caps_count_and_totals_all);
   RUN_TEST(test_fault_total_saturates_at_255);
   RUN_TEST(test_long_step_name_is_truncated_and_nul_terminated);

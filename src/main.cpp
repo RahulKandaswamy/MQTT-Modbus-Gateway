@@ -2,15 +2,17 @@
  * @file main.cpp
  * @brief Application entry point and service lifecycle mediator.
  *
- * Boot runs one ordered step table through the host-tested runner in
- * system_boot.cpp:
- *  - RECOVERY group: logger, config, event loop, Wi-Fi and the web portal.
- *    These come first so the setup hotspot and portal are up even if every
- *    field service fails.
+ * Boot runs one ordered step table (system_boot_table.cpp, order host-tested)
+ * through the host-tested runner in system_boot.cpp; this file only binds
+ * each step to its function and does the logging / restart.
+ *  - RECOVERY group: logger, config, event loop, Wi-Fi (hotspot) and the web
+ *    portal, then "wifi start" (STA) after all FIELD inits. A FIELD failure
+ *    never stops a RECOVERY step.
  *  - FIELD group: tag runtime, Modbus, dispatcher, acquisition, publisher,
  *    subscriber, MQTT. Failures are recorded and logged, never fatal; a start
  *    step is skipped if the init it depends on failed.
- * Faults are readable via system_get_boot_status() (system_boot.h).
+ * Faults are readable via system_get_boot_status() (system_boot.h);
+ * system_boot_is_complete() turns true once the list is final.
  *
  * After boot, app_event_handler starts/stops MQTT and the publisher/subscriber
  * on network and broker state changes.
@@ -35,6 +37,7 @@
 #include "config_service.h"
 #include "system_service.h"
 #include "system_boot.h"
+#include "system_boot_table.h"
 
 #define MODULE "APP"
 
@@ -160,31 +163,55 @@ static sys_status_t step_acquisition_start(void){ return acquisition_start(); }
 // static sys_status_t step_alert_init(void){ return alert_init(); }
 // static sys_status_t step_alert_start(void){ return alert_start(); }
 
-// Names are what the portal shows; keep them < SYSTEM_BOOT_STEP_NAME_LEN chars.
-static const boot_step_t kBootSteps[] = {
-  // RECOVERY: must come up so the device can be reached without USB.
-  {"logger init",            BOOT_GROUP_RECOVERY, step_logger_init,       {NULL, NULL}},
-  {"config init",            BOOT_GROUP_RECOVERY, step_config_init,       {NULL, NULL}},
-  {"event init",             BOOT_GROUP_RECOVERY, step_event_init,        {NULL, NULL}},
-  {"event handler register", BOOT_GROUP_RECOVERY, step_event_register,    {"event init", NULL}},
-  {"wifi init",              BOOT_GROUP_RECOVERY, step_wifi_init,         {NULL, NULL}},
-  {"web server init",        BOOT_GROUP_RECOVERY, step_web_server_init,   {NULL, NULL}},
-  {"wifi start",             BOOT_GROUP_RECOVERY, step_wifi_start,        {"wifi init", NULL}},
-  {"web server start",       BOOT_GROUP_RECOVERY, step_web_server_start,  {"web server init", NULL}},
+/**
+ * @brief Binds a boot table entry (system_boot_table.cpp, host-tested order)
+ * to its function. No default case: -Wswitch flags a new id without a binding.
+ * An unbound id returns NULL, which the runner records as SYS_ERR_INVALID_PARAM.
+ */
+static boot_step_fn_t boot_step_fn(boot_step_id_t id){
+  switch(id){
+    case BOOT_STEP_LOGGER_INIT:       return step_logger_init;
+    case BOOT_STEP_CONFIG_INIT:       return step_config_init;
+    case BOOT_STEP_EVENT_INIT:        return step_event_init;
+    case BOOT_STEP_EVENT_REGISTER:    return step_event_register;
+    case BOOT_STEP_WIFI_INIT:         return step_wifi_init;
+    case BOOT_STEP_WEB_SERVER_INIT:   return step_web_server_init;
+    case BOOT_STEP_WEB_SERVER_START:  return step_web_server_start;
+    case BOOT_STEP_TAG_RUNTIME_INIT:  return step_tag_runtime_init;
+    case BOOT_STEP_MODBUS_INIT:       return step_modbus_init;
+    case BOOT_STEP_DISPATCHER_INIT:   return step_dispatcher_init;
+    case BOOT_STEP_ACQUISITION_INIT:  return step_acquisition_init;
+    case BOOT_STEP_PUBLISHER_INIT:    return step_publisher_init;
+    case BOOT_STEP_SUBSCRIBER_INIT:   return step_subscriber_init;
+    case BOOT_STEP_MQTT_INIT:         return step_mqtt_init;
+    case BOOT_STEP_WIFI_START:        return step_wifi_start;
+    case BOOT_STEP_DISPATCHER_START:  return step_dispatcher_start;
+    case BOOT_STEP_ACQUISITION_START: return step_acquisition_start;
+    case BOOT_STEP_COUNT:             break;
+  }
+  return NULL;
+}
 
-  // FIELD: may fail; the portal keeps running.
-  // {"alert init",          BOOT_GROUP_FIELD,    step_alert_init,        {NULL, NULL}},
-  {"tag runtime init",       BOOT_GROUP_FIELD,    step_tag_runtime_init,  {NULL, NULL}},
-  {"modbus init",            BOOT_GROUP_FIELD,    step_modbus_init,       {NULL, NULL}},
-  {"dispatcher init",        BOOT_GROUP_FIELD,    step_dispatcher_init,   {NULL, NULL}},
-  {"acquisition init",       BOOT_GROUP_FIELD,    step_acquisition_init,  {NULL, NULL}},
-  {"publisher init",         BOOT_GROUP_FIELD,    step_publisher_init,    {NULL, NULL}},
-  {"subscriber init",        BOOT_GROUP_FIELD,    step_subscriber_init,   {NULL, NULL}},
-  {"mqtt init",              BOOT_GROUP_FIELD,    step_mqtt_init,         {NULL, NULL}},
-  // {"alert start",         BOOT_GROUP_FIELD,    step_alert_start,       {"alert init", NULL}},
-  {"dispatcher start",       BOOT_GROUP_FIELD,    step_dispatcher_start,  {"dispatcher init", NULL}},
-  {"acquisition start",      BOOT_GROUP_FIELD,    step_acquisition_start, {"acquisition init", "dispatcher start"}},
-};
+// Runnable copy of the descriptor table, built once in setup().
+static boot_step_t gBootSteps[BOOT_STEP_COUNT];
+
+/**
+ * @brief Fills gBootSteps from the descriptor table. Returns the step count.
+ * Binding is by each entry's id, so it does not depend on table position.
+ */
+static size_t boot_build_steps(void){
+  size_t count = 0;
+  const boot_step_desc_t* table = system_boot_table(&count);
+  if(count > BOOT_STEP_COUNT) count = BOOT_STEP_COUNT; // cannot happen: static_assert in the table
+
+  for(size_t i = 0; i < count; i++){
+    gBootSteps[i].name = table[i].name;
+    gBootSteps[i].group = table[i].group;
+    gBootSteps[i].fn = boot_step_fn(table[i].id);
+    for(size_t d = 0; d < BOOT_MAX_DEPS; d++) gBootSteps[i].dependsOn[d] = table[i].dependsOn[d];
+  }
+  return count;
+}
 
 /**
  * @brief Called by the runner after each step. Logs failures; restarts if a
@@ -240,8 +267,8 @@ static void boot_log_fault_summary(const system_boot_status_t* bs){
 
 void setup(){
   system_boot_reset();
-  bool recoveryFailed = system_boot_run(kBootSteps, sizeof(kBootSteps) / sizeof(kBootSteps[0]),
-                                        boot_step_result);
+  size_t stepCount = boot_build_steps();
+  bool recoveryFailed = system_boot_run(gBootSteps, stepCount, boot_step_result);
 
   const config_status_t* cs = config_get_status();
   if(cs != NULL && config_has_faults(cs)){
@@ -255,6 +282,7 @@ void setup(){
   const system_boot_status_t* bs = system_get_boot_status();
   if(!bs->degraded){
     boot_log(LOG_LEVEL_INFO, "Boot complete");
+    system_boot_mark_complete();
     return;
   }
 
@@ -267,6 +295,7 @@ void setup(){
     boot_log(LOG_LEVEL_WARN, "System fault event not posted (%d)", (int)status);
   }
   boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults)", (unsigned)bs->faultTotal);
+  system_boot_mark_complete();
 }
 
 void loop(){}

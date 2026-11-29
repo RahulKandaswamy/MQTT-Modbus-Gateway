@@ -17,7 +17,10 @@
  *    If any of them failed or was skipped, or is not an earlier step of the
  *    same table, the step is not called; it is recorded as skipped with status
  *    SYS_ERR_INVALID_STATE. Dependencies can only be resolved for the first
- *    BOOT_MAX_STEPS steps of a table.
+ *    BOOT_MAX_STEPS steps of a table: naming a step at index >= BOOT_MAX_STEPS
+ *    counts as unresolved, so the dependent is skipped.
+ *  - Names should be unique. If several earlier steps share the dependency's
+ *    name, the first one (lowest index) decides.
  *  - A failed or skipped BOOT_GROUP_RECOVERY step sets recoveryFailed.
  *  - A step with fn == NULL is a failure with SYS_ERR_INVALID_PARAM.
  */
@@ -52,9 +55,24 @@ typedef struct {
 } system_boot_status_t;
 
 /* Boot status of this run. Never NULL; the pointer stays valid forever.
- * Written only by system_boot_run() (from setup()); a fault entry is complete
- * before faultCount covers it. Read-only for everyone else. */
+ * Written only by system_boot_run() from setup(); read-only for everyone else.
+ *
+ * Reading from another task (e.g. the httpd task) while boot may still run:
+ *  - If system_boot_is_complete() returns true (acquire load), the whole
+ *    status is final and can be read without further synchronisation.
+ *  - Otherwise it may still grow. A fault entry is fully written, then a
+ *    release fence, then faultCount is incremented; read the count with
+ *    __atomic_load_n(&s->faultCount, __ATOMIC_ACQUIRE) and only use entries
+ *    below it. The flags and faultTotal may be ahead of the stored list. */
 const system_boot_status_t* system_get_boot_status(void);
+
+/* True once system_boot_mark_complete() was called (acquire load). */
+bool system_boot_is_complete(void);
+
+/* Called by setup() after the whole table and the boot summary have run
+ * (release store). The status must not be written afterwards, except
+ * through system_boot_reset(). */
+void system_boot_mark_complete(void);
 
 /* ------------------------------------------------------------------ runner */
 
@@ -76,7 +94,7 @@ typedef struct {
  * status is SYS_OK for a successful step. */
 typedef void (*boot_step_hook_t)(const boot_step_t* step, sys_status_t status, bool skipped);
 
-/* Clears the boot status (not degraded, no faults). */
+/* Clears the boot status (not degraded, no faults, not complete). */
 void system_boot_reset(void);
 
 /* Runs count steps in order following the rules above and records the results
