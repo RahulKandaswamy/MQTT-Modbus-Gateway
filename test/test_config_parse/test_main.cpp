@@ -13,7 +13,12 @@ static config_system_t sys;
 static config_tag_list_t list;
 static int hookCalls;
 
-static void count_hook(const char*) { hookCalls++; }
+static char lastHookMsg[CONFIG_FAULT_MSG_LEN];
+static void count_hook(const char* msg) {
+  hookCalls++;
+  strncpy(lastHookMsg, msg, sizeof(lastHookMsg) - 1);
+  lastHookMsg[sizeof(lastHookMsg) - 1] = '\0';
+}
 
 void setUp(void) {
   config_status_reset(&st);
@@ -804,6 +809,146 @@ void test_faults_from_parsers_fit(void) {
   }
 }
 
+void test_file_fault_kept_when_list_full(void) {
+  config_set_fault_hook(count_hook);
+  // 9 wrong-type system fields: 8 stored, 1 only counted.
+  TEST_ASSERT_EQUAL(SYS_OK,
+                    parse_sys("{\"wifi\":{\"ssid\":1,\"password\":1,\"autoReconnect\":1,"
+                              "\"reconnectTimeoutMs\":\"x\"},"
+                              "\"mqtt\":{\"broker\":1,\"port\":\"x\",\"username\":1,"
+                              "\"password\":1,\"clientId\":1}}"));
+  TEST_ASSERT_EQUAL_UINT8(CONFIG_MAX_FAULTS, st.faultCount);
+  TEST_ASSERT_EQUAL_UINT16(9, st.faultTotal);
+  TEST_ASSERT_EQUAL(CONFIG_MAX_FAULTS, hookCalls);
+
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":1,"));
+  const char* expected = "tag_config.json: bad JSON (IncompleteInput), 0 tags";
+  TEST_ASSERT_EQUAL_UINT8(CONFIG_MAX_FAULTS, st.faultCount);
+  TEST_ASSERT_EQUAL_UINT16(10, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING(expected, st.faults[CONFIG_MAX_FAULTS - 1]);
+  TEST_ASSERT_EQUAL(CONFIG_MAX_FAULTS + 1, hookCalls);
+  TEST_ASSERT_EQUAL_STRING(expected, lastHookMsg);
+  // The older field faults keep their order; the newest one made room.
+  TEST_ASSERT_EQUAL_STRING("system: wifi.ssid wrong type, default used", st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("system: mqtt.port wrong type, default used", st.faults[5]);
+  TEST_ASSERT_EQUAL_STRING("system: mqtt.username wrong type, default used", st.faults[6]);
+}
+
+void test_file_faults_never_displace_each_other(void) {
+  for (int i = 0; i < 10; i++) config_status_add_fault(&st, "tag %d: x, skipped", i);
+  config_status_add_file_fault(&st, "LittleFS mount failed");
+  config_system_fallback(&sys, &st, "no filesystem");
+  config_tags_fallback(&list, &st, "no filesystem");
+  TEST_ASSERT_EQUAL_UINT8(CONFIG_MAX_FAULTS, st.faultCount);
+  TEST_ASSERT_EQUAL_UINT16(13, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag 0: x, skipped", st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("tag 4: x, skipped", st.faults[4]);
+  TEST_ASSERT_EQUAL_STRING("LittleFS mount failed", st.faults[5]);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: no filesystem, defaults used", st.faults[6]);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: no filesystem, 0 tags", st.faults[7]);
+}
+
+void test_file_fault_appends_when_room(void) {
+  config_set_fault_hook(count_hook);
+  config_status_add_fault(&st, "tag 1: x, skipped");
+  config_status_add_file_fault(&st, "LittleFS mount failed");
+  TEST_ASSERT_EQUAL_UINT8(2, st.faultCount);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("LittleFS mount failed", st.faults[1]);
+  TEST_ASSERT_EQUAL(2, hookCalls);
+}
+
+void test_fault_is_file_level(void) {
+  TEST_ASSERT_TRUE(config_fault_is_file_level("system_config.json: x"));
+  TEST_ASSERT_TRUE(config_fault_is_file_level("tag_config.json: x"));
+  TEST_ASSERT_TRUE(config_fault_is_file_level("LittleFS mount failed"));
+  TEST_ASSERT_FALSE(config_fault_is_file_level("system: mqtt.port out of range"));
+  TEST_ASSERT_FALSE(config_fault_is_file_level("tag 3: missing topic, skipped"));
+  TEST_ASSERT_FALSE(config_fault_is_file_level(NULL));
+}
+
+// ------------------------------------------------------- memory limit sweeps
+
+#define SWEEP_MAX_LIMIT 8192
+#define SWEEP_REPEATS 1000
+
+static const char* SWEEP_TAGS = "[" TAG_OK(1, "a") "," TAG_OK(2, "b") "]";
+
+// 1 = full parse, 0 = clean out-of-memory fallback; fails on anything else.
+static int classify_tags_parse(size_t limit) {
+  char msg[48];
+  snprintf(msg, sizeof(msg), "limit %lu", (unsigned long)limit);
+  config_tag_list_free(&list);
+  config_status_reset(&st);
+  config_set_parse_memory_limit(limit);
+  TEST_ASSERT_EQUAL_MESSAGE(SYS_OK, parse_tags(SWEEP_TAGS), msg);
+  if (st.faultTotal == 0) {
+    TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, st.tagsSource, msg);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(2, list.count, msg);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(2, st.tagsLoaded, msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("b", list.tags[1].topic, msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("N2", list.tags[1].name, msg);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(12, list.tags[1].sourceConfig.modbus.address, msg);
+    return 1;
+  }
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, st.faultTotal, msg);
+  TEST_ASSERT_EQUAL_STRING_MESSAGE("tag_config.json: not enough memory to parse, 0 tags",
+                                   st.faults[0], msg);
+  TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_DEFAULTS, st.tagsSource, msg);
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, list.count, msg);
+  TEST_ASSERT_NULL_MESSAGE(list.tags, msg);
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.tagsLoaded, msg);
+  return 0;
+}
+
+static int classify_system_parse(size_t limit) {
+  char msg[48];
+  snprintf(msg, sizeof(msg), "limit %lu", (unsigned long)limit);
+  config_status_reset(&st);
+  memset(&sys, 0, sizeof(sys));
+  config_set_parse_memory_limit(limit);
+  TEST_ASSERT_EQUAL_MESSAGE(SYS_OK, parse_sys(FULL_SYSTEM), msg);
+  if (st.faultTotal == 0) {
+    TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, st.systemSource, msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("10.0.0.2", sys.mqtt.broker, msg);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(8883, sys.mqtt.port, msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE("secret", sys.portalPassword, msg);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3000, sys.publishIntervalMs, msg);
+    return 1;
+  }
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, st.faultTotal, msg);
+  TEST_ASSERT_EQUAL_STRING_MESSAGE(
+      "system_config.json: not enough memory to parse, defaults used", st.faults[0], msg);
+  TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_DEFAULTS, st.systemSource, msg);
+  assert_system_defaults();
+  return 0;
+}
+
+static void sweep(int (*classify)(size_t)) {
+  size_t lowest = 0;
+  for (size_t limit = 1; limit <= SWEEP_MAX_LIMIT; limit++) {
+    int full = classify(limit);
+    if (lowest == 0 && full) lowest = limit;
+    if (lowest != 0 && !full) {
+      char msg[64];
+      snprintf(msg, sizeof(msg), "limit %lu failed after %lu worked", (unsigned long)limit,
+               (unsigned long)lowest);
+      TEST_FAIL_MESSAGE(msg);
+    }
+  }
+  TEST_ASSERT_TRUE_MESSAGE(lowest > 1, "a 1-byte limit must fail");
+  TEST_ASSERT_TRUE_MESSAGE(lowest != 0, "SWEEP_MAX_LIMIT too small to parse fully");
+  // No drift in the running total: the tightest working limit keeps working.
+  for (int i = 0; i < SWEEP_REPEATS; i++) {
+    TEST_ASSERT_EQUAL(1, classify(lowest));
+  }
+  TEST_ASSERT_EQUAL(0, classify(lowest - 1));
+}
+
+void test_tags_memory_limit_sweep(void) { sweep(classify_tags_parse); }
+
+void test_system_memory_limit_sweep(void) { sweep(classify_system_parse); }
+
 void test_has_faults(void) {
   TEST_ASSERT_FALSE(config_has_faults(NULL));
   TEST_ASSERT_FALSE(config_has_faults(&st));
@@ -903,6 +1048,12 @@ int main(int, char**) {
   RUN_TEST(test_faults_cap_at_max_while_total_counts);
   RUN_TEST(test_faults_are_nul_terminated_and_fit);
   RUN_TEST(test_faults_from_parsers_fit);
+  RUN_TEST(test_file_fault_kept_when_list_full);
+  RUN_TEST(test_file_faults_never_displace_each_other);
+  RUN_TEST(test_file_fault_appends_when_room);
+  RUN_TEST(test_fault_is_file_level);
+  RUN_TEST(test_tags_memory_limit_sweep);
+  RUN_TEST(test_system_memory_limit_sweep);
   RUN_TEST(test_has_faults);
   RUN_TEST(test_status_reset_clears);
   return UNITY_END();

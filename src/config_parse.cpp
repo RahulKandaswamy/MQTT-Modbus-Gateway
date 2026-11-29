@@ -14,12 +14,17 @@
 
 namespace {
 
-// malloc-backed ArduinoJson allocator that can cap the bytes one document
-// uses (config_set_parse_memory_limit). Each block carries its size in a
-// header so reallocate/deallocate can keep the running total.
+// malloc-backed ArduinoJson allocator that caps the bytes a document uses
+// (config_set_parse_memory_limit). Each block carries its size in a header so
+// reallocate/deallocate can keep the running total.
+// The total is ONE global counter shared by every document using this
+// allocator and is not protected: not thread-safe, meant for one parse at a
+// time (host tests). It is only used while a limit is set; with limit 0
+// (production) documents use ArduinoJson's default allocator.
 class LimitedAllocator : public ArduinoJson::Allocator {
  public:
   void setLimit(size_t limit) { limit_ = limit; }
+  bool limited() const { return limit_ != 0; }
 
   void* allocate(size_t size) override {
     if (limit_ != 0 && (size > limit_ || used_ > limit_ - size)) return NULL;
@@ -87,28 +92,71 @@ void config_status_reset(config_status_t* s) {
   s->tagsSource = CONFIG_SOURCE_FILE;
 }
 
+bool config_fault_is_file_level(const char* msg) {
+  if (msg == NULL) return false;
+  return strncmp(msg, "system_config.json:", 19) == 0 ||
+         strncmp(msg, "tag_config.json:", 16) == 0 || strncmp(msg, "LittleFS", 8) == 0;
+}
+
+static void format_fault(char* msg, const char* fmt, va_list ap) {
+  int n = vsnprintf(msg, CONFIG_FAULT_MSG_LEN, fmt, ap);
+  if (n < 0) strncpy(msg, "config fault (unformattable)", CONFIG_FAULT_MSG_LEN - 1);
+  msg[CONFIG_FAULT_MSG_LEN - 1] = '\0';
+}
+
+static void append_fault(config_status_t* s, const char* msg) {
+  memcpy(s->faults[s->faultCount], msg, CONFIG_FAULT_MSG_LEN);
+  s->faultCount++;
+}
+
 void config_status_add_fault(config_status_t* s, const char* fmt, ...) {
   if (s == NULL || fmt == NULL) return;
 
   char msg[CONFIG_FAULT_MSG_LEN];
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+  format_fault(msg, fmt, ap);
   va_end(ap);
-  if (n < 0) {
-    strncpy(msg, "config fault (unformattable)", sizeof(msg) - 1);
-  }
-  msg[sizeof(msg) - 1] = '\0';
 
   if (s->faultTotal < UINT16_MAX) s->faultTotal++;
 
   // Only stored faults reach the hook: logging stays bounded (USB-CDC writes
   // can block when no host reads, and this runs before the portal starts).
   if (s->faultCount < CONFIG_MAX_FAULTS) {
-    memcpy(s->faults[s->faultCount], msg, sizeof(msg));
-    s->faultCount++;
+    append_fault(s, msg);
     if (gFaultHook != NULL) gFaultHook(msg);
   }
+}
+
+void config_status_add_file_fault(config_status_t* s, const char* fmt, ...) {
+  if (s == NULL || fmt == NULL) return;
+
+  char msg[CONFIG_FAULT_MSG_LEN];
+  va_list ap;
+  va_start(ap, fmt);
+  format_fault(msg, fmt, ap);
+  va_end(ap);
+
+  if (s->faultTotal < UINT16_MAX) s->faultTotal++;
+
+  if (s->faultCount >= CONFIG_MAX_FAULTS) {
+    // Full: drop the newest field/tag fault (it was already logged) so the
+    // file-level fault is kept; order of the remaining entries is preserved.
+    for (int i = (int)s->faultCount - 1; i >= 0; i--) {
+      if (!config_fault_is_file_level(s->faults[i])) {
+        for (int j = i; j + 1 < (int)s->faultCount; j++) {
+          memcpy(s->faults[j], s->faults[j + 1], CONFIG_FAULT_MSG_LEN);
+        }
+        s->faultCount--;
+        break;
+      }
+    }
+  }
+  // Only a run with more than CONFIG_MAX_FAULTS file-level faults (not
+  // possible today: at most mount + one per file + registry) leaves it
+  // unstored; it is still logged.
+  if (s->faultCount < CONFIG_MAX_FAULTS) append_fault(s, msg);
+  if (gFaultHook != NULL) gFaultHook(msg);
 }
 
 bool config_has_faults(const config_status_t* s) {
@@ -259,20 +307,13 @@ void config_system_fallback(config_system_t* out, config_status_t* st,
   if (out != NULL) config_system_defaults(out);
   if (st == NULL) return;
   st->systemSource = CONFIG_SOURCE_DEFAULTS;
-  config_status_add_fault(st, "system_config.json: %s, defaults used",
-                          reason != NULL ? reason : "unusable");
+  config_status_add_file_fault(st, "system_config.json: %s, defaults used",
+                               reason != NULL ? reason : "unusable");
 }
 
-sys_status_t config_parse_system(const char* text, size_t len,
-                                 config_system_t* out, config_status_t* st) {
-  if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
-
-  if (text == NULL || len == 0) {
-    config_system_fallback(out, st, "missing or empty");
-    return SYS_OK;
-  }
-
-  JsonDocument doc(&gJsonAllocator);
+// text/len non-empty, out/st non-NULL (checked by config_parse_system).
+static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t len,
+                                     config_system_t* out, config_status_t* st) {
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
     config_system_fallback(out, st, "not enough memory to parse");
@@ -338,6 +379,24 @@ sys_status_t config_parse_system(const char* text, size_t len,
            sizeof(out->portalPassword), st);
 
   return SYS_OK;
+}
+
+sys_status_t config_parse_system(const char* text, size_t len,
+                                 config_system_t* out, config_status_t* st) {
+  if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
+
+  if (text == NULL || len == 0) {
+    config_system_fallback(out, st, "missing or empty");
+    return SYS_OK;
+  }
+
+  // Production (no limit) uses ArduinoJson's default allocator.
+  if (gJsonAllocator.limited()) {
+    JsonDocument doc(&gJsonAllocator);
+    return parse_system_doc(doc, text, len, out, st);
+  }
+  JsonDocument doc;
+  return parse_system_doc(doc, text, len, out, st);
 }
 
 /* =============================================================== tag config */
@@ -567,9 +626,12 @@ void config_tags_fallback(config_tag_list_t* out, config_status_t* st,
   if (st == NULL) return;
   st->tagsLoaded = 0;
   st->tagsSource = CONFIG_SOURCE_DEFAULTS;
-  config_status_add_fault(st, "tag_config.json: %s, 0 tags",
-                          reason != NULL ? reason : "unusable");
+  config_status_add_file_fault(st, "tag_config.json: %s, 0 tags",
+                               reason != NULL ? reason : "unusable");
 }
+
+static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t len,
+                                   config_tag_list_t* out, config_status_t* st);
 
 sys_status_t config_parse_tags(const char* text, size_t len,
                                config_tag_list_t* out, config_status_t* st) {
@@ -584,7 +646,19 @@ sys_status_t config_parse_tags(const char* text, size_t len,
     return SYS_OK;
   }
 
-  JsonDocument doc(&gJsonAllocator);
+  // Production (no limit) uses ArduinoJson's default allocator.
+  if (gJsonAllocator.limited()) {
+    JsonDocument doc(&gJsonAllocator);
+    return parse_tags_doc(doc, text, len, out, st);
+  }
+  JsonDocument doc;
+  return parse_tags_doc(doc, text, len, out, st);
+}
+
+// text/len non-empty, out/st non-NULL and reset (checked by config_parse_tags).
+// The tag strings are copied while `doc` is alive.
+static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t len,
+                                   config_tag_list_t* out, config_status_t* st) {
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
     config_tags_fallback(out, st, "not enough memory to parse");
@@ -634,8 +708,8 @@ sys_status_t config_parse_tags(const char* text, size_t len,
     size_t extra = total - cap;
     uint32_t skipped = (uint32_t)st->tagsSkipped + (uint32_t)extra;
     st->tagsSkipped = skipped > UINT16_MAX ? UINT16_MAX : (uint16_t)skipped;
-    config_status_add_fault(st, "tag_config.json: more than %u tags, rest skipped",
-                            (unsigned)UINT16_MAX);
+    config_status_add_file_fault(st, "tag_config.json: more than %u tags, rest skipped",
+                                 (unsigned)UINT16_MAX);
   }
 
   if (out->count == 0) {

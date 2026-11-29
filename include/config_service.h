@@ -13,9 +13,10 @@
 
 /* Mounts LittleFS and loads both config files. Bad or missing file content
  * never fails: defaults are used, invalid tags are skipped and the faults are
- * reported in config_get_status(). The stored faults (at most
- * CONFIG_MAX_FAULTS) are each logged once with LOG_WARN, the rest as one
- * "N more faults suppressed" line. Out of memory caused by a file (read
+ * reported in config_get_status(). Each stored fault (at most
+ * CONFIG_MAX_FAULTS) and every file-level fault is logged once with LOG_WARN;
+ * the rest is summarised as one "N more faults not stored" line.
+ * File-level faults always stay in faults[]. Out of memory caused by a file (read
  * buffer, JSON document, tags, registry) is a file fault too.
  * Returns SYS_OK; SYS_ERR_NO_MEMORY is reserved for fixed-size allocations
  * unrelated to file content (there are none today). All config_get_*()

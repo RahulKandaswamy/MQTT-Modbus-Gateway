@@ -50,12 +50,27 @@ void config_status_reset(config_status_t* s);
  * CONFIG_MAX_FAULTS; faultTotal always counts (saturates at 65535).
  * Stored faults are also passed to the fault hook, if one is set; faults past
  * the cap are only counted (bounded logging: at most CONFIG_MAX_FAULTS hook
- * calls per status). */
+ * calls from this function per status). For file-level faults use
+ * config_status_add_file_fault(). */
 void config_status_add_fault(config_status_t* s, const char* fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 2, 3)))
 #endif
     ;
+
+/* Records a file-level fault (a whole file unusable, the filesystem missing).
+ * File-level faults are never lost: if the list is full, the newest stored
+ * field/tag fault is dropped to make room (faultTotal still counts both),
+ * and the hook is always called. By convention their messages start with
+ * "system_config.json:", "tag_config.json:" or "LittleFS". */
+void config_status_add_file_fault(config_status_t* s, const char* fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+/* True if msg follows the file-level prefix convention above. */
+bool config_fault_is_file_level(const char* msg);
 
 /* True if any fault was recorded or defaults were used for a file. */
 bool config_has_faults(const config_status_t* s);
@@ -76,9 +91,11 @@ typedef enum {
 
 config_file_size_t config_check_file_size(size_t size, size_t limit);
 
-/* Caps the memory one JSON document may use while parsing (bytes, 0 = no
- * cap, the default). Exceeding it is reported like any other out-of-memory
- * during parsing. Used by host tests to exercise that path. */
+/* Caps the memory JSON parsing may use (bytes, 0 = no cap, the default).
+ * Exceeding it is reported like any other out-of-memory during parsing.
+ * Intended for host tests of that path. The cap is a single global running
+ * total, not per document and not thread-safe: use it for one parse at a
+ * time. With 0, parsing uses ArduinoJson's default allocator (no overhead). */
 void config_set_parse_memory_limit(size_t maxBytes);
 
 /* ------------------------------------------------------------ system config */

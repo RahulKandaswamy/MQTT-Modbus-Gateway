@@ -193,7 +193,7 @@ sys_status_t config_init(void) {
   if (gStatus.fsMounted) {
     LOG_INFO(MODULE, "Mounted LittleFS filesystem successfully");
   } else {
-    config_status_add_fault(&gStatus, "LittleFS mount failed");
+    config_status_add_file_fault(&gStatus, "LittleFS mount failed");
   }
 
   load_system_config();
@@ -202,7 +202,7 @@ sys_status_t config_init(void) {
   if (config_has_faults(&gStatus)) {
     LOG_WARN(MODULE, "Configuration has %u fault(s)", (unsigned)gStatus.faultTotal);
     if (gStatus.faultTotal > gStatus.faultCount) {
-      LOG_WARN(MODULE, "%u more faults suppressed",
+      LOG_WARN(MODULE, "%u more faults not stored",
                (unsigned)(gStatus.faultTotal - gStatus.faultCount));
     }
   }
