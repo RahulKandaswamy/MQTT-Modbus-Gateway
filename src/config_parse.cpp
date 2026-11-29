@@ -1,0 +1,544 @@
+// Host-testable parsing, defaults and validation of the gateway config files.
+// No Arduino / LittleFS / FreeRTOS includes here (see config_parse.h).
+
+#include "config_parse.h"
+
+#include <ArduinoJson.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ================================================================== status */
+
+static config_fault_hook_t gFaultHook = NULL;
+
+void config_set_fault_hook(config_fault_hook_t hook) { gFaultHook = hook; }
+
+void config_status_reset(config_status_t* s) {
+  if (s == NULL) return;
+  memset(s, 0, sizeof(*s));
+  s->fsMounted = false;
+  s->systemSource = CONFIG_SOURCE_FILE;
+  s->tagsSource = CONFIG_SOURCE_FILE;
+}
+
+void config_status_add_fault(config_status_t* s, const char* fmt, ...) {
+  if (s == NULL || fmt == NULL) return;
+
+  char msg[CONFIG_FAULT_MSG_LEN];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    strncpy(msg, "config fault (unformattable)", sizeof(msg) - 1);
+  }
+  msg[sizeof(msg) - 1] = '\0';
+
+  if (s->faultCount < CONFIG_MAX_FAULTS) {
+    memcpy(s->faults[s->faultCount], msg, sizeof(msg));
+    s->faultCount++;
+  }
+  if (s->faultTotal < UINT16_MAX) s->faultTotal++;
+
+  if (gFaultHook != NULL) gFaultHook(msg);
+}
+
+bool config_has_faults(const config_status_t* s) {
+  if (s == NULL) return false;
+  return s->faultTotal > 0 || s->systemSource == CONFIG_SOURCE_DEFAULTS ||
+         s->tagsSource == CONFIG_SOURCE_DEFAULTS;
+}
+
+/* ============================================================ system config */
+
+static void copy_str(char* dst, size_t cap, const char* src) {
+  strncpy(dst, src, cap - 1);
+  dst[cap - 1] = '\0';
+}
+
+void config_system_defaults(config_system_t* out) {
+  if (out == NULL) return;
+  memset(out, 0, sizeof(*out));
+
+  copy_str(out->wifi.ssid, sizeof(out->wifi.ssid), "abcd");
+  copy_str(out->wifi.password, sizeof(out->wifi.password), "1234");
+  out->wifi.autoReconnect = true;
+  out->wifi.reconnectTimeoutMs = 20000;
+
+  copy_str(out->mqtt.broker, sizeof(out->mqtt.broker), "www.abcd.com");
+  out->mqtt.port = 1883;
+  copy_str(out->mqtt.username, sizeof(out->mqtt.username), "abcd");
+  copy_str(out->mqtt.password, sizeof(out->mqtt.password), "1234");
+  copy_str(out->mqtt.clientId, sizeof(out->mqtt.clientId), "abcd");
+  out->mqtt.secure = false;
+  out->mqtt.cleanSession = false;
+  out->mqtt.autoReconnect = true;
+  out->mqtt.keepAlive = 120;
+
+  out->modbus.baudrate = 9600;
+  out->modbus.serialConfig = CONFIG_SERIAL_8N1;
+  out->modbus.txPin = 17;
+  out->modbus.rxPin = 18;
+  out->modbus.timeoutMs = 2000;
+
+  out->scanIntervalMs = 10000;
+  out->publishIntervalMs = 20000;
+
+  copy_str(out->portalUsername, sizeof(out->portalUsername), "admin");
+  copy_str(out->portalPassword, sizeof(out->portalPassword), "admin");
+}
+
+// Field readers: a missing (null) field keeps the default silently; a present
+// but invalid field keeps the default and records a fault. Fault messages
+// name the field only, never its value (no secrets in logs).
+
+static void read_bool(JsonObjectConst obj, const char* key, const char* path,
+                      bool* dst, config_status_t* st) {
+  JsonVariantConst v = obj[key];
+  if (v.isNull()) return;
+  if (!v.is<bool>()) {
+    config_status_add_fault(st, "system: %s wrong type, default used", path);
+    return;
+  }
+  *dst = v.as<bool>();
+}
+
+static bool read_uint(JsonObjectConst obj, const char* key, const char* path,
+                      uint32_t minV, uint32_t maxV, uint32_t* dst,
+                      config_status_t* st) {
+  JsonVariantConst v = obj[key];
+  if (v.isNull()) return false;
+  if (v.is<bool>() || !v.is<double>()) {
+    config_status_add_fault(st, "system: %s wrong type, default used", path);
+    return false;
+  }
+  if (!v.is<uint32_t>()) {  // negative, fractional or > UINT32_MAX
+    config_status_add_fault(st, "system: %s out of range, default used", path);
+    return false;
+  }
+  uint32_t x = v.as<uint32_t>();
+  if (x < minV || x > maxV) {
+    config_status_add_fault(st, "system: %s out of range, default used", path);
+    return false;
+  }
+  *dst = x;
+  return true;
+}
+
+static void read_u32(JsonObjectConst obj, const char* key, const char* path,
+                     uint32_t minV, uint32_t maxV, uint32_t* dst,
+                     config_status_t* st) {
+  uint32_t x = 0;
+  if (read_uint(obj, key, path, minV, maxV, &x, st)) *dst = x;
+}
+
+static void read_u16(JsonObjectConst obj, const char* key, const char* path,
+                     uint16_t minV, uint16_t maxV, uint16_t* dst,
+                     config_status_t* st) {
+  uint32_t x = 0;
+  if (read_uint(obj, key, path, minV, maxV, &x, st)) *dst = (uint16_t)x;
+}
+
+static void read_u8(JsonObjectConst obj, const char* key, const char* path,
+                    uint8_t minV, uint8_t maxV, uint8_t* dst,
+                    config_status_t* st) {
+  uint32_t x = 0;
+  if (read_uint(obj, key, path, minV, maxV, &x, st)) *dst = (uint8_t)x;
+}
+
+static void read_str(JsonObjectConst obj, const char* key, const char* path,
+                     char* dst, size_t cap, config_status_t* st) {
+  JsonVariantConst v = obj[key];
+  if (v.isNull()) return;
+  if (!v.is<const char*>()) {
+    config_status_add_fault(st, "system: %s wrong type, default used", path);
+    return;
+  }
+  const char* s = v.as<const char*>();
+  if (s == NULL || strlen(s) >= cap) {
+    config_status_add_fault(st, "system: %s too long, default used", path);
+    return;
+  }
+  copy_str(dst, cap, s);
+}
+
+static void read_serial(JsonObjectConst obj, const char* key, const char* path,
+                        config_serial_mode_t* dst, config_status_t* st) {
+  JsonVariantConst v = obj[key];
+  if (v.isNull()) return;
+  const char* s = v.is<const char*>() ? v.as<const char*>() : NULL;
+  if (s != NULL && strcmp(s, "SERIAL_8N1") == 0) { *dst = CONFIG_SERIAL_8N1; return; }
+  if (s != NULL && strcmp(s, "SERIAL_8E1") == 0) { *dst = CONFIG_SERIAL_8E1; return; }
+  if (s != NULL && strcmp(s, "SERIAL_8O1") == 0) { *dst = CONFIG_SERIAL_8O1; return; }
+  config_status_add_fault(st, "system: %s unknown value, default used", path);
+}
+
+// Returns the section object, or a null object if the section is missing or
+// not an object (fault recorded for the latter). Reading keys from a null
+// object yields null variants, so all fields keep their defaults.
+static JsonObjectConst section(JsonObjectConst root, const char* key,
+                               config_status_t* st) {
+  JsonVariantConst v = root[key];
+  if (!v.isNull() && !v.is<JsonObjectConst>()) {
+    config_status_add_fault(st, "system: %s not an object, defaults used", key);
+    return JsonObjectConst();
+  }
+  return v.as<JsonObjectConst>();
+}
+
+sys_status_t config_parse_system(const char* text, size_t len,
+                                 config_system_t* out, config_status_t* st) {
+  if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
+  config_system_defaults(out);
+  st->systemSource = CONFIG_SOURCE_DEFAULTS;
+
+  if (text == NULL || len == 0) {
+    config_status_add_fault(st, "system_config.json: missing or empty, defaults used");
+    return SYS_OK;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, text, len);
+  if (err == DeserializationError::NoMemory) {
+    config_status_add_fault(st, "system_config.json: out of memory, defaults used");
+    return SYS_ERR_NO_MEMORY;
+  }
+  if (err) {
+    config_status_add_fault(st, "system_config.json: invalid JSON (%s), defaults used",
+                            err.c_str());
+    return SYS_OK;
+  }
+  if (!doc.is<JsonObjectConst>()) {
+    config_status_add_fault(st, "system_config.json: root not an object, defaults used");
+    return SYS_OK;
+  }
+
+  st->systemSource = CONFIG_SOURCE_FILE;
+  JsonObjectConst root = doc.as<JsonObjectConst>();
+
+  JsonObjectConst wifi = section(root, "wifi", st);
+  read_str(wifi, "ssid", "wifi.ssid", out->wifi.ssid, sizeof(out->wifi.ssid), st);
+  read_str(wifi, "password", "wifi.password", out->wifi.password,
+           sizeof(out->wifi.password), st);
+  read_bool(wifi, "autoReconnect", "wifi.autoReconnect", &out->wifi.autoReconnect, st);
+  read_u32(wifi, "reconnectTimeoutMs", "wifi.reconnectTimeoutMs", 1, UINT32_MAX,
+           &out->wifi.reconnectTimeoutMs, st);
+
+  JsonObjectConst mqtt = section(root, "mqtt", st);
+  read_str(mqtt, "broker", "mqtt.broker", out->mqtt.broker, sizeof(out->mqtt.broker), st);
+  read_u16(mqtt, "port", "mqtt.port", 1, 65535, &out->mqtt.port, st);
+  read_str(mqtt, "username", "mqtt.username", out->mqtt.username,
+           sizeof(out->mqtt.username), st);
+  read_str(mqtt, "password", "mqtt.password", out->mqtt.password,
+           sizeof(out->mqtt.password), st);
+  read_str(mqtt, "clientId", "mqtt.clientId", out->mqtt.clientId,
+           sizeof(out->mqtt.clientId), st);
+  read_bool(mqtt, "secure", "mqtt.secure", &out->mqtt.secure, st);
+  read_bool(mqtt, "cleanSession", "mqtt.cleanSession", &out->mqtt.cleanSession, st);
+  read_bool(mqtt, "autoReconnect", "mqtt.autoReconnect", &out->mqtt.autoReconnect, st);
+  read_u16(mqtt, "keepAlive", "mqtt.keepAlive", 0, 65535, &out->mqtt.keepAlive, st);
+
+  JsonObjectConst mb = section(root, "modbus", st);
+  read_u32(mb, "baudrate", "modbus.baudrate", 1, UINT32_MAX, &out->modbus.baudrate, st);
+  read_serial(mb, "serialConfig", "modbus.serialConfig", &out->modbus.serialConfig, st);
+  read_u8(mb, "txPin", "modbus.txPin", 0, 255, &out->modbus.txPin, st);
+  read_u8(mb, "rxPin", "modbus.rxPin", 0, 255, &out->modbus.rxPin, st);
+  read_u16(mb, "timeoutMs", "modbus.timeoutMs", 1, 65535, &out->modbus.timeoutMs, st);
+
+  JsonObjectConst acq = section(root, "acquisition", st);
+  read_u32(acq, "scanIntervalMs", "acquisition.scanIntervalMs", 1, UINT32_MAX,
+           &out->scanIntervalMs, st);
+
+  JsonObjectConst pub = section(root, "publisher", st);
+  read_u32(pub, "publishIntervalMs", "publisher.publishIntervalMs", 1, UINT32_MAX,
+           &out->publishIntervalMs, st);
+
+  JsonObjectConst portal = section(root, "portal", st);
+  read_str(portal, "username", "portal.username", out->portalUsername,
+           sizeof(out->portalUsername), st);
+  read_str(portal, "password", "portal.password", out->portalPassword,
+           sizeof(out->portalPassword), st);
+
+  return SYS_OK;
+}
+
+/* =============================================================== tag config */
+
+static char* dup_str(const char* s) {
+  if (s == NULL) s = "";
+  size_t n = strlen(s) + 1;
+  char* p = (char*)malloc(n);
+  if (p != NULL) memcpy(p, s, n);
+  return p;
+}
+
+static void free_tag_strings(tag_config_t* t) {
+  free((void*)t->name);
+  free((void*)t->unit);
+  free((void*)t->topic);
+  t->name = NULL;
+  t->unit = NULL;
+  t->topic = NULL;
+}
+
+void config_tag_list_free(config_tag_list_t* list) {
+  if (list == NULL) return;
+  if (list->tags != NULL) {
+    for (uint16_t i = 0; i < list->count; i++) free_tag_strings(&list->tags[i]);
+    free(list->tags);
+  }
+  list->tags = NULL;
+  list->count = 0;
+}
+
+// String fields: NULL = missing / not a string.
+static const char* str_or_null(JsonVariantConst v) {
+  return v.is<const char*>() ? v.as<const char*>() : NULL;
+}
+
+static bool parse_data_type(const char* s, tag_type_t* out) {
+  static const struct { const char* name; tag_type_t type; } kTypes[] = {
+      {"TAG_BOOL", TAG_BOOL},       {"TAG_UINT16", TAG_UINT16},
+      {"TAG_INT16", TAG_INT16},     {"TAG_UINT32", TAG_UINT32},
+      {"TAG_INT32", TAG_INT32},     {"TAG_FLOAT32", TAG_FLOAT32},
+      {"TAG_STRING", TAG_STRING},
+  };
+  if (s == NULL) return false;
+  for (size_t i = 0; i < sizeof(kTypes) / sizeof(kTypes[0]); i++) {
+    if (strcmp(s, kTypes[i].name) == 0) {
+      *out = kTypes[i].type;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool quantity_matches(tag_type_t type, uint32_t q) {
+  switch (type) {
+    case TAG_BOOL:
+    case TAG_UINT16:
+    case TAG_INT16:
+      return q == 1;
+    case TAG_UINT32:
+    case TAG_INT32:
+    case TAG_FLOAT32:
+      return q == 2;
+    case TAG_STRING:
+      return q >= 1;
+  }
+  return false;
+}
+
+// Enum readers: missing keeps the default silently; present but unknown sets
+// *unknown so the caller can warn (only for tags that are kept).
+static tag_topic_type_t parse_topic_type(JsonVariantConst v, bool* unknown) {
+  if (v.isNull()) return TAG_TOPIC_TYPE_PUBLISH;
+  const char* s = str_or_null(v);
+  if (s != NULL && strcmp(s, "SUBSCRIBE") == 0) return TAG_TOPIC_TYPE_SUBSCRIBE;
+  if (s != NULL && strcmp(s, "PUBLISH") == 0) return TAG_TOPIC_TYPE_PUBLISH;
+  *unknown = true;
+  return TAG_TOPIC_TYPE_PUBLISH;
+}
+
+static tag_source_t parse_source(JsonVariantConst v, bool* unknown) {
+  if (v.isNull()) return TAG_SOURCE_MODBUS;
+  const char* s = str_or_null(v);
+  if (s != NULL && strcmp(s, "MODBUS") == 0) return TAG_SOURCE_MODBUS;
+  if (s != NULL && strcmp(s, "CAN") == 0) return TAG_SOURCE_CAN;
+  if (s != NULL && strcmp(s, "SYSTEM") == 0) return TAG_SOURCE_SYSTEM;
+  *unknown = true;
+  return TAG_SOURCE_MODBUS;
+}
+
+static tag_access_t parse_access(JsonVariantConst v, bool* unknown) {
+  if (v.isNull()) return TAG_ACCESS_READ_ONLY;
+  const char* s = str_or_null(v);
+  if (s != NULL && strcmp(s, "READ_ONLY") == 0) return TAG_ACCESS_READ_ONLY;
+  if (s != NULL && strcmp(s, "WRITE_ONLY") == 0) return TAG_ACCESS_WRITE_ONLY;
+  if (s != NULL && strcmp(s, "READ_WRITE") == 0) return TAG_ACCESS_READ_WRITE;
+  *unknown = true;
+  return TAG_ACCESS_READ_ONLY;
+}
+
+static word_order_t parse_word_order(JsonVariantConst v, bool* unknown) {
+  if (v.isNull()) return WORD_CDAB;
+  const char* s = str_or_null(v);
+  if (s != NULL && strcmp(s, "WORD_ABCD") == 0) return WORD_ABCD;
+  if (s != NULL && strcmp(s, "WORD_CDAB") == 0) return WORD_CDAB;
+  if (s != NULL && strcmp(s, "WORD_BADC") == 0) return WORD_BADC;
+  if (s != NULL && strcmp(s, "WORD_DCBA") == 0) return WORD_DCBA;
+  *unknown = true;
+  return WORD_CDAB;
+}
+
+// Optional unsigned integer: missing -> def; present -> must be an integer in
+// [minV, maxV]. Returns false if present and invalid.
+static bool opt_uint(JsonVariantConst v, uint32_t def, uint32_t minV,
+                     uint32_t maxV, uint32_t* out) {
+  if (v.isNull()) {
+    *out = def;
+    return true;
+  }
+  if (v.is<bool>() || !v.is<uint32_t>()) return false;
+  uint32_t x = v.as<uint32_t>();
+  if (x < minV || x > maxV) return false;
+  *out = x;
+  return true;
+}
+
+typedef enum { TAG_PARSE_OK, TAG_PARSE_SKIP, TAG_PARSE_NO_MEMORY } tag_parse_result_t;
+
+// Parses one array entry into *tag. On TAG_PARSE_SKIP one fault has been
+// recorded; on TAG_PARSE_OK *tag owns three malloc'd strings.
+static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
+                                        const tag_config_t* accepted,
+                                        uint16_t acceptedCount,
+                                        tag_config_t* tag, config_status_t* st) {
+  memset(tag, 0, sizeof(*tag));
+
+  char label[24];
+  JsonVariantConst idV = v["tagId"];
+  if (!idV.is<bool>() && idV.is<uint32_t>()) {
+    tag->tagId = idV.as<uint32_t>();
+    snprintf(label, sizeof(label), "tag %lu", (unsigned long)tag->tagId);
+  } else {
+    tag->tagId = 0;  // today's behaviour for a missing/invalid tagId
+    snprintf(label, sizeof(label), "tag[%lu]", (unsigned long)index);
+  }
+
+#define SKIP(reason)                                                  \
+  do {                                                                \
+    config_status_add_fault(st, "%s: %s, skipped", label, reason);    \
+    return TAG_PARSE_SKIP;                                            \
+  } while (0)
+
+  if (!v.is<JsonObjectConst>()) SKIP("not an object");
+
+  JsonVariantConst dtV = v["dataType"];
+  if (dtV.isNull()) SKIP("missing dataType");
+  if (!parse_data_type(str_or_null(dtV), &tag->dataType)) SKIP("unknown dataType");
+
+  bool unknownSource = false, unknownTopicType = false, unknownAccess = false,
+       unknownWordOrder = false;
+  tag->source = parse_source(v["source"], &unknownSource);
+  tag->topicType = parse_topic_type(v["topicType"], &unknownTopicType);
+  tag->access = parse_access(v["access"], &unknownAccess);
+
+  if (tag->source == TAG_SOURCE_MODBUS) {
+    JsonVariantConst mbV = v["modbus"];
+    if (!mbV.is<JsonObjectConst>()) SKIP("MODBUS source without modbus object");
+    JsonObjectConst mb = mbV.as<JsonObjectConst>();
+    uint32_t slave = 0, addr = 0, qty = 0, fc = 0;
+    if (!opt_uint(mb["slaveId"], 1, 1, 247, &slave)) SKIP("slaveId not in 1..247");
+    if (!opt_uint(mb["address"], 0, 0, 65535, &addr)) SKIP("invalid address");
+    if (!opt_uint(mb["quantity"], 1, 0, 65535, &qty) ||
+        !quantity_matches(tag->dataType, qty))
+      SKIP("quantity does not match dataType");
+    if (!opt_uint(mb["functionCode"], 3, 0, 255, &fc)) SKIP("invalid functionCode");
+    tag->sourceConfig.modbus.slaveId = (uint8_t)slave;
+    tag->sourceConfig.modbus.address = (uint16_t)addr;
+    tag->sourceConfig.modbus.quantity = (uint16_t)qty;
+    tag->sourceConfig.modbus.functionCode = (uint8_t)fc;
+    tag->sourceConfig.modbus.wordOrder = parse_word_order(mb["wordOrder"], &unknownWordOrder);
+  }
+
+  const char* topic = str_or_null(v["topic"]);
+  if (topic == NULL || topic[0] == '\0') SKIP("missing or empty topic");
+
+  for (uint16_t i = 0; i < acceptedCount; i++) {
+    if (accepted[i].tagId == tag->tagId) SKIP("duplicate tagId");
+  }
+#undef SKIP
+
+  tag->name = dup_str(str_or_null(v["name"]));
+  tag->unit = dup_str(str_or_null(v["unit"]));
+  tag->topic = dup_str(topic);
+  if (tag->name == NULL || tag->unit == NULL || tag->topic == NULL) {
+    free_tag_strings(tag);
+    return TAG_PARSE_NO_MEMORY;
+  }
+
+  if (unknownSource) config_status_add_fault(st, "%s: unknown source, default used", label);
+  if (unknownTopicType) config_status_add_fault(st, "%s: unknown topicType, default used", label);
+  if (unknownAccess) config_status_add_fault(st, "%s: unknown access, default used", label);
+  if (unknownWordOrder) config_status_add_fault(st, "%s: unknown wordOrder, default used", label);
+  return TAG_PARSE_OK;
+}
+
+sys_status_t config_parse_tags(const char* text, size_t len,
+                               config_tag_list_t* out, config_status_t* st) {
+  if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
+  out->tags = NULL;
+  out->count = 0;
+  st->tagsLoaded = 0;
+  st->tagsSkipped = 0;
+  st->tagsSource = CONFIG_SOURCE_DEFAULTS;
+
+  if (text == NULL || len == 0) {
+    config_status_add_fault(st, "tag_config.json: missing or empty, 0 tags");
+    return SYS_OK;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, text, len);
+  if (err == DeserializationError::NoMemory) {
+    config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
+    return SYS_ERR_NO_MEMORY;
+  }
+  if (err) {
+    config_status_add_fault(st, "tag_config.json: invalid JSON (%s), 0 tags", err.c_str());
+    return SYS_OK;
+  }
+  if (!doc.is<JsonArrayConst>()) {
+    config_status_add_fault(st, "tag_config.json: root not an array, 0 tags");
+    return SYS_OK;
+  }
+
+  st->tagsSource = CONFIG_SOURCE_FILE;
+  JsonArrayConst arr = doc.as<JsonArrayConst>();
+  size_t total = arr.size();
+  if (total == 0) return SYS_OK;
+
+  size_t cap = total > UINT16_MAX ? UINT16_MAX : total;
+  tag_config_t* tags = (tag_config_t*)calloc(cap, sizeof(tag_config_t));
+  if (tags == NULL) {
+    st->tagsSource = CONFIG_SOURCE_DEFAULTS;
+    config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
+    return SYS_ERR_NO_MEMORY;
+  }
+  out->tags = tags;
+
+  size_t index = 0;
+  for (JsonVariantConst v : arr) {
+    if (index >= cap) break;
+    tag_parse_result_t r = parse_one_tag(v, index, tags, out->count, &tags[out->count], st);
+    if (r == TAG_PARSE_OK) {
+      out->count++;
+    } else if (r == TAG_PARSE_SKIP) {
+      if (st->tagsSkipped < UINT16_MAX) st->tagsSkipped++;
+    } else {
+      config_tag_list_free(out);
+      st->tagsSkipped = 0;
+      st->tagsSource = CONFIG_SOURCE_DEFAULTS;
+      config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
+      return SYS_ERR_NO_MEMORY;
+    }
+    index++;
+  }
+  if (total > cap) {
+    size_t extra = total - cap;
+    uint32_t skipped = (uint32_t)st->tagsSkipped + (uint32_t)extra;
+    st->tagsSkipped = skipped > UINT16_MAX ? UINT16_MAX : (uint16_t)skipped;
+    config_status_add_fault(st, "tag_config.json: more than %u tags, rest skipped",
+                            (unsigned)UINT16_MAX);
+  }
+
+  if (out->count == 0) {
+    free(out->tags);
+    out->tags = NULL;
+  }
+  st->tagsLoaded = out->count;
+  return SYS_OK;
+}
