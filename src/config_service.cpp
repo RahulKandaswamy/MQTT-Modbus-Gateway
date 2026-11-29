@@ -12,6 +12,10 @@
 #define TAG_CONFIG_PATH "/tag_config.json"
 // Larger files are treated as invalid content (defaults + fault).
 #define SYSTEM_CONFIG_MAX_BYTES (16u * 1024u)
+// 256 KB assumes PSRAM (BOARD_HAS_PSRAM: large malloc()s are served from the
+// 8 MB PSRAM). The file buffer plus the parsed JsonDocument need roughly
+// 2-3x the file size; internal SRAM alone could not hold that. Lower this
+// limit for a board without PSRAM.
 #define TAG_CONFIG_MAX_BYTES (256u * 1024u)
 
 // Parsed system config; the string fields of the service configs below point
@@ -27,7 +31,6 @@ static publisher_config_t gPubConfig;
 static portal_config_t gPortalConfig;
 
 static bool gConfigLoaded = false;
-static sys_status_t gInitResult = SYS_OK;
 
 static void log_fault(const char* msg) { LOG_WARN(MODULE, "%s", msg); }
 
@@ -73,50 +76,63 @@ static void apply_system_config(void) {
   gPortalConfig.password = gSystem.portalPassword;
 }
 
+typedef enum {
+  FILE_READ_OK,      // *buf/*len hold the content
+  FILE_READ_MISSING, // missing or empty: the parser reports it
+  FILE_READ_FAILED   // not usable; `reason` says why (adapter reports it)
+} file_read_t;
+
 // Reads a whole file into a malloc'd, NUL-terminated buffer.
-// *buf = NULL, *len = 0 when the file is missing, empty or too large (the
-// parser then reports "missing or empty"; "too large" is reported here).
-// Returns SYS_ERR_NO_MEMORY only when the buffer allocation fails.
-static sys_status_t read_file(const char* path, size_t maxBytes, char** buf, size_t* len) {
+static file_read_t read_file(const char* path, size_t maxBytes, char** buf, size_t* len,
+                             char* reason, size_t reasonLen) {
   *buf = NULL;
   *len = 0;
-  if (!gStatus.fsMounted) return SYS_OK;
+  if (!gStatus.fsMounted) {
+    snprintf(reason, reasonLen, "no filesystem");
+    return FILE_READ_FAILED;
+  }
 
   File file = LittleFS.open(path, "r");
-  if (!file) return SYS_OK;
+  if (!file) return FILE_READ_MISSING;
 
   size_t size = file.size();
-  if (size == 0) {
-    file.close();
-    return SYS_OK;
-  }
-  if (size > maxBytes) {
-    file.close();
-    config_status_add_fault(&gStatus, "%s: larger than %lu bytes, ignored", path + 1,
-                            (unsigned long)maxBytes);
-    return SYS_OK;
+  switch (config_check_file_size(size, maxBytes)) {
+    case CONFIG_FILE_SIZE_EMPTY:
+      file.close();
+      return FILE_READ_MISSING;
+    case CONFIG_FILE_SIZE_TOO_LARGE:
+      file.close();
+      snprintf(reason, reasonLen, "larger than %lu bytes", (unsigned long)maxBytes);
+      return FILE_READ_FAILED;
+    case CONFIG_FILE_SIZE_OK:
+      break;
   }
 
+  // Buffer size follows the file size: failure is a file fault, not an error.
   char* data = (char*)malloc(size + 1);
   if (data == NULL) {
     file.close();
-    LOG_ERROR(MODULE, "No memory to read %s (%lu bytes)", path, (unsigned long)size);
-    return SYS_ERR_NO_MEMORY;
+    snprintf(reason, reasonLen, "not enough memory to read");
+    return FILE_READ_FAILED;
   }
   size_t got = file.readBytes(data, size);
   file.close();
   data[got] = '\0';
   *buf = data;
   *len = got;
-  return SYS_OK;
+  return FILE_READ_OK;
 }
 
-static sys_status_t load_system_config(void) {
+static void load_system_config(void) {
   char* text = NULL;
   size_t len = 0;
-  sys_status_t readStatus = read_file(SYSTEM_CONFIG_PATH, SYSTEM_CONFIG_MAX_BYTES, &text, &len);
-
-  sys_status_t status = config_parse_system(text, len, &gSystem, &gStatus);
+  char reason[40];
+  if (read_file(SYSTEM_CONFIG_PATH, SYSTEM_CONFIG_MAX_BYTES, &text, &len, reason,
+                sizeof(reason)) == FILE_READ_FAILED) {
+    config_system_fallback(&gSystem, &gStatus, reason);
+  } else {
+    (void)config_parse_system(text, len, &gSystem, &gStatus);  // only fails on NULL args
+  }
   free(text);
   apply_system_config();
 
@@ -125,27 +141,26 @@ static sys_status_t load_system_config(void) {
   } else {
     LOG_WARN(MODULE, "System configuration: using built-in defaults");
   }
-  return readStatus != SYS_OK ? readStatus : status;
 }
 
-static sys_status_t load_tags_config(void) {
+static void load_tags_config(void) {
   char* text = NULL;
   size_t len = 0;
-  sys_status_t readStatus = read_file(TAG_CONFIG_PATH, TAG_CONFIG_MAX_BYTES, &text, &len);
-
+  char reason[40];
   config_tag_list_t list = {NULL, 0};
-  sys_status_t status = config_parse_tags(text, len, &list, &gStatus);
+  if (read_file(TAG_CONFIG_PATH, TAG_CONFIG_MAX_BYTES, &text, &len, reason,
+                sizeof(reason)) == FILE_READ_FAILED) {
+    config_tags_fallback(&list, &gStatus, reason);
+  } else {
+    (void)config_parse_tags(text, len, &list, &gStatus);  // only fails on NULL args
+  }
   free(text);
-  if (readStatus != SYS_OK) status = readStatus;
 
-  sys_status_t regStatus = tag_registry_init(list.count);
-  if (regStatus != SYS_OK) {
-    config_status_add_fault(&gStatus, "tag registry: no memory, 0 tags");
-    config_tag_list_free(&list);
-    gStatus.tagsLoaded = 0;
-    gStatus.tagsSource = CONFIG_SOURCE_DEFAULTS;
-    tag_registry_init(0);
-    return regStatus;
+  // Registry size follows the tag count: failure is a file fault (0 tags).
+  if (tag_registry_init(list.count) != SYS_OK) {
+    config_tags_fallback(&list, &gStatus, "not enough memory for registry");
+    (void)tag_registry_init(0);  // capacity 0 allocates nothing, cannot fail
+    return;
   }
 
   uint16_t added = 0;
@@ -165,11 +180,10 @@ static sys_status_t load_tags_config(void) {
 
   LOG_INFO(MODULE, "Loaded %u tags into registry (%u skipped)", (unsigned)tag_count(),
            (unsigned)gStatus.tagsSkipped);
-  return status;
 }
 
 sys_status_t config_init(void) {
-  if (gConfigLoaded) return gInitResult;
+  if (gConfigLoaded) return SYS_OK;
 
   config_status_reset(&gStatus);
   config_set_fault_hook(log_fault);
@@ -179,20 +193,24 @@ sys_status_t config_init(void) {
   if (gStatus.fsMounted) {
     LOG_INFO(MODULE, "Mounted LittleFS filesystem successfully");
   } else {
-    config_status_add_fault(&gStatus, "LittleFS mount failed, defaults used");
+    config_status_add_fault(&gStatus, "LittleFS mount failed");
   }
 
-  sys_status_t sysStatus = load_system_config();
-  sys_status_t tagStatus = load_tags_config();
+  load_system_config();
+  load_tags_config();
 
   if (config_has_faults(&gStatus)) {
     LOG_WARN(MODULE, "Configuration has %u fault(s)", (unsigned)gStatus.faultTotal);
+    if (gStatus.faultTotal > gStatus.faultCount) {
+      LOG_WARN(MODULE, "%u more faults suppressed",
+               (unsigned)(gStatus.faultTotal - gStatus.faultCount));
+    }
   }
 
   gConfigLoaded = true;
-  // Only allocation failures are errors; all getters are valid regardless.
-  gInitResult = (sysStatus != SYS_OK) ? sysStatus : tagStatus;
-  return gInitResult;
+  // Every file-content problem (including memory that grows with the file)
+  // is a fault in gStatus, never an error: boot must continue to the portal.
+  return SYS_OK;
 }
 
 const config_status_t* config_get_status(void) { return &gStatus; }

@@ -12,8 +12,9 @@
  *
  * Rule: bad file content never produces an error code. It produces defaults
  * (whole file or single field), skipped tags and fault messages in the status.
- * The only error returned is SYS_ERR_NO_MEMORY (allocation failed); the
- * outputs are still valid (defaults / zero tags) in that case.
+ * That includes running out of memory while parsing: the memory needed grows
+ * with the file, so it is a file fault (defaults / 0 tags), not an error.
+ * Otherwise the device would restart and re-read the same file forever.
  */
 
 #include <stdbool.h>
@@ -47,7 +48,9 @@ void config_status_reset(config_status_t* s);
 /* Records one fault (printf-style). Stores it (truncated to
  * CONFIG_FAULT_MSG_LEN - 1 chars, NUL-terminated) while faultCount <
  * CONFIG_MAX_FAULTS; faultTotal always counts (saturates at 65535).
- * Every fault is also passed to the fault hook, if one is set. */
+ * Stored faults are also passed to the fault hook, if one is set; faults past
+ * the cap are only counted (bounded logging: at most CONFIG_MAX_FAULTS hook
+ * calls per status). */
 void config_status_add_fault(config_status_t* s, const char* fmt, ...)
 #if defined(__GNUC__)
     __attribute__((format(printf, 2, 3)))
@@ -57,11 +60,26 @@ void config_status_add_fault(config_status_t* s, const char* fmt, ...)
 /* True if any fault was recorded or defaults were used for a file. */
 bool config_has_faults(const config_status_t* s);
 
-/* Optional sink called once per fault, at the moment it is recorded
+/* Optional sink called once per stored fault, at the moment it is recorded
  * (used by config_service to LOG_WARN). NULL disables. Messages never
  * contain configuration values, so no secrets reach it. */
 typedef void (*config_fault_hook_t)(const char* msg);
 void config_set_fault_hook(config_fault_hook_t hook);
+
+/* ------------------------------------------------------------- file checks */
+
+typedef enum {
+  CONFIG_FILE_SIZE_EMPTY = 0,     /* 0 bytes: treat like a missing file */
+  CONFIG_FILE_SIZE_OK = 1,
+  CONFIG_FILE_SIZE_TOO_LARGE = 2  /* > limit: do not read, use defaults */
+} config_file_size_t;
+
+config_file_size_t config_check_file_size(size_t size, size_t limit);
+
+/* Caps the memory one JSON document may use while parsing (bytes, 0 = no
+ * cap, the default). Exceeding it is reported like any other out-of-memory
+ * during parsing. Used by host tests to exercise that path. */
+void config_set_parse_memory_limit(size_t maxBytes);
 
 /* ------------------------------------------------------------ system config */
 
@@ -124,13 +142,20 @@ void config_system_defaults(config_system_t* out);
 
 /* Parses system_config.json content. text NULL or len 0 = file missing or
  * empty. File-level problems (missing, empty, invalid JSON, root not an
- * object) -> all defaults, status->systemSource = CONFIG_SOURCE_DEFAULTS,
- * one fault. Field-level problems (wrong type, out of range, too long,
- * unknown enum) -> default for that field, one fault each.
- * Returns SYS_OK, SYS_ERR_NO_MEMORY (defaults used) or SYS_ERR_INVALID_PARAM
- * (out/status NULL). */
+ * object, not enough memory to parse) -> all defaults,
+ * status->systemSource = CONFIG_SOURCE_DEFAULTS, one fault. Field-level
+ * problems (wrong type, out of range, too long, unknown enum) -> default for
+ * that field, one fault each.
+ * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* status);
+
+/* File-level failure detected outside the parser (file too large, no
+ * filesystem, read buffer not allocated): all defaults,
+ * systemSource = DEFAULTS, one fault "system_config.json: <reason>, defaults
+ * used". Keep `reason` short (<= 28 chars) so the message is not truncated. */
+void config_system_fallback(config_system_t* out, config_status_t* status,
+                            const char* reason);
 
 /* --------------------------------------------------------------- tag config */
 
@@ -140,18 +165,26 @@ typedef struct {
 } config_tag_list_t;
 
 /* Parses tag_config.json content into *out (must be empty or freed).
- * File-level problems (missing, empty, invalid JSON, root not an array) ->
- * 0 tags, status->tagsSource = CONFIG_SOURCE_DEFAULTS, one fault.
+ * File-level problems (missing, empty, invalid JSON, root not an array, not
+ * enough memory for the document or the tags) -> 0 tags,
+ * status->tagsSource = CONFIG_SOURCE_DEFAULTS, one fault.
  * An invalid tag is skipped (status->tagsSkipped++, one fault naming the tag
  * and the reason); unknown topicType/access/source/wordOrder keep the
- * default with a fault. Zero valid tags is a valid result.
- * Sets status->tagsLoaded = out->count.
+ * default with a fault. A missing modbus.quantity is derived from dataType
+ * (BOOL/UINT16/INT16 1, UINT32/INT32/FLOAT32 2, STRING 1). Zero valid tags
+ * is a valid result. Sets status->tagsLoaded = out->count.
  * Strings in out->tags[i] are owned by the list until moved out (set the
  * pointers to NULL after handing them over, e.g. to tag_registry_add()).
- * Returns SYS_OK, SYS_ERR_NO_MEMORY (list left empty) or
- * SYS_ERR_INVALID_PARAM (out/status NULL). */
+ * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_tags(const char* text, size_t len,
                                config_tag_list_t* out, config_status_t* status);
+
+/* File-level failure detected outside the parser (see
+ * config_system_fallback): frees *out, tagsLoaded = 0,
+ * tagsSource = DEFAULTS, one fault "tag_config.json: <reason>, 0 tags".
+ * tagsSkipped is left as is. Keep `reason` short (<= 38 chars). */
+void config_tags_fallback(config_tag_list_t* out, config_status_t* status,
+                          const char* reason);
 
 /* Frees every string still owned by the list and the array; leaves it empty. */
 void config_tag_list_free(config_tag_list_t* list);

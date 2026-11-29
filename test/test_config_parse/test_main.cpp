@@ -22,6 +22,7 @@ void setUp(void) {
   list.count = 0;
   hookCalls = 0;
   config_set_fault_hook(NULL);
+  config_set_parse_memory_limit(0);
 }
 
 void tearDown(void) { config_tag_list_free(&list); }
@@ -41,10 +42,51 @@ static bool fault_contains(const char* needle) {
   return false;
 }
 
+// Every built-in default, pinned literally (a changed default must fail here).
 static void assert_system_defaults(void) {
-  config_system_t d;
-  config_system_defaults(&d);
-  TEST_ASSERT_EQUAL_MEMORY(&d, &sys, sizeof(d));
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("1234", sys.wifi.password);
+  TEST_ASSERT_TRUE(sys.wifi.autoReconnect);
+  TEST_ASSERT_EQUAL_UINT32(20000, sys.wifi.reconnectTimeoutMs);
+
+  TEST_ASSERT_EQUAL_STRING("www.abcd.com", sys.mqtt.broker);
+  TEST_ASSERT_EQUAL_UINT16(1883, sys.mqtt.port);
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.mqtt.username);
+  TEST_ASSERT_EQUAL_STRING("1234", sys.mqtt.password);
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.mqtt.clientId);
+  TEST_ASSERT_FALSE(sys.mqtt.secure);
+  TEST_ASSERT_FALSE(sys.mqtt.cleanSession);
+  TEST_ASSERT_TRUE(sys.mqtt.autoReconnect);
+  TEST_ASSERT_EQUAL_UINT16(120, sys.mqtt.keepAlive);
+
+  TEST_ASSERT_EQUAL_UINT32(9600, sys.modbus.baudrate);
+  TEST_ASSERT_EQUAL(CONFIG_SERIAL_8N1, sys.modbus.serialConfig);
+  TEST_ASSERT_EQUAL_UINT8(17, sys.modbus.txPin);
+  TEST_ASSERT_EQUAL_UINT8(18, sys.modbus.rxPin);
+  TEST_ASSERT_EQUAL_UINT16(2000, sys.modbus.timeoutMs);
+
+  TEST_ASSERT_EQUAL_UINT32(10000, sys.scanIntervalMs);
+  TEST_ASSERT_EQUAL_UINT32(20000, sys.publishIntervalMs);
+
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+}
+
+// Reads a repository file (native tests run with cwd = project root).
+static char fileBuf[16384];
+static size_t read_repo_file(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (f == NULL) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "cannot open %s (cwd must be the project root)", path);
+    TEST_FAIL_MESSAGE(msg);
+  }
+  size_t n = fread(fileBuf, 1, sizeof(fileBuf) - 1, f);
+  int more = fgetc(f);
+  fclose(f);
+  TEST_ASSERT_TRUE_MESSAGE(more == EOF, "repo file larger than the test buffer");
+  fileBuf[n] = '\0';
+  return n;
 }
 
 // A fully valid Modbus tag; tests derive bad variants from it.
@@ -75,7 +117,10 @@ void test_system_corrupt_json_uses_defaults(void) {
   TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"wifi\": {\"ssid\": \"x\""));
   assert_system_defaults();
   TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
-  TEST_ASSERT_TRUE(fault_contains("invalid JSON"));
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  // Longest error name: the full message must still fit untruncated.
+  TEST_ASSERT_EQUAL_STRING("system_config.json: bad JSON (IncompleteInput), defaults used",
+                           st.faults[0]);
 }
 
 void test_system_root_array_uses_defaults(void) {
@@ -87,19 +132,45 @@ void test_system_root_array_uses_defaults(void) {
 
 void test_system_defaults_values(void) {
   config_system_defaults(&sys);
-  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
-  TEST_ASSERT_EQUAL_UINT32(20000, sys.wifi.reconnectTimeoutMs);
-  TEST_ASSERT_EQUAL_STRING("www.abcd.com", sys.mqtt.broker);
+  assert_system_defaults();
+}
+
+void test_system_not_enough_memory_to_parse_uses_defaults(void) {
+  config_set_parse_memory_limit(1);  // every JSON allocation fails
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"mqtt\":{\"broker\":\"b\",\"port\":1}}"));
+  assert_system_defaults();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: not enough memory to parse, defaults used",
+                           st.faults[0]);
+}
+
+void test_system_generous_memory_limit_still_parses(void) {
+  config_set_parse_memory_limit(64 * 1024);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"mqtt\":{\"broker\":\"b\",\"port\":1}}"));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("b", sys.mqtt.broker);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_system_fallback_one_fault_with_reason(void) {
+  sys.mqtt.port = 1;  // garbage that must be replaced
+  config_system_fallback(&sys, &st, "larger than 16384 bytes");
+  assert_system_defaults();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: larger than 16384 bytes, defaults used",
+                           st.faults[0]);
+}
+
+void test_system_shipped_file_parses_without_faults(void) {
+  size_t n = read_repo_file("data/system_config.json");
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system(fileBuf, n, &sys, &st));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("your_ssid", sys.wifi.ssid);
   TEST_ASSERT_EQUAL_UINT16(1883, sys.mqtt.port);
-  TEST_ASSERT_EQUAL_UINT16(120, sys.mqtt.keepAlive);
-  TEST_ASSERT_EQUAL_UINT32(9600, sys.modbus.baudrate);
   TEST_ASSERT_EQUAL(CONFIG_SERIAL_8N1, sys.modbus.serialConfig);
-  TEST_ASSERT_EQUAL_UINT8(17, sys.modbus.txPin);
-  TEST_ASSERT_EQUAL_UINT8(18, sys.modbus.rxPin);
-  TEST_ASSERT_EQUAL_UINT16(2000, sys.modbus.timeoutMs);
-  TEST_ASSERT_EQUAL_UINT32(10000, sys.scanIntervalMs);
-  TEST_ASSERT_EQUAL_UINT32(20000, sys.publishIntervalMs);
-  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
 }
 
 // ------------------------------------------------------------ system: content
@@ -288,7 +359,8 @@ void test_tags_corrupt_gives_zero_tags(void) {
   TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":1,"));
   TEST_ASSERT_EQUAL_UINT16(0, list.count);
   TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
-  TEST_ASSERT_TRUE(fault_contains("invalid JSON"));
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: bad JSON (IncompleteInput), 0 tags", st.faults[0]);
 }
 
 void test_tags_root_object_gives_zero_tags(void) {
@@ -351,19 +423,94 @@ void test_tags_valid_list(void) {
 }
 
 void test_tags_example_file_parses(void) {
-  // Content of tags.json (the shipped example).
-  const char* json =
-      "[{\"tagId\":2,\"name\":\"MODE-YT\",\"unit\":\"Status\",\"topic\":\"XP/TW-01/MODE-YT-100\","
-      "\"topicType\":\"PUBLISH\",\"source\":\"MODBUS\",\"access\":\"READ_ONLY\","
-      "\"dataType\":\"TAG_BOOL\",\"modbus\":{\"slaveId\":2,\"address\":12,\"quantity\":1,"
-      "\"functionCode\":1,\"wordOrder\":\"WORD_CDAB\"}},"
-      "{\"tagId\":4,\"name\":\"RSP-YT\",\"unit\":\"Status\",\"topic\":\"XP/TW-01/RSP-YT-101\","
-      "\"topicType\":\"PUBLISH\",\"source\":\"MODBUS\",\"access\":\"READ_ONLY\","
-      "\"dataType\":\"TAG_BOOL\",\"modbus\":{\"slaveId\":2,\"address\":13,\"quantity\":1,"
-      "\"functionCode\":1,\"wordOrder\":\"WORD_CDAB\"}}]";
-  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  size_t n = read_repo_file("tags.json");
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_tags(fileBuf, n, &list, &st));
   TEST_ASSERT_EQUAL_UINT16(2, list.count);
   TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_tags_shipped_file_parses_without_faults(void) {
+  size_t n = read_repo_file("data/tag_config.json");
+  TEST_ASSERT_TRUE(n > 0);  // must not be the old 0-byte file
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_tags(fileBuf, n, &list, &st));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.tagsSource);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT16(0, st.tagsSkipped);
+}
+
+void test_tags_not_enough_memory_to_parse_gives_zero_tags(void) {
+  char json[512];
+  snprintf(json, sizeof(json), "[%s]", TAG_OK(1, "a"));
+  config_set_parse_memory_limit(1);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_NULL(list.tags);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: not enough memory to parse, 0 tags", st.faults[0]);
+}
+
+void test_tags_fallback_frees_list_one_fault(void) {
+  char json[512];
+  snprintf(json, sizeof(json), "[%s]", TAG_OK(1, "a"));
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  config_tags_fallback(&list, &st, "not enough memory for registry");
+  TEST_ASSERT_NULL(list.tags);
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.tagsLoaded);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: not enough memory for registry, 0 tags",
+                           st.faults[0]);
+}
+
+void test_tags_omitted_quantity_derived_from_datatype(void) {
+  const char* json =
+      "["
+      "{\"tagId\":1,\"topic\":\"a\",\"dataType\":\"TAG_UINT32\",\"modbus\":{}},"
+      "{\"tagId\":2,\"topic\":\"b\",\"dataType\":\"TAG_INT32\",\"modbus\":{}},"
+      "{\"tagId\":3,\"topic\":\"c\",\"dataType\":\"TAG_FLOAT32\",\"modbus\":{}},"
+      "{\"tagId\":4,\"topic\":\"d\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}},"
+      "{\"tagId\":5,\"topic\":\"e\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}},"
+      "{\"tagId\":6,\"topic\":\"f\",\"dataType\":\"TAG_STRING\",\"modbus\":{}}"
+      "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(6, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT16(2, list.tags[0].sourceConfig.modbus.quantity);
+  TEST_ASSERT_EQUAL_UINT16(2, list.tags[1].sourceConfig.modbus.quantity);
+  TEST_ASSERT_EQUAL_UINT16(2, list.tags[2].sourceConfig.modbus.quantity);
+  TEST_ASSERT_EQUAL_UINT16(1, list.tags[3].sourceConfig.modbus.quantity);
+  TEST_ASSERT_EQUAL_UINT16(1, list.tags[4].sourceConfig.modbus.quantity);
+  TEST_ASSERT_EQUAL_UINT16(1, list.tags[5].sourceConfig.modbus.quantity);
+}
+
+void test_tags_word_orders_and_can_source(void) {
+  const char* json =
+      "["
+      "{\"tagId\":1,\"topic\":\"a\",\"dataType\":\"TAG_UINT32\","
+      "\"modbus\":{\"quantity\":2,\"wordOrder\":\"WORD_ABCD\"}},"
+      "{\"tagId\":2,\"topic\":\"b\",\"dataType\":\"TAG_UINT32\","
+      "\"modbus\":{\"quantity\":2,\"wordOrder\":\"WORD_BADC\"}},"
+      "{\"tagId\":3,\"topic\":\"c\",\"dataType\":\"TAG_UINT32\","
+      "\"modbus\":{\"quantity\":2,\"wordOrder\":\"WORD_CDAB\"}},"
+      "{\"tagId\":4,\"topic\":\"d\",\"source\":\"CAN\",\"dataType\":\"TAG_UINT16\"}"
+      "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(4, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL(WORD_ABCD, list.tags[0].sourceConfig.modbus.wordOrder);
+  TEST_ASSERT_EQUAL(WORD_BADC, list.tags[1].sourceConfig.modbus.wordOrder);
+  TEST_ASSERT_EQUAL(WORD_CDAB, list.tags[2].sourceConfig.modbus.wordOrder);
+  TEST_ASSERT_EQUAL(TAG_SOURCE_CAN, list.tags[3].source);
+}
+
+void test_check_file_size(void) {
+  TEST_ASSERT_EQUAL(CONFIG_FILE_SIZE_EMPTY, config_check_file_size(0, 100));
+  TEST_ASSERT_EQUAL(CONFIG_FILE_SIZE_OK, config_check_file_size(1, 100));
+  TEST_ASSERT_EQUAL(CONFIG_FILE_SIZE_OK, config_check_file_size(100, 100));
+  TEST_ASSERT_EQUAL(CONFIG_FILE_SIZE_TOO_LARGE, config_check_file_size(101, 100));
 }
 
 void test_tags_missing_optional_fields_use_defaults(void) {
@@ -479,9 +626,48 @@ void test_tags_skip_non_object_entry_by_index(void) {
   assert_skipped_with("42", "tag[1]: not an object");
 }
 
-void test_tags_skip_named_by_index_without_tag_id(void) {
-  assert_skipped_with("{\"topic\":\"x\",\"dataType\":\"TAG_NOPE\",\"modbus\":{}}",
-                      "tag[1]: unknown dataType");
+void test_tags_skip_missing_tag_id(void) {
+  assert_skipped_with("{\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+                      "tag[1]: missing tagId");
+}
+
+void test_tags_skip_tag_id_string(void) {
+  assert_skipped_with("{\"tagId\":\"5\",\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+                      "tag[1]: invalid tagId");
+}
+
+void test_tags_skip_tag_id_negative(void) {
+  assert_skipped_with("{\"tagId\":-1,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+                      "tag[1]: invalid tagId");
+}
+
+void test_tags_skip_tag_id_fractional(void) {
+  assert_skipped_with("{\"tagId\":2.5,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+                      "tag[1]: invalid tagId");
+}
+
+void test_tags_skip_tag_id_above_uint32(void) {
+  assert_skipped_with(
+      "{\"tagId\":4294967296,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+      "tag[1]: invalid tagId");
+}
+
+void test_tags_skip_tag_id_bool(void) {
+  assert_skipped_with("{\"tagId\":true,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+                      "tag[1]: invalid tagId");
+}
+
+void test_tags_tag_id_max_uint32_accepted(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":4294967295,\"topic\":\"x\","
+                                       "\"dataType\":\"TAG_BOOL\",\"modbus\":{}}]"));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT32(4294967295UL, list.tags[0].tagId);
+}
+
+void test_tags_skip_explicit_quantity_mismatch_still_skipped(void) {
+  assert_skipped_with("{\"tagId\":9,\"topic\":\"x\",\"dataType\":\"TAG_FLOAT32\","
+                      "\"modbus\":{\"quantity\":1}}",
+                      "tag 9: quantity does not match dataType");
 }
 
 void test_tags_skip_address_out_of_range(void) {
@@ -584,7 +770,7 @@ void test_faults_cap_at_max_while_total_counts(void) {
   TEST_ASSERT_EQUAL_UINT16(12, st.tagsSkipped);
   TEST_ASSERT_EQUAL_UINT8(CONFIG_MAX_FAULTS, st.faultCount);
   TEST_ASSERT_EQUAL_UINT16(12, st.faultTotal);
-  TEST_ASSERT_EQUAL(12, hookCalls);  // every fault reaches the log hook once
+  TEST_ASSERT_EQUAL(CONFIG_MAX_FAULTS, hookCalls);  // logging is bounded to stored faults
   TEST_ASSERT_TRUE(fault_contains("tag 100:"));
   TEST_ASSERT_TRUE(fault_contains("tag 107:"));
   TEST_ASSERT_FALSE(fault_contains("tag 108:"));
@@ -651,6 +837,10 @@ int main(int, char**) {
   RUN_TEST(test_system_corrupt_json_uses_defaults);
   RUN_TEST(test_system_root_array_uses_defaults);
   RUN_TEST(test_system_defaults_values);
+  RUN_TEST(test_system_not_enough_memory_to_parse_uses_defaults);
+  RUN_TEST(test_system_generous_memory_limit_still_parses);
+  RUN_TEST(test_system_fallback_one_fault_with_reason);
+  RUN_TEST(test_system_shipped_file_parses_without_faults);
   RUN_TEST(test_system_valid_full_file);
   RUN_TEST(test_system_empty_object_uses_defaults_without_faults);
   RUN_TEST(test_system_field_wrong_type_defaults_that_field);
@@ -674,6 +864,12 @@ int main(int, char**) {
   RUN_TEST(test_tags_empty_array_is_valid_zero_tags);
   RUN_TEST(test_tags_valid_list);
   RUN_TEST(test_tags_example_file_parses);
+  RUN_TEST(test_tags_shipped_file_parses_without_faults);
+  RUN_TEST(test_tags_not_enough_memory_to_parse_gives_zero_tags);
+  RUN_TEST(test_tags_fallback_frees_list_one_fault);
+  RUN_TEST(test_tags_omitted_quantity_derived_from_datatype);
+  RUN_TEST(test_tags_word_orders_and_can_source);
+  RUN_TEST(test_check_file_size);
   RUN_TEST(test_tags_missing_optional_fields_use_defaults);
   RUN_TEST(test_tags_skip_missing_datatype);
   RUN_TEST(test_tags_skip_unknown_datatype);
@@ -689,7 +885,14 @@ int main(int, char**) {
   RUN_TEST(test_tags_skip_empty_topic);
   RUN_TEST(test_tags_skip_duplicate_tag_id_keeps_first);
   RUN_TEST(test_tags_skip_non_object_entry_by_index);
-  RUN_TEST(test_tags_skip_named_by_index_without_tag_id);
+  RUN_TEST(test_tags_skip_missing_tag_id);
+  RUN_TEST(test_tags_skip_tag_id_string);
+  RUN_TEST(test_tags_skip_tag_id_negative);
+  RUN_TEST(test_tags_skip_tag_id_fractional);
+  RUN_TEST(test_tags_skip_tag_id_above_uint32);
+  RUN_TEST(test_tags_skip_tag_id_bool);
+  RUN_TEST(test_tags_tag_id_max_uint32_accepted);
+  RUN_TEST(test_tags_skip_explicit_quantity_mismatch_still_skipped);
   RUN_TEST(test_tags_skip_address_out_of_range);
   RUN_TEST(test_tags_quantity_rules_per_type);
   RUN_TEST(test_tags_non_modbus_source_needs_no_modbus_object);

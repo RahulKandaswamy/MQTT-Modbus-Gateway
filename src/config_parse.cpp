@@ -5,13 +5,77 @@
 
 #include <ArduinoJson.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* ============================================================ JSON memory */
+
+namespace {
+
+// malloc-backed ArduinoJson allocator that can cap the bytes one document
+// uses (config_set_parse_memory_limit). Each block carries its size in a
+// header so reallocate/deallocate can keep the running total.
+class LimitedAllocator : public ArduinoJson::Allocator {
+ public:
+  void setLimit(size_t limit) { limit_ = limit; }
+
+  void* allocate(size_t size) override {
+    if (limit_ != 0 && (size > limit_ || used_ > limit_ - size)) return NULL;
+    Header* h = (Header*)malloc(sizeof(Header) + size);
+    if (h == NULL) return NULL;
+    h->size = size;
+    used_ += size;
+    return h + 1;
+  }
+
+  void deallocate(void* ptr) override {
+    if (ptr == NULL) return;
+    Header* h = (Header*)ptr - 1;
+    used_ -= h->size;
+    free(h);
+  }
+
+  void* reallocate(void* ptr, size_t newSize) override {
+    if (ptr == NULL) return allocate(newSize);
+    Header* h = (Header*)ptr - 1;
+    size_t oldSize = h->size;
+    if (limit_ != 0 && newSize > oldSize) {
+      size_t grow = newSize - oldSize;
+      if (grow > limit_ || used_ > limit_ - grow) return NULL;
+    }
+    Header* nh = (Header*)realloc(h, sizeof(Header) + newSize);
+    if (nh == NULL) return NULL;  // old block still valid
+    nh->size = newSize;
+    used_ = used_ - oldSize + newSize;
+    return nh + 1;
+  }
+
+ private:
+  union Header {
+    size_t size;
+    max_align_t align;  // keeps the payload suitably aligned
+  };
+  size_t limit_ = 0;
+  size_t used_ = 0;
+};
+
+LimitedAllocator gJsonAllocator;
+
+}  // namespace
+
+void config_set_parse_memory_limit(size_t maxBytes) { gJsonAllocator.setLimit(maxBytes); }
+
 /* ================================================================== status */
 
 static config_fault_hook_t gFaultHook = NULL;
+
+config_file_size_t config_check_file_size(size_t size, size_t limit) {
+  if (size == 0) return CONFIG_FILE_SIZE_EMPTY;
+  if (size > limit) return CONFIG_FILE_SIZE_TOO_LARGE;
+  return CONFIG_FILE_SIZE_OK;
+}
 
 void config_set_fault_hook(config_fault_hook_t hook) { gFaultHook = hook; }
 
@@ -36,13 +100,15 @@ void config_status_add_fault(config_status_t* s, const char* fmt, ...) {
   }
   msg[sizeof(msg) - 1] = '\0';
 
+  if (s->faultTotal < UINT16_MAX) s->faultTotal++;
+
+  // Only stored faults reach the hook: logging stays bounded (USB-CDC writes
+  // can block when no host reads, and this runs before the portal starts).
   if (s->faultCount < CONFIG_MAX_FAULTS) {
     memcpy(s->faults[s->faultCount], msg, sizeof(msg));
     s->faultCount++;
+    if (gFaultHook != NULL) gFaultHook(msg);
   }
-  if (s->faultTotal < UINT16_MAX) s->faultTotal++;
-
-  if (gFaultHook != NULL) gFaultHook(msg);
 }
 
 bool config_has_faults(const config_status_t* s) {
@@ -188,32 +254,42 @@ static JsonObjectConst section(JsonObjectConst root, const char* key,
   return v.as<JsonObjectConst>();
 }
 
+void config_system_fallback(config_system_t* out, config_status_t* st,
+                            const char* reason) {
+  if (out != NULL) config_system_defaults(out);
+  if (st == NULL) return;
+  st->systemSource = CONFIG_SOURCE_DEFAULTS;
+  config_status_add_fault(st, "system_config.json: %s, defaults used",
+                          reason != NULL ? reason : "unusable");
+}
+
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* st) {
   if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
-  config_system_defaults(out);
-  st->systemSource = CONFIG_SOURCE_DEFAULTS;
 
   if (text == NULL || len == 0) {
-    config_status_add_fault(st, "system_config.json: missing or empty, defaults used");
+    config_system_fallback(out, st, "missing or empty");
     return SYS_OK;
   }
 
-  JsonDocument doc;
+  JsonDocument doc(&gJsonAllocator);
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
-    config_status_add_fault(st, "system_config.json: out of memory, defaults used");
-    return SYS_ERR_NO_MEMORY;
+    config_system_fallback(out, st, "not enough memory to parse");
+    return SYS_OK;
   }
   if (err) {
-    config_status_add_fault(st, "system_config.json: invalid JSON (%s), defaults used",
-                            err.c_str());
+    char reason[40];
+    snprintf(reason, sizeof(reason), "bad JSON (%s)", err.c_str());
+    config_system_fallback(out, st, reason);
     return SYS_OK;
   }
   if (!doc.is<JsonObjectConst>()) {
-    config_status_add_fault(st, "system_config.json: root not an object, defaults used");
+    config_system_fallback(out, st, "root not an object");
     return SYS_OK;
   }
+
+  config_system_defaults(out);
 
   st->systemSource = CONFIG_SOURCE_FILE;
   JsonObjectConst root = doc.as<JsonObjectConst>();
@@ -315,6 +391,22 @@ static bool parse_data_type(const char* s, tag_type_t* out) {
   return false;
 }
 
+// Register count used when "quantity" is omitted (backward compatibility).
+static uint32_t default_quantity(tag_type_t type) {
+  switch (type) {
+    case TAG_UINT32:
+    case TAG_INT32:
+    case TAG_FLOAT32:
+      return 2;
+    case TAG_BOOL:
+    case TAG_UINT16:
+    case TAG_INT16:
+    case TAG_STRING:
+      return 1;
+  }
+  return 1;
+}
+
 static bool quantity_matches(tag_type_t type, uint32_t q) {
   switch (type) {
     case TAG_BOOL:
@@ -400,11 +492,11 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
 
   char label[24];
   JsonVariantConst idV = v["tagId"];
-  if (!idV.is<bool>() && idV.is<uint32_t>()) {
+  bool idValid = !idV.is<bool>() && idV.is<uint32_t>();
+  if (idValid) {
     tag->tagId = idV.as<uint32_t>();
     snprintf(label, sizeof(label), "tag %lu", (unsigned long)tag->tagId);
   } else {
-    tag->tagId = 0;  // today's behaviour for a missing/invalid tagId
     snprintf(label, sizeof(label), "tag[%lu]", (unsigned long)index);
   }
 
@@ -415,6 +507,8 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
   } while (0)
 
   if (!v.is<JsonObjectConst>()) SKIP("not an object");
+  if (idV.isNull()) SKIP("missing tagId");
+  if (!idValid) SKIP("invalid tagId");
 
   JsonVariantConst dtV = v["dataType"];
   if (dtV.isNull()) SKIP("missing dataType");
@@ -433,7 +527,7 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
     uint32_t slave = 0, addr = 0, qty = 0, fc = 0;
     if (!opt_uint(mb["slaveId"], 1, 1, 247, &slave)) SKIP("slaveId not in 1..247");
     if (!opt_uint(mb["address"], 0, 0, 65535, &addr)) SKIP("invalid address");
-    if (!opt_uint(mb["quantity"], 1, 0, 65535, &qty) ||
+    if (!opt_uint(mb["quantity"], default_quantity(tag->dataType), 0, 65535, &qty) ||
         !quantity_matches(tag->dataType, qty))
       SKIP("quantity does not match dataType");
     if (!opt_uint(mb["functionCode"], 3, 0, 255, &fc)) SKIP("invalid functionCode");
@@ -467,6 +561,16 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
   return TAG_PARSE_OK;
 }
 
+void config_tags_fallback(config_tag_list_t* out, config_status_t* st,
+                          const char* reason) {
+  config_tag_list_free(out);
+  if (st == NULL) return;
+  st->tagsLoaded = 0;
+  st->tagsSource = CONFIG_SOURCE_DEFAULTS;
+  config_status_add_fault(st, "tag_config.json: %s, 0 tags",
+                          reason != NULL ? reason : "unusable");
+}
+
 sys_status_t config_parse_tags(const char* text, size_t len,
                                config_tag_list_t* out, config_status_t* st) {
   if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
@@ -474,25 +578,26 @@ sys_status_t config_parse_tags(const char* text, size_t len,
   out->count = 0;
   st->tagsLoaded = 0;
   st->tagsSkipped = 0;
-  st->tagsSource = CONFIG_SOURCE_DEFAULTS;
 
   if (text == NULL || len == 0) {
-    config_status_add_fault(st, "tag_config.json: missing or empty, 0 tags");
+    config_tags_fallback(out, st, "missing or empty");
     return SYS_OK;
   }
 
-  JsonDocument doc;
+  JsonDocument doc(&gJsonAllocator);
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
-    config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
-    return SYS_ERR_NO_MEMORY;
+    config_tags_fallback(out, st, "not enough memory to parse");
+    return SYS_OK;
   }
   if (err) {
-    config_status_add_fault(st, "tag_config.json: invalid JSON (%s), 0 tags", err.c_str());
+    char reason[40];
+    snprintf(reason, sizeof(reason), "bad JSON (%s)", err.c_str());
+    config_tags_fallback(out, st, reason);
     return SYS_OK;
   }
   if (!doc.is<JsonArrayConst>()) {
-    config_status_add_fault(st, "tag_config.json: root not an array, 0 tags");
+    config_tags_fallback(out, st, "root not an array");
     return SYS_OK;
   }
 
@@ -501,12 +606,12 @@ sys_status_t config_parse_tags(const char* text, size_t len,
   size_t total = arr.size();
   if (total == 0) return SYS_OK;
 
+  // Memory for the tags grows with the file: failure is a file fault.
   size_t cap = total > UINT16_MAX ? UINT16_MAX : total;
   tag_config_t* tags = (tag_config_t*)calloc(cap, sizeof(tag_config_t));
   if (tags == NULL) {
-    st->tagsSource = CONFIG_SOURCE_DEFAULTS;
-    config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
-    return SYS_ERR_NO_MEMORY;
+    config_tags_fallback(out, st, "not enough memory for tags");
+    return SYS_OK;
   }
   out->tags = tags;
 
@@ -519,11 +624,9 @@ sys_status_t config_parse_tags(const char* text, size_t len,
     } else if (r == TAG_PARSE_SKIP) {
       if (st->tagsSkipped < UINT16_MAX) st->tagsSkipped++;
     } else {
-      config_tag_list_free(out);
       st->tagsSkipped = 0;
-      st->tagsSource = CONFIG_SOURCE_DEFAULTS;
-      config_status_add_fault(st, "tag_config.json: out of memory, 0 tags");
-      return SYS_ERR_NO_MEMORY;
+      config_tags_fallback(out, st, "not enough memory for tags");
+      return SYS_OK;
     }
     index++;
   }
