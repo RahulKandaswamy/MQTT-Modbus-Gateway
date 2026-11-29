@@ -98,3 +98,9 @@ Supported values: `topicType` PUBLISH | SUBSCRIBE; `access` READ_ONLY | WRITE_ON
 
 All versions are pinned in `platformio.ini` (platform, git tag or commit for each library).
 Upgrade them deliberately in a dedicated commit and let CI confirm the build.
+
+## Versioning and releases
+
+Releases follow Semantic Versioning (`vMAJOR.MINOR.PATCH` tags on `main`) with a simplified
+Git Flow branching model (`main`, `develop`, `feature/`, `fix/`, `release/`, `hotfix/`).
+See [docs/VERSIONING.md](docs/VERSIONING.md) for the rules and the release process.
