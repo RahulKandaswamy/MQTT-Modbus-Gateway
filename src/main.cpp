@@ -1,4 +1,23 @@
+/**
+ * @file main.cpp
+ * @brief Application entry point and service lifecycle mediator.
+ *
+ * Boot runs one ordered step table through the host-tested runner in
+ * system_boot.cpp:
+ *  - RECOVERY group: logger, config, event loop, Wi-Fi and the web portal.
+ *    These come first so the setup hotspot and portal are up even if every
+ *    field service fails.
+ *  - FIELD group: tag runtime, Modbus, dispatcher, acquisition, publisher,
+ *    subscriber, MQTT. Failures are recorded and logged, never fatal; a start
+ *    step is skipped if the init it depends on failed.
+ * Faults are readable via system_get_boot_status() (system_boot.h).
+ *
+ * After boot, app_event_handler starts/stops MQTT and the publisher/subscriber
+ * on network and broker state changes.
+ */
 #include <Arduino.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include "logger.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
@@ -15,97 +34,79 @@
 #include "alert_service.h"
 #include "config_service.h"
 #include "system_service.h"
+#include "system_boot.h"
 
 #define MODULE "APP"
 
+// Delay before restarting when a RECOVERY step runs out of memory, so the log
+// line can be read on the serial console.
+#define BOOT_OOM_RESTART_DELAY_MS 5000UL
+
+static bool gLoggerReady = false;
+
 /**
- * @brief Handles critical system-level initialization and execution errors.
- * 
- * If a critical memory allocation or configuration failure occurs, this handler
- * logs the fault, posts a system fault event, and restarts the ESP32 if recovery is impossible.
- * 
- * @param status The system error code indicating the failure.
+ * @brief Logs through the logger, or straight to Serial if logger_init failed.
+ * Only used during boot (setup() context).
  */
-static void fault_handler(sys_status_t status){
-  LOG_ERROR(MODULE, "System fault occured");
+static void boot_log(log_level_t level, const char* fmt, ...){
+  char msg[240]; // logger_log formats into 256 bytes
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, args);
+  va_end(args);
 
-  switch(status){
-    case SYS_ERR_NO_MEMORY:
-      LOG_ERROR(MODULE, "Out of heap memory! Task/Queue creation failed.");
-      LOG_ERROR(MODULE, "Action: Restarting ESP32 in 5 seconds to recover...");
-      delay(5000);
-      esp_restart(); // ONLY reboot on actual memory exhaustion
-      break;
-
-    case SYS_ERR_INVALID_STATE:
-      LOG_ERROR(MODULE, "Module accessed in an invalid state (uninitialized).");
-      LOG_ERROR(MODULE, "Action: Check your setup() sequence to ensure all modules init before starting.");
-      event_post(APP_EVENTS, APP_EVENT_SYSTEM_FAULT, NULL, 0); 
-      break;
-
-    case SYS_ERR_INVALID_PARAM:
-      LOG_ERROR(MODULE, "Invalid configuration parameters (Null pointer passed).");
-      LOG_ERROR(MODULE, "Action: Inspect config structures (wifiConfig, mqttConfig, etc.) in app.cpp.");
-      event_post(APP_EVENTS, APP_EVENT_SYSTEM_FAULT, NULL, 0);
-      break;
-
-    case SYS_ERR_FAIL:
-      LOG_ERROR(MODULE, "General software execution failure.");
-      event_post(APP_EVENTS, APP_EVENT_SYSTEM_FAULT, NULL, 0);
-      break;
-      
-    default:
-      LOG_ERROR(MODULE, "Unknown system error (%d).", status);
-      break;
-  }      
+  if(gLoggerReady){
+    logger_log(level, MODULE, "%s", msg);
+    return;
+  }
+  const char* levelStr = (level == LOG_LEVEL_ERROR) ? "ERROR" : (level == LOG_LEVEL_WARN) ? "WARN" : "INFO";
+  Serial.printf("[%s] [%s] %s\n", levelStr, MODULE, msg);
 }
 
 /**
- * @file main.cpp
- * @brief Application Entry Point & Lifecycle Mediator.
- * 
- * Configures system-wide parameters, initializes all software modules in 
- * strict dependency order, and orchestrates the service lifecycle using 
- * event-driven callbacks triggered by network and MQTT state changes.
+ * @brief Event handler coordinating network and MQTT state changes.
+ *
+ * Runs on the default event loop task: must not block. The start/stop calls
+ * below return quickly (they only change state / create a task). A service
+ * that failed to initialise at boot answers SYS_ERR_INVALID_STATE; that is
+ * logged and otherwise ignored.
  */
-/**
- * @brief Main event handler coordinating the network and MQTT client state changes.
- * 
- * Decoupled event callbacks that manage the lifecycle of other services:
- * - APP_EVENT_NETWORK_UP: Starts the MQTT service once IP is acquired.
- * - APP_EVENT_NETWORK_DOWN: Stops the MQTT client when Wi-Fi connection drops.
- * - APP_EVENT_MQTT_CONNECTED: Starts publisher/subscriber tasks.
- * - APP_EVENT_MQTT_DISCONNECTED: Stops publisher/subscriber tasks.
- * 
- * @param eventHandlerArg User argument passed to the handler (unused).
- * @param eventBase The event loop base (e.g. APP_EVENTS).
- * @param eventId The specific event ID triggered.
- * @param eventData Pointer to optional event-specific payload data.
- */
- 
-
 static void app_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data){
+  sys_status_t status;
+
   switch(id){
     case APP_EVENT_NETWORK_UP:
       LOG_INFO(MODULE, "Network Up, starting mqtt");
-      mqtt_start();
+      status = mqtt_start();
+      if(status != SYS_OK) LOG_WARN(MODULE, "MQTT not started (%d)", (int)status);
       break;
 
     case APP_EVENT_NETWORK_DOWN:
       LOG_INFO(MODULE, "Network Down, stopping mqtt");
-      if(mqtt_get_state() != MQTT_STATE_STOPPED) mqtt_stop();
+      if(mqtt_get_state() == MQTT_STATE_RUNNING){
+        status = mqtt_stop();
+        if(status != SYS_OK) LOG_WARN(MODULE, "MQTT stop failed (%d)", (int)status);
+      }
       break;
 
     case APP_EVENT_MQTT_CONNECTED:
       LOG_INFO(MODULE, "Connected to mqtt broker, starting publisher and subscriber");
-      publisher_start();
-      subscriber_start();
+      status = publisher_start();
+      if(status != SYS_OK) LOG_WARN(MODULE, "Publisher not started (%d)", (int)status);
+      status = subscriber_start();
+      if(status != SYS_OK) LOG_WARN(MODULE, "Subscriber not started (%d)", (int)status);
       break;
 
     case APP_EVENT_MQTT_DISCONNECTED:
       LOG_WARN(MODULE, "Disconnected from mqtt broker, stopping publisher and subscriber");
-      if(publisher_get_state() != PUBLISHER_STATE_STOPPED) publisher_stop();
-      if(subscriber_get_state() != SUBSCRIBER_STATE_STOPPED) subscriber_stop();
+      if(publisher_get_state() == PUBLISHER_STATE_RUNNING){
+        status = publisher_stop();
+        if(status != SYS_OK) LOG_WARN(MODULE, "Publisher stop failed (%d)", (int)status);
+      }
+      if(subscriber_get_state() == SUBSCRIBER_STATE_RUNNING){
+        status = subscriber_stop();
+        if(status != SYS_OK) LOG_WARN(MODULE, "Subscriber stop failed (%d)", (int)status);
+      }
       break;
 
     case APP_EVENT_MODBUS_NETWORK_UP:
@@ -121,92 +122,151 @@ static void app_event_handler(void *arg, esp_event_base_t base, int32_t id, void
   }
 }
 
-sys_status_t app_init(){
-  sys_status_t status;
-  
-  status = logger_init();
-  if(status != SYS_OK) return status;
+/* ------------------------------------------------------------ boot steps */
 
-  status = config_init();
-  if(status != SYS_OK) return status;
-
-  status = event_init();
-  if(status != SYS_OK) return status;
-
-  status = event_register(APP_EVENTS, ESP_EVENT_ANY_ID, app_event_handler, NULL);
-  if(status != SYS_OK) return status;
-
-  // status = alert_init(); 
-  // if(status != SYS_OK) return status;
-
-  status = tag_runtime_init();
-  if(status != SYS_OK) return status;
-
-  status = web_server_init(config_get_portal());
-  if(status != SYS_OK) return status;
-
-  status = modbus_init(config_get_modbus());
-  if(status != SYS_OK) return status;
-
-  status = protocol_dispatcher_init();
-  if(status != SYS_OK) return status;
-
-  status = acquisition_init(config_get_acq());
-  if(status != SYS_OK) return status;
-
-  status = publisher_init(config_get_publisher());
-  if(status != SYS_OK) return status;
-  
-  status = subscriber_init();
-  if(status != SYS_OK) return status;
-
-  status = wifi_init(config_get_wifi());
-  if(status != SYS_OK) return status;
-
-  status = mqtt_init(config_get_mqtt());
-  if(status != SYS_OK) return status;
-
-  
-  return SYS_OK;
+static sys_status_t step_logger_init(void){
+  sys_status_t status = logger_init();
+  gLoggerReady = (status == SYS_OK);
+  return status;
 }
 
+static sys_status_t step_config_init(void){ return config_init(); }
+static sys_status_t step_event_init(void){ return event_init(); }
 
-sys_status_t app_start(){
-  sys_status_t status;
+static sys_status_t step_event_register(void){
+  return event_register(APP_EVENTS, ESP_EVENT_ANY_ID, app_event_handler, NULL);
+}
 
-  // status = alert_start();
-  // if(status != SYS_OK) return status;
-  
-  status = protocol_dispatcher_start();
-  if(status != SYS_OK) return status;
-  
-  status = acquisition_start();
-  if(status != SYS_OK) return status;
+static sys_status_t step_wifi_init(void){ return wifi_init(config_get_wifi()); }
 
-  status = wifi_start();
-  if(status != SYS_OK) return status;
+static sys_status_t step_web_server_init(void){
+  const portal_config_t* cfg = config_get_portal();
+  if(cfg == NULL) return SYS_ERR_INVALID_PARAM; // web_server_init does not check
+  return web_server_init(cfg);
+}
 
-  status = web_server_start();
-  if(status != SYS_OK) return status;
+static sys_status_t step_wifi_start(void){ return wifi_start(); }
+static sys_status_t step_web_server_start(void){ return web_server_start(); }
 
+static sys_status_t step_tag_runtime_init(void){ return tag_runtime_init(); }
+static sys_status_t step_modbus_init(void){ return modbus_init(config_get_modbus()); }
+static sys_status_t step_dispatcher_init(void){ return protocol_dispatcher_init(); }
+static sys_status_t step_acquisition_init(void){ return acquisition_init(config_get_acq()); }
+static sys_status_t step_publisher_init(void){ return publisher_init(config_get_publisher()); }
+static sys_status_t step_subscriber_init(void){ return subscriber_init(); }
+static sys_status_t step_mqtt_init(void){ return mqtt_init(config_get_mqtt()); }
+static sys_status_t step_dispatcher_start(void){ return protocol_dispatcher_start(); }
+static sys_status_t step_acquisition_start(void){ return acquisition_start(); }
+// static sys_status_t step_alert_init(void){ return alert_init(); }
+// static sys_status_t step_alert_start(void){ return alert_start(); }
 
-  return SYS_OK;
+// Names are what the portal shows; keep them < SYSTEM_BOOT_STEP_NAME_LEN chars.
+static const boot_step_t kBootSteps[] = {
+  // RECOVERY: must come up so the device can be reached without USB.
+  {"logger init",            BOOT_GROUP_RECOVERY, step_logger_init,       {NULL, NULL}},
+  {"config init",            BOOT_GROUP_RECOVERY, step_config_init,       {NULL, NULL}},
+  {"event init",             BOOT_GROUP_RECOVERY, step_event_init,        {NULL, NULL}},
+  {"event handler register", BOOT_GROUP_RECOVERY, step_event_register,    {"event init", NULL}},
+  {"wifi init",              BOOT_GROUP_RECOVERY, step_wifi_init,         {NULL, NULL}},
+  {"web server init",        BOOT_GROUP_RECOVERY, step_web_server_init,   {NULL, NULL}},
+  {"wifi start",             BOOT_GROUP_RECOVERY, step_wifi_start,        {"wifi init", NULL}},
+  {"web server start",       BOOT_GROUP_RECOVERY, step_web_server_start,  {"web server init", NULL}},
+
+  // FIELD: may fail; the portal keeps running.
+  // {"alert init",          BOOT_GROUP_FIELD,    step_alert_init,        {NULL, NULL}},
+  {"tag runtime init",       BOOT_GROUP_FIELD,    step_tag_runtime_init,  {NULL, NULL}},
+  {"modbus init",            BOOT_GROUP_FIELD,    step_modbus_init,       {NULL, NULL}},
+  {"dispatcher init",        BOOT_GROUP_FIELD,    step_dispatcher_init,   {NULL, NULL}},
+  {"acquisition init",       BOOT_GROUP_FIELD,    step_acquisition_init,  {NULL, NULL}},
+  {"publisher init",         BOOT_GROUP_FIELD,    step_publisher_init,    {NULL, NULL}},
+  {"subscriber init",        BOOT_GROUP_FIELD,    step_subscriber_init,   {NULL, NULL}},
+  {"mqtt init",              BOOT_GROUP_FIELD,    step_mqtt_init,         {NULL, NULL}},
+  // {"alert start",         BOOT_GROUP_FIELD,    step_alert_start,       {"alert init", NULL}},
+  {"dispatcher start",       BOOT_GROUP_FIELD,    step_dispatcher_start,  {"dispatcher init", NULL}},
+  {"acquisition start",      BOOT_GROUP_FIELD,    step_acquisition_start, {"acquisition init", "dispatcher start"}},
+};
+
+/**
+ * @brief Called by the runner after each step. Logs failures; restarts if a
+ * RECOVERY step ran out of memory (the portal cannot run without it).
+ * Runs in setup() context, so the delay is acceptable here.
+ */
+static void boot_step_result(const boot_step_t* step, sys_status_t status, bool skipped){
+  if(status == SYS_OK) return;
+
+  const char* group = (step->group == BOOT_GROUP_RECOVERY) ? "recovery" : "field";
+  if(skipped){
+    boot_log(LOG_LEVEL_WARN, "Boot step '%s' (%s) skipped: dependency not available", step->name, group);
+    return;
+  }
+  boot_log(LOG_LEVEL_ERROR, "Boot step '%s' (%s) failed (%d)", step->name, group, (int)status);
+
+  if(step->group == BOOT_GROUP_RECOVERY && status == SYS_ERR_NO_MEMORY){
+    boot_log(LOG_LEVEL_ERROR, "Out of heap memory in '%s': portal cannot run", step->name);
+    boot_log(LOG_LEVEL_ERROR, "Restarting in %lu ms", BOOT_OOM_RESTART_DELAY_MS);
+    delay(BOOT_OOM_RESTART_DELAY_MS);
+    esp_restart();
+  }
+}
+
+/**
+ * @brief Logs one summary line of the recorded boot faults.
+ */
+static void boot_log_fault_summary(const system_boot_status_t* bs){
+  char line[180];
+  size_t used = 0;
+  line[0] = '\0';
+
+  for(uint8_t i = 0; i < bs->faultCount && used < sizeof(line); i++){
+    const system_boot_fault_t* f = &bs->faults[i];
+    int n;
+    if(f->skipped){
+      n = snprintf(line + used, sizeof(line) - used, "%s%s(skipped)", i ? ", " : "", f->step);
+    } else {
+      n = snprintf(line + used, sizeof(line) - used, "%s%s(%d)", i ? ", " : "", f->step, (int)f->status);
+    }
+    if(n < 0) break;
+    used += (size_t)n;
+  }
+  if(used >= sizeof(line)) used = sizeof(line) - 1; // truncated by snprintf
+
+  unsigned notStored = (unsigned)(bs->faultTotal - bs->faultCount);
+  if(notStored > 0){
+    boot_log(LOG_LEVEL_WARN, "Boot faults: %s (+%u more)", line, notStored);
+  } else {
+    boot_log(LOG_LEVEL_WARN, "Boot faults: %s", line);
+  }
 }
 
 void setup(){
-  sys_status_t status;
+  system_boot_reset();
+  bool recoveryFailed = system_boot_run(kBootSteps, sizeof(kBootSteps) / sizeof(kBootSteps[0]),
+                                        boot_step_result);
 
-  status = app_init();
-  if(status != SYS_OK){
-    fault_handler(status);
-    LOG_ERROR(MODULE, "Initialization failed");
+  const config_status_t* cs = config_get_status();
+  if(cs != NULL && config_has_faults(cs)){
+    boot_log(LOG_LEVEL_WARN, "Config has faults (%u): system %s, tags %s, %u tags loaded, %u skipped",
+             (unsigned)cs->faultTotal,
+             cs->systemSource == CONFIG_SOURCE_DEFAULTS ? "defaults" : "file",
+             cs->tagsSource == CONFIG_SOURCE_DEFAULTS ? "defaults" : "file",
+             (unsigned)cs->tagsLoaded, (unsigned)cs->tagsSkipped);
+  }
+
+  const system_boot_status_t* bs = system_get_boot_status();
+  if(!bs->degraded){
+    boot_log(LOG_LEVEL_INFO, "Boot complete");
     return;
   }
-  LOG_INFO(MODULE, "Initialization success!");
 
-  status = app_start();
-  if(status != SYS_OK) fault_handler(status);
-  LOG_INFO(MODULE, "start success!");
+  boot_log_fault_summary(bs);
+  if(recoveryFailed){
+    boot_log(LOG_LEVEL_ERROR, "Recovery services incomplete: hotspot/portal may be unavailable");
+  }
+  sys_status_t status = event_post(APP_EVENTS, APP_EVENT_SYSTEM_FAULT, NULL, 0);
+  if(status != SYS_OK){
+    boot_log(LOG_LEVEL_WARN, "System fault event not posted (%d)", (int)status);
+  }
+  boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults)", (unsigned)bs->faultTotal);
 }
 
 void loop(){}
