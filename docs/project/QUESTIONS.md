@@ -68,3 +68,13 @@ Blocks: ISS-020, ISS-021 (fewer channel problems if the AP is off in normal oper
 Keep `ISSUES.md` in the repo, or move to GitHub Issues/Projects (needs `gh` installed so
 agents can read issues)?
 Recommendation: repo file until a second developer joins.
+
+### Q-011 · Where the repository lives
+Not decided (owner, 2026-11-29). Configured remotes: `origin` = the owner's public GitHub
+repo, `upstream` = the company repo (pull-only). Options: (a) the public personal repo ·
+(b) a new private repo (personal or organisation) · (c) the company repo or another
+company-hosted server.
+Until answered: nothing is pushed, work is merged locally (`STATUS.md`).
+Blocks: PRs and CI runs, branch protection, the push steps of the release process
+(`docs/VERSIONING.md` §3–4), GitHub Releases (ISS-027), Q-010. Depending on the answer,
+ADR 0001 (public repo without company history) may need to be superseded.
