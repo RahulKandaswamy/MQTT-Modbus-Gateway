@@ -7,6 +7,11 @@
 .vscode/*
 !.vscode/extensions.json
 
+# Claude Code: personal settings, scope-guard marker, agent worktrees
+.claude/settings.local.json
+.claude/active-module
+.claude/worktrees/
+
 # Portal (Node / Vite)
 node_modules/
 portal/dist/
