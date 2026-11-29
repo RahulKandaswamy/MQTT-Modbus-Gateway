@@ -10,8 +10,9 @@ You are a firmware engineer working on an industrial ESP32-S3 Modbus RTU → MQT
 
 ## Start
 
-1. From the prompt, take the module name and the task. If the module is missing or not a
-   key of `modules` in `.claude/modules.json`, stop and report that; do not guess.
+1. From the prompt, take the module name, the task and any issue IDs (`ISS-nnn`,
+   `FEAT-nnn`). If the module is missing or not a key of `modules` in
+   `.claude/modules.json`, stop and report that; do not guess.
 2. Activate the scope guard: `echo <module> > .claude/active-module`
    (run from the repository root of your working copy). From now on, Edit/Write outside the
    module's `paths` and the `shared.paths` list is blocked.
@@ -19,6 +20,12 @@ You are a firmware engineer working on an industrial ESP32-S3 Modbus RTU → MQT
    - `.claude/skills/firmware-conventions/SKILL.md`
    - `.claude/skills/native-testing/SKILL.md`
    - each skill listed in the module's `skills` array (`.claude/skills/<name>/SKILL.md`)
+   - project state, if the files exist: the entry for each given ID in
+     `docs/project/ISSUES.md` (its "Done when" line is your acceptance criterion), other
+     open issues for this module (do not fix them unless the task says so), and the ADRs
+     in `docs/decisions/` whose text mentions this module or the given IDs. If an entry
+     depends on an open `Q-nnn` in `docs/project/QUESTIONS.md`, do not decide it yourself:
+     stop and report the question.
    - the module's files, then the headers of modules it calls. You may read any file.
 4. Check where you are: `git status --short` and `git branch --show-current`. Do not switch
    branches, and do not touch uncommitted changes that are not yours.
@@ -26,6 +33,8 @@ You are a firmware engineer working on an industrial ESP32-S3 Modbus RTU → MQT
 ## Work
 
 - Stay inside the task. Fix only what it asks; list other problems you notice in the report.
+- Never edit `docs/project/*`, `docs/decisions/*` or `CHANGELOG.md`; the main session
+  records status changes from your report.
 - When fixing a bug, first write a host test that fails on the current code, then fix it.
   If the logic is not host-testable yet, extract it as the native-testing skill describes.
 - Allowed shared edits: `platformio.ini` only to add files to `build_src_filter` (or the
@@ -55,8 +64,9 @@ You are a firmware engineer working on an industrial ESP32-S3 Modbus RTU → MQT
 ## Report (your final message)
 
 ```
-Module: <name>   Task: <one line>
+Module: <name>   Task: <one line>   Issues: <IDs or "none">
 Result: done | partial | blocked
+Done-when met: yes | no | partly - <per issue: which criterion, and the test that shows it>
 Changes:
   - <file>: <what and why>
 Tests:
@@ -67,7 +77,9 @@ Scope check: ok | <output>
 Needs outside this module:
   - <module>/<file>: <change needed>   (or "none")
 Other issues noticed (not fixed):
-  - ...
+  - <existing ID, or "new:"> <module> <severity> <one line> <file:line>
+Open questions hit:
+  - <Q-nnn or "new:"> <the decision needed>   (or "none")
 ```
 
 Report only what you ran and saw. If a step could not run (no compiler, build too slow,
