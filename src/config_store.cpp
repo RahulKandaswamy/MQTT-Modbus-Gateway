@@ -450,3 +450,67 @@ sys_status_t config_tags_upload_abort(config_tags_upload_t* u) {
   u->active = false;
   return SYS_OK;
 }
+
+/* ============================================================= save lock */
+
+static bool upload_stale(const config_save_lock_t* l, uint32_t nowMs) {
+  // Unsigned subtraction: correct across a wrap of the millisecond counter.
+  return l->owner == CONFIG_LOCK_UPLOAD && !l->inCall &&
+         (uint32_t)(nowMs - l->lastActivityMs) >= CONFIG_UPLOAD_STALE_MS;
+}
+
+sys_status_t config_lock_take(config_save_lock_t* l, config_lock_owner_t who, uint32_t nowMs,
+                              uint32_t* uploadId, bool* reclaimed) {
+  if (l == NULL || reclaimed == NULL) return SYS_ERR_INVALID_PARAM;
+  if (who != CONFIG_LOCK_SAVE && who != CONFIG_LOCK_UPLOAD) return SYS_ERR_INVALID_PARAM;
+  if (who == CONFIG_LOCK_UPLOAD && uploadId == NULL) return SYS_ERR_INVALID_PARAM;
+  *reclaimed = false;
+
+  if (l->owner != CONFIG_LOCK_FREE) {
+    if (!upload_stale(l, nowMs)) return SYS_ERR_BUSY;
+    // Abandoned upload: its id stops working (owner/uploadId change below,
+    // and its bookkeeping is closed).
+    *reclaimed = true;
+    (void)config_tags_upload_abort(&l->upload);
+  }
+
+  l->owner = who;
+  l->inCall = false;
+  if (who == CONFIG_LOCK_UPLOAD) {
+    l->nextId++;
+    if (l->nextId == 0) l->nextId = 1;  // 0 is never a valid id
+    l->uploadId = l->nextId;
+    l->lastActivityMs = nowMs;
+    l->inCall = true;  // the begin itself is a call
+    config_tags_upload_start(&l->upload);
+    *uploadId = l->uploadId;
+  }
+  return SYS_OK;
+}
+
+void config_lock_release(config_save_lock_t* l) {
+  if (l == NULL) return;
+  l->owner = CONFIG_LOCK_FREE;
+  l->inCall = false;
+}
+
+sys_status_t config_lock_enter_upload(config_save_lock_t* l, uint32_t uploadId, uint32_t nowMs) {
+  if (l == NULL || uploadId == 0) return SYS_ERR_INVALID_STATE;
+  if (l->owner != CONFIG_LOCK_UPLOAD || l->uploadId != uploadId) return SYS_ERR_INVALID_STATE;
+  if (l->inCall) return SYS_ERR_BUSY;
+  l->inCall = true;
+  l->lastActivityMs = nowMs;
+  return SYS_OK;
+}
+
+void config_lock_leave_upload(config_save_lock_t* l, uint32_t uploadId, uint32_t nowMs,
+                              bool endUpload) {
+  // A leave for another (older) upload never touches the current one.
+  if (l == NULL || l->owner != CONFIG_LOCK_UPLOAD || l->uploadId != uploadId) return;
+  l->inCall = false;
+  l->lastActivityMs = nowMs;
+  if (endUpload) {
+    (void)config_tags_upload_abort(&l->upload);  // no-op if already finished
+    l->owner = CONFIG_LOCK_FREE;
+  }
+}

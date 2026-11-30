@@ -57,6 +57,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "config_parse.h"
 #include "system_err.h"
@@ -173,5 +174,60 @@ sys_status_t config_tags_upload_finish(config_tags_upload_t* u, config_status_t*
 
 /* Ends the upload without committing. SYS_ERR_INVALID_STATE if none. */
 sys_status_t config_tags_upload_abort(config_tags_upload_t* u);
+
+/* ------------------------------------------------------------- save lock
+ * One lock serializes saves and tag uploads. A save holds it for one call; a
+ * tag upload holds it from begin to commit/discard, identified by an upload
+ * id. An upload without activity (begin, or the end of a write) for
+ * CONFIG_UPLOAD_STALE_MS is abandoned (e.g. the client disconnected): the
+ * next save or begin reclaims the lock, and every later call with the old id
+ * fails with SYS_ERR_INVALID_STATE. An upload inside a call (inCall) is never
+ * reclaimed, so a reclaim and a running write cannot both proceed.
+ *
+ * Pure bookkeeping, no I/O, O(1): the caller runs each function inside its
+ * own critical section and does the file work outside it. Times are
+ * millisecond counters that may wrap (unsigned subtraction). */
+
+#define CONFIG_UPLOAD_STALE_MS 30000u
+
+typedef enum {
+  CONFIG_LOCK_FREE = 0,
+  CONFIG_LOCK_SAVE = 1,   /* config_save_system / config_store_save_system */
+  CONFIG_LOCK_UPLOAD = 2  /* a tag upload (uploadId) */
+} config_lock_owner_t;
+
+typedef struct {
+  config_lock_owner_t owner;
+  uint32_t uploadId;        /* id of the current upload (owner UPLOAD) */
+  uint32_t nextId;          /* last id handed out; ids are never 0 */
+  uint32_t lastActivityMs;  /* begin or end of the last call of the upload */
+  bool inCall;              /* the upload owner is inside begin/write/commit/discard */
+  config_tags_upload_t upload;
+} config_save_lock_t;
+
+/* Takes the lock for `who` (CONFIG_LOCK_SAVE or CONFIG_LOCK_UPLOAD).
+ * SYS_OK: taken. *reclaimed (required) is true if a stale upload was dropped:
+ * the caller must close its file and remove CONFIG_TAGS_TMP_PATH. For
+ * CONFIG_LOCK_UPLOAD a new upload is started (*uploadId set, required; the
+ * lock is left inCall: end begin with config_lock_leave_upload).
+ * SYS_ERR_BUSY: held by a save, or by an upload that is in a call or not
+ * stale. SYS_ERR_INVALID_PARAM: bad arguments. */
+sys_status_t config_lock_take(config_save_lock_t* l, config_lock_owner_t who, uint32_t nowMs,
+                              uint32_t* uploadId, bool* reclaimed);
+
+/* Releases a lock taken for a save (owner -> FREE). */
+void config_lock_release(config_save_lock_t* l);
+
+/* Enters a call of upload `uploadId` (write/commit/discard): SYS_OK (inCall
+ * set, activity time updated); SYS_ERR_INVALID_STATE if that upload is not
+ * the current one (never begun, ended, or reclaimed); SYS_ERR_BUSY if it is
+ * already inside a call. */
+sys_status_t config_lock_enter_upload(config_save_lock_t* l, uint32_t uploadId, uint32_t nowMs);
+
+/* Leaves the call entered above (or the begin) of upload `uploadId`:
+ * activity time updated; endUpload: the upload is over and the lock becomes
+ * FREE. Ignored if uploadId is not the current upload. */
+void config_lock_leave_upload(config_save_lock_t* l, uint32_t uploadId, uint32_t nowMs,
+                              bool endUpload);
 
 #endif

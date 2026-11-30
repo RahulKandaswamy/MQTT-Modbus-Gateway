@@ -1220,6 +1220,191 @@ void test_upload_finish_does_not_call_fault_hook(void) {
   TEST_ASSERT_TRUE(config_get_fault_hook() == count_hook);
 }
 
+/* ------------------------------------- save lock and abandoned uploads */
+
+static config_save_lock_t lk;
+
+static uint32_t begin_upload(uint32_t now) {
+  uint32_t id = 0;
+  bool reclaimed = true;
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_take(&lk, CONFIG_LOCK_UPLOAD, now, &id, &reclaimed));
+  TEST_ASSERT_FALSE(reclaimed);
+  TEST_ASSERT_NOT_EQUAL(0, id);
+  config_lock_leave_upload(&lk, id, now, false);  // end of the begin call
+  return id;
+}
+
+static sys_status_t take_save(uint32_t now, bool* reclaimed) {
+  return config_lock_take(&lk, CONFIG_LOCK_SAVE, now, NULL, reclaimed);
+}
+
+void test_lock_save_take_and_release(void) {
+  memset(&lk, 0, sizeof(lk));
+  bool reclaimed = true;
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(0, &reclaimed));
+  TEST_ASSERT_FALSE(reclaimed);
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(0, &reclaimed));
+  config_lock_release(&lk);
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(0, &reclaimed));
+}
+
+void test_lock_bad_args(void) {
+  memset(&lk, 0, sizeof(lk));
+  bool reclaimed;
+  uint32_t id;
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM,
+                    config_lock_take(NULL, CONFIG_LOCK_SAVE, 0, NULL, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_lock_take(&lk, CONFIG_LOCK_SAVE, 0, NULL, NULL));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM,
+                    config_lock_take(&lk, CONFIG_LOCK_UPLOAD, 0, NULL, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM,
+                    config_lock_take(&lk, CONFIG_LOCK_FREE, 0, &id, &reclaimed));
+  TEST_ASSERT_EQUAL(CONFIG_LOCK_FREE, lk.owner);
+}
+
+void test_lock_upload_not_stale_is_busy(void) {
+  memset(&lk, 0, sizeof(lk));
+  (void)begin_upload(1000);
+  bool reclaimed;
+  uint32_t id2;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(1000 + CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, config_lock_take(&lk, CONFIG_LOCK_UPLOAD,
+                                                   1000 + CONFIG_UPLOAD_STALE_MS - 1, &id2,
+                                                   &reclaimed));
+}
+
+void test_lock_stale_upload_taken_over_by_begin(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t oldId = begin_upload(1000);
+  // The abandoned upload left a partial .tmp behind.
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, "[{\"tagId\":1,");
+
+  uint32_t newId = 0;
+  bool reclaimed = false;
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_take(&lk, CONFIG_LOCK_UPLOAD,
+                                             1000 + CONFIG_UPLOAD_STALE_MS, &newId, &reclaimed));
+  TEST_ASSERT_TRUE(reclaimed);
+  TEST_ASSERT_NOT_EQUAL(oldId, newId);
+  config_store_discard_tags(&kFakeFsOps);  // what config_service does on reclaim
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+  TEST_ASSERT_TRUE(lk.upload.active);
+  TEST_ASSERT_EQUAL_size_t(0, lk.upload.bytes);  // fresh bookkeeping
+  config_lock_leave_upload(&lk, newId, 1000 + CONFIG_UPLOAD_STALE_MS, false);
+
+  // Late calls from the old owner (write / commit / discard all enter first).
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_lock_enter_upload(&lk, oldId, 40000));
+  // The new owner is unaffected, also by a stray leave with the old id.
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_enter_upload(&lk, newId, 40000));
+  config_lock_leave_upload(&lk, oldId, 40000, true);
+  TEST_ASSERT_TRUE(lk.inCall);
+  TEST_ASSERT_EQUAL(CONFIG_LOCK_UPLOAD, lk.owner);
+  config_lock_leave_upload(&lk, newId, 40000, true);
+  TEST_ASSERT_EQUAL(CONFIG_LOCK_FREE, lk.owner);
+}
+
+void test_lock_stale_upload_taken_over_by_save(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t oldId = begin_upload(0);
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, "[{\"tagId\":1,");
+
+  bool reclaimed = false;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(CONFIG_UPLOAD_STALE_MS, &reclaimed));
+  TEST_ASSERT_TRUE(reclaimed);
+  TEST_ASSERT_FALSE(lk.upload.active);
+  config_store_discard_tags(&kFakeFsOps);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));  // the save proceeds
+  assert_live_system(kSysNew, kSysOld);
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+
+  // Old owner's write/commit while the save holds the lock, and after it.
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_lock_enter_upload(&lk, oldId, 40000));
+  config_lock_release(&lk);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_lock_enter_upload(&lk, oldId, 40000));
+  // A late leave from the old owner does not disturb the lock either.
+  config_lock_leave_upload(&lk, oldId, 40000, true);
+  TEST_ASSERT_EQUAL(CONFIG_LOCK_FREE, lk.owner);
+}
+
+void test_lock_activity_keeps_upload_alive(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t id = begin_upload(0);
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_enter_upload(&lk, id, 20000));  // a write
+  config_lock_leave_upload(&lk, id, 25000, false);  // that took 5 s
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(25000 + CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(25000 + CONFIG_UPLOAD_STALE_MS, &reclaimed));
+  TEST_ASSERT_TRUE(reclaimed);
+}
+
+void test_lock_upload_in_call_is_never_reclaimed(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t id = begin_upload(0);
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_enter_upload(&lk, id, 10));  // write blocks...
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(1000000, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, config_lock_enter_upload(&lk, id, 1000000));  // no nesting
+  config_lock_leave_upload(&lk, id, 1000000, false);  // ... and finishes
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(1000000 + CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(1000000 + CONFIG_UPLOAD_STALE_MS, &reclaimed));
+}
+
+void test_lock_begin_call_is_never_reclaimed(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t id = 0;
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_take(&lk, CONFIG_LOCK_UPLOAD, 0, &id, &reclaimed));
+  // Begin still running (creating the .tmp).
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(1000000, &reclaimed));
+}
+
+void test_lock_save_is_never_reclaimed(void) {
+  memset(&lk, 0, sizeof(lk));
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(0, &reclaimed));
+  uint32_t id;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY,
+                    config_lock_take(&lk, CONFIG_LOCK_UPLOAD, 1000000000u, &id, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(1000000000u, &reclaimed));
+}
+
+void test_lock_stale_check_survives_millis_wraparound(void) {
+  memset(&lk, 0, sizeof(lk));
+  const uint32_t start = 0xFFFFF000u;  // 4096 ms before the counter wraps
+  (void)begin_upload(start);
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(0x00000100u, &reclaimed));  // 4352 ms later
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(start + CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(start + CONFIG_UPLOAD_STALE_MS, &reclaimed));  // wrapped
+  TEST_ASSERT_TRUE(reclaimed);
+}
+
+void test_lock_upload_ids_are_never_zero_or_reused_in_a_row(void) {
+  memset(&lk, 0, sizeof(lk));
+  lk.nextId = UINT32_MAX;
+  uint32_t a = begin_upload(0);
+  TEST_ASSERT_EQUAL_UINT32(1, a);
+  config_lock_leave_upload(&lk, a, 0, true);
+  uint32_t b = begin_upload(0);
+  TEST_ASSERT_NOT_EQUAL(a, b);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_lock_enter_upload(&lk, 0, 0));
+}
+
+void test_lock_ended_upload_frees_lock(void) {
+  memset(&lk, 0, sizeof(lk));
+  uint32_t id = begin_upload(0);
+  TEST_ASSERT_EQUAL(SYS_OK, config_lock_enter_upload(&lk, id, 5));  // commit
+  config_lock_leave_upload(&lk, id, 6, true);
+  TEST_ASSERT_EQUAL(CONFIG_LOCK_FREE, lk.owner);
+  TEST_ASSERT_FALSE(lk.upload.active);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_lock_enter_upload(&lk, id, 7));  // 2nd commit
+  bool reclaimed = true;
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(7, &reclaimed));
+  TEST_ASSERT_FALSE(reclaimed);
+}
+
 /* ------------------------------------------------- parse: save strictness */
 
 void test_parse_for_save_complete_file_has_no_faults(void) {
@@ -1320,6 +1505,18 @@ int main(int, char**) {
   RUN_TEST(test_upload_abort_ends_upload);
   RUN_TEST(test_upload_finish_null_result_keeps_upload_open);
   RUN_TEST(test_upload_finish_does_not_call_fault_hook);
+  RUN_TEST(test_lock_save_take_and_release);
+  RUN_TEST(test_lock_bad_args);
+  RUN_TEST(test_lock_upload_not_stale_is_busy);
+  RUN_TEST(test_lock_stale_upload_taken_over_by_begin);
+  RUN_TEST(test_lock_stale_upload_taken_over_by_save);
+  RUN_TEST(test_lock_activity_keeps_upload_alive);
+  RUN_TEST(test_lock_upload_in_call_is_never_reclaimed);
+  RUN_TEST(test_lock_begin_call_is_never_reclaimed);
+  RUN_TEST(test_lock_save_is_never_reclaimed);
+  RUN_TEST(test_lock_stale_check_survives_millis_wraparound);
+  RUN_TEST(test_lock_upload_ids_are_never_zero_or_reused_in_a_row);
+  RUN_TEST(test_lock_ended_upload_frees_lock);
   RUN_TEST(test_parse_for_save_complete_file_has_no_faults);
   RUN_TEST(test_parse_for_boot_empty_object_has_no_faults);
   return UNITY_END();

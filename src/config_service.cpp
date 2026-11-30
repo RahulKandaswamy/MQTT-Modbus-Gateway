@@ -31,27 +31,17 @@ static bool gConfigLoaded = false;
 // toggles the global fault hook). A flag, not a FreeRTOS mutex: a tag upload
 // holds it across several calls (begin ... commit/discard), and nobody ever
 // waits for it (SYS_ERR_BUSY instead).
+// The decisions (who holds it, upload ids, stale uploads) are host-tested in
+// config_store (config_lock_*); every call runs inside gSaveMux, file work
+// runs outside it.
 static portMUX_TYPE gSaveMux = portMUX_INITIALIZER_UNLOCKED;
-static bool gSaveBusy = false;
+static config_save_lock_t gLock;
 
-// Tag upload in progress (owned by one task from begin to commit/discard).
-static config_tags_upload_t gUpload;
+// File of the current tag upload. Touched only by the upload owner while it
+// is inside a call (inCall), or by whoever reclaimed the lock from an
+// abandoned upload (the old id no longer works).
 static File gUploadFile;
 
-static bool save_try_lock(void) {
-  bool ok;
-  portENTER_CRITICAL(&gSaveMux);
-  ok = !gSaveBusy;
-  if (ok) gSaveBusy = true;
-  portEXIT_CRITICAL(&gSaveMux);
-  return ok;
-}
-
-static void save_unlock(void) {
-  portENTER_CRITICAL(&gSaveMux);
-  gSaveBusy = false;
-  portEXIT_CRITICAL(&gSaveMux);
-}
 
 static void log_fault(const char* msg) { LOG_WARN(MODULE, "%s", msg); }
 
@@ -268,15 +258,55 @@ const config_status_t* config_get_status(void) { return &gStatus; }
 
 /* -------------------------------------------------------------------- saving */
 
-// Takes the save lock without waiting (callers run on the httpd task).
-// Records why a save could not start (the fault hook logs it once).
+static uint32_t now_ms(void) { return (uint32_t)millis(); }
+
+// Takes the lock for a save or a new upload without waiting; drops an
+// abandoned (stale) upload first.
+static sys_status_t lock_take(config_lock_owner_t who, uint32_t* uploadId) {
+  bool reclaimed = false;
+  uint32_t now = now_ms();
+  portENTER_CRITICAL(&gSaveMux);
+  sys_status_t rc = config_lock_take(&gLock, who, now, uploadId, &reclaimed);
+  portEXIT_CRITICAL(&gSaveMux);
+  if (rc == SYS_OK && reclaimed) {
+    // The old owner is not inside a call and its id no longer works.
+    gUploadFile.close();
+    config_store_discard_tags(&kFsOps);
+    LOG_WARN(MODULE, "Abandoned tag upload discarded");
+  }
+  return rc;
+}
+
+static void lock_release(void) {
+  portENTER_CRITICAL(&gSaveMux);
+  config_lock_release(&gLock);
+  portEXIT_CRITICAL(&gSaveMux);
+}
+
+static sys_status_t upload_enter(uint32_t uploadId) {
+  uint32_t now = now_ms();
+  portENTER_CRITICAL(&gSaveMux);
+  sys_status_t rc = config_lock_enter_upload(&gLock, uploadId, now);
+  portEXIT_CRITICAL(&gSaveMux);
+  return rc;
+}
+
+static void upload_leave(uint32_t uploadId, bool endUpload) {
+  uint32_t now = now_ms();
+  portENTER_CRITICAL(&gSaveMux);
+  config_lock_leave_upload(&gLock, uploadId, now, endUpload);
+  portEXIT_CRITICAL(&gSaveMux);
+}
+
+// Takes the lock for a save. Records why a save could not start (the fault
+// hook logs it once).
 static sys_status_t save_begin(const char* file, config_status_t* result) {
   config_status_reset(result);
   if (!gConfigLoaded) {
     config_status_add_file_fault(result, "%s: save failed, config not initialised", file);
     return SYS_ERR_INVALID_STATE;
   }
-  if (!save_try_lock()) {
+  if (lock_take(CONFIG_LOCK_SAVE, NULL) != SYS_OK) {
     config_status_add_file_fault(result, "%s: save failed, another save running", file);
     return SYS_ERR_BUSY;
   }
@@ -303,65 +333,77 @@ sys_status_t config_save_system(const char* text, size_t len, config_status_t* r
   sys_status_t rc = save_begin("system_config.json", result);
   if (rc != SYS_OK) return rc;
   rc = config_store_save_system(&kFsOps, text, len, result);
-  save_unlock();
+  lock_release();
   log_save_result("system_config.json", rc, result);
   return rc;
 }
 
-sys_status_t config_begin_tags_upload(void) {
+sys_status_t config_begin_tags_upload(uint32_t* uploadId) {
+  if (uploadId == NULL) return SYS_ERR_INVALID_PARAM;
+  *uploadId = 0;
   if (!gConfigLoaded) return SYS_ERR_INVALID_STATE;
   if (!gStatus.fsMounted) {
     LOG_ERROR(MODULE, "Tag upload refused: no filesystem");
     return SYS_ERR_FAIL;
   }
-  if (!save_try_lock()) return SYS_ERR_BUSY;  // a save or another upload is running
+  uint32_t id = 0;
+  if (lock_take(CONFIG_LOCK_UPLOAD, &id) != SYS_OK) return SYS_ERR_BUSY;
 
+  // Inside the begin call (inCall): nobody can reclaim this upload meanwhile.
   config_store_discard_tags(&kFsOps);  // stale .tmp from an earlier attempt
   gUploadFile = LittleFS.open(CONFIG_TAGS_TMP_PATH, "w");
   if (!gUploadFile) {
-    save_unlock();
+    upload_leave(id, true);
     LOG_ERROR(MODULE, "Tag upload: cannot create %s", CONFIG_TAGS_TMP_PATH);
     return SYS_ERR_FAIL;
   }
-  config_tags_upload_start(&gUpload);
-  LOG_INFO(MODULE, "Tag upload started");
+  upload_leave(id, false);
+  *uploadId = id;
+  LOG_INFO(MODULE, "Tag upload %lu started", (unsigned long)id);
   return SYS_OK;
 }
 
-sys_status_t config_tags_upload_write(const uint8_t* data, size_t len) {
+sys_status_t config_tags_upload_write(uint32_t uploadId, const uint8_t* data, size_t len) {
   if (data == NULL && len > 0) return SYS_ERR_INVALID_PARAM;
-  sys_status_t rc = config_tags_upload_accept(&gUpload, len);
-  if (rc != SYS_OK || len == 0) return rc;
-  size_t written = gUploadFile.write(data, len);
-  config_tags_upload_wrote(&gUpload, len, written);
-  return written == len ? SYS_OK : SYS_ERR_FAIL;
+  sys_status_t rc = upload_enter(uploadId);
+  if (rc != SYS_OK) return rc;
+  rc = config_tags_upload_accept(&gLock.upload, len);
+  if (rc == SYS_OK && len > 0) {
+    size_t written = gUploadFile.write(data, len);
+    config_tags_upload_wrote(&gLock.upload, len, written);
+    if (written != len) rc = SYS_ERR_FAIL;
+  }
+  upload_leave(uploadId, false);
+  return rc;
 }
 
-sys_status_t config_commit_tags_upload(config_status_t* result) {
+sys_status_t config_commit_tags_upload(uint32_t uploadId, config_status_t* result) {
   if (result == NULL) return SYS_ERR_INVALID_PARAM;
-  if (!gUpload.active) {
-    // Not ours to release: the lock is not held for us.
-    (void)config_tags_upload_finish(&gUpload, result);  // records "no upload started"
-    return SYS_ERR_INVALID_STATE;
+  sys_status_t rc = upload_enter(uploadId);
+  if (rc != SYS_OK) {
+    config_status_reset(result);
+    config_status_add_file_fault(result, "tag_config.json: save failed, upload not active");
+    return rc;
   }
   gUploadFile.close();
-  sys_status_t rc = config_tags_upload_finish(&gUpload, result);
+  rc = config_tags_upload_finish(&gLock.upload, result);
   if (rc == SYS_OK) {
     rc = config_store_commit_tags(&kFsOps, result);
   } else {
     config_store_discard_tags(&kFsOps);
   }
-  save_unlock();
+  upload_leave(uploadId, true);
   log_save_result("tag_config.json", rc, result);
   return rc;
 }
 
-sys_status_t config_discard_tags_upload(void) {
-  if (config_tags_upload_abort(&gUpload) != SYS_OK) return SYS_ERR_INVALID_STATE;
+sys_status_t config_discard_tags_upload(uint32_t uploadId) {
+  sys_status_t rc = upload_enter(uploadId);
+  if (rc != SYS_OK) return rc;
   gUploadFile.close();
   config_store_discard_tags(&kFsOps);
-  save_unlock();
-  LOG_INFO(MODULE, "Tag upload discarded");
+  upload_leave(uploadId, true);
+  LOG_INFO(MODULE, "Tag upload %lu discarded", (unsigned long)uploadId);
   return SYS_OK;
 }
 
