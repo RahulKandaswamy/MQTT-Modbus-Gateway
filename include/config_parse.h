@@ -107,7 +107,8 @@ config_file_size_t config_check_file_size(size_t size, size_t limit);
  * Exceeding it is reported like any other out-of-memory during parsing.
  * Intended for host tests of that path. The cap is a single global running
  * total, not per document and not thread-safe: use it for one parse at a
- * time. With 0, parsing uses ArduinoJson's default allocator (no overhead). */
+ * time. Every parse uses the same malloc-based allocator, which also records
+ * real allocation failures; with 0 it adds no per-block header. */
 void config_set_parse_memory_limit(size_t maxBytes);
 
 /* ------------------------------------------------------------ system config */
@@ -171,8 +172,13 @@ void config_system_defaults(config_system_t* out);
 
 /* Parses system_config.json content. text NULL or len 0 = file missing or
  * empty. File-level problems (missing, empty, invalid JSON, root not an
- * object, not enough memory to parse) -> all defaults,
- * status->systemSource = CONFIG_SOURCE_DEFAULTS, one fault. Field-level
+ * object, not enough memory to parse, "string or document too big") -> all
+ * defaults, status->systemSource = CONFIG_SOURCE_DEFAULTS, one fault.
+ * ArduinoJson's NoMemory sets status->noMemory only if an allocation really
+ * failed; otherwise the content cannot be held at all (a string longer than
+ * 65535 chars, or on ESP32 more than 65535 values) and is reported as
+ * "string or document too big" without noMemory. The same applies to
+ * config_parse_tags. Field-level
  * problems (wrong type, out of range, too long, unknown enum) -> default for
  * that field, one fault each.
  * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */

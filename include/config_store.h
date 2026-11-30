@@ -186,7 +186,10 @@ sys_status_t config_tags_upload_abort(config_tags_upload_t* u);
  *
  * Pure bookkeeping, no I/O, O(1): the caller runs each function inside its
  * own critical section and does the file work outside it. Times are
- * millisecond counters that may wrap (unsigned subtraction). */
+ * millisecond counters that may wrap (unsigned subtraction). A negative age
+ * (now before the last activity, read as int32_t) is never stale; take then
+ * re-anchors the activity time to now, so an upload idle for more than 2^31
+ * ms (which also looks negative) is reclaimable 30 s later. */
 
 #define CONFIG_UPLOAD_STALE_MS 30000u
 

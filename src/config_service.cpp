@@ -258,15 +258,17 @@ const config_status_t* config_get_status(void) { return &gStatus; }
 
 /* -------------------------------------------------------------------- saving */
 
+// Read inside the critical section, so every lastActivityMs stored and every
+// age computed follow one order (no "now" older than a stored activity).
+// millis() reads esp_timer, which may be called with interrupts disabled.
 static uint32_t now_ms(void) { return (uint32_t)millis(); }
 
 // Takes the lock for a save or a new upload without waiting; drops an
 // abandoned (stale) upload first.
 static sys_status_t lock_take(config_lock_owner_t who, uint32_t* uploadId) {
   bool reclaimed = false;
-  uint32_t now = now_ms();
   portENTER_CRITICAL(&gSaveMux);
-  sys_status_t rc = config_lock_take(&gLock, who, now, uploadId, &reclaimed);
+  sys_status_t rc = config_lock_take(&gLock, who, now_ms(), uploadId, &reclaimed);
   portEXIT_CRITICAL(&gSaveMux);
   if (rc == SYS_OK && reclaimed) {
     // The old owner is not inside a call and its id no longer works.
@@ -284,17 +286,15 @@ static void lock_release(void) {
 }
 
 static sys_status_t upload_enter(uint32_t uploadId) {
-  uint32_t now = now_ms();
   portENTER_CRITICAL(&gSaveMux);
-  sys_status_t rc = config_lock_enter_upload(&gLock, uploadId, now);
+  sys_status_t rc = config_lock_enter_upload(&gLock, uploadId, now_ms());
   portEXIT_CRITICAL(&gSaveMux);
   return rc;
 }
 
 static void upload_leave(uint32_t uploadId, bool endUpload) {
-  uint32_t now = now_ms();
   portENTER_CRITICAL(&gSaveMux);
-  config_lock_leave_upload(&gLock, uploadId, now, endUpload);
+  config_lock_leave_upload(&gLock, uploadId, now_ms(), endUpload);
   portEXIT_CRITICAL(&gSaveMux);
 }
 

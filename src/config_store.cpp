@@ -453,10 +453,18 @@ sys_status_t config_tags_upload_abort(config_tags_upload_t* u) {
 
 /* ============================================================= save lock */
 
+// Age of the upload's last activity. The subtraction is done unsigned
+// (correct across a wrap of the millisecond counter) and read as signed: a
+// negative age means `now` is older than the last activity (a racing
+// timestamp), which is never stale.
+static int32_t upload_age(const config_save_lock_t* l, uint32_t nowMs) {
+  return (int32_t)(nowMs - l->lastActivityMs);
+}
+
 static bool upload_stale(const config_save_lock_t* l, uint32_t nowMs) {
-  // Unsigned subtraction: correct across a wrap of the millisecond counter.
-  return l->owner == CONFIG_LOCK_UPLOAD && !l->inCall &&
-         (uint32_t)(nowMs - l->lastActivityMs) >= CONFIG_UPLOAD_STALE_MS;
+  int32_t age = upload_age(l, nowMs);
+  return l->owner == CONFIG_LOCK_UPLOAD && !l->inCall && age >= 0 &&
+         (uint32_t)age >= CONFIG_UPLOAD_STALE_MS;
 }
 
 sys_status_t config_lock_take(config_save_lock_t* l, config_lock_owner_t who, uint32_t nowMs,
@@ -467,7 +475,16 @@ sys_status_t config_lock_take(config_save_lock_t* l, config_lock_owner_t who, ui
   *reclaimed = false;
 
   if (l->owner != CONFIG_LOCK_FREE) {
-    if (!upload_stale(l, nowMs)) return SYS_ERR_BUSY;
+    if (!upload_stale(l, nowMs)) {
+      // A negative age is also what an upload idle for more than 2^31 ms
+      // (~24.8 days) looks like. Re-anchor it to now so it becomes
+      // reclaimable CONFIG_UPLOAD_STALE_MS later instead of only after the
+      // counter has moved on another ~24.8 days.
+      if (l->owner == CONFIG_LOCK_UPLOAD && !l->inCall && upload_age(l, nowMs) < 0) {
+        l->lastActivityMs = nowMs;
+      }
+      return SYS_ERR_BUSY;
+    }
     // Abandoned upload: its id stops working (owner/uploadId change below,
     // and its bookkeeping is closed).
     *reclaimed = true;

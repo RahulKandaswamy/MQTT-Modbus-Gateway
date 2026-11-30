@@ -1029,6 +1029,51 @@ void test_boot_main_read_no_memory_uses_backup(void) {
   TEST_ASSERT_TRUE(has_file_fault(&st, "not enough memory to read, backup used"));
 }
 
+/* -------------------------- content that ArduinoJson reports as NoMemory */
+
+// A tag file with a 65536-char name: ArduinoJson returns NoMemory although
+// no allocation fails. It is unparseable content, not a memory shortage.
+static char* tags_with_overlong_name(void) {
+  const char* head = "[{\"tagId\":1,\"topic\":\"t\",\"name\":\"";
+  const char* tail = "\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]";
+  size_t h = strlen(head), t = strlen(tail), n = 65536;
+  char* buf = (char*)malloc(h + n + t + 1);
+  TEST_ASSERT_NOT_NULL(buf);
+  memcpy(buf, head, h);
+  memset(buf + h, 'x', n);
+  memcpy(buf + h + n, tail, t + 1);
+  return buf;
+}
+
+void test_commit_tags_replaces_main_with_overlong_string(void) {
+  char* bad = tags_with_overlong_name();
+  fake_fs_put(CONFIG_TAGS_PATH, bad);
+  free(bad);
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(kTagsNew));  // not SYS_ERR_NO_MEMORY
+  assert_live_tags(kTagsNew, kTagsOld);  // unusable main dropped, good .bak kept
+  TEST_ASSERT_FALSE(result.noMemory);
+}
+
+void test_commit_tags_rejects_upload_with_overlong_string(void) {
+  char* bad = tags_with_overlong_name();
+  assert_tags_rejected(bad, "tag_config.json: string or document too big");
+  free(bad);
+  TEST_ASSERT_FALSE(result.noMemory);
+}
+
+void test_boot_tags_overlong_main_uses_backup_without_memory_flag(void) {
+  char* bad = tags_with_overlong_name();
+  fake_fs_put(CONFIG_TAGS_PATH, bad);
+  free(bad);
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  boot_tags();
+  TEST_ASSERT_TRUE(tags_equal(&tags, kTagsOld));
+  TEST_ASSERT_TRUE(st.tagsFromBackup);
+  TEST_ASSERT_FALSE(st.noMemory);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "string or document too big, backup used"));
+}
+
 /* ------------------------------------------- save-only required fields */
 
 static const char* sys_new_with(const char* from, const char* to) {
@@ -1381,6 +1426,33 @@ void test_lock_stale_check_survives_millis_wraparound(void) {
   TEST_ASSERT_TRUE(reclaimed);
 }
 
+// now earlier than the last activity (a racing timestamp, or an age beyond
+// 2^31 ms that looks negative): never stale at that moment. The activity
+// time is re-anchored to now, so the upload becomes reclaimable 30 s later
+// instead of staying BUSY for up to ~24.8 days.
+void test_lock_negative_age_is_not_stale(void) {
+  memset(&lk, 0, sizeof(lk));
+  (void)begin_upload(100000);
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(99999, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(50000, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(50000 + CONFIG_UPLOAD_STALE_MS - 1, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(50000 + CONFIG_UPLOAD_STALE_MS, &reclaimed));
+  TEST_ASSERT_TRUE(reclaimed);
+}
+
+// An abandoned upload first seen after more than 2^31 ms (its age looks
+// negative) is reclaimable 30 s later, not ~24.8 days later.
+void test_lock_very_old_upload_reclaimable_after_reanchor(void) {
+  memset(&lk, 0, sizeof(lk));
+  (void)begin_upload(1000);
+  const uint32_t now = 1000 + 0x80000000u + 5000;  // ~24.8 days + 5 s later
+  bool reclaimed;
+  TEST_ASSERT_EQUAL(SYS_ERR_BUSY, take_save(now, &reclaimed));
+  TEST_ASSERT_EQUAL(SYS_OK, take_save(now + CONFIG_UPLOAD_STALE_MS, &reclaimed));
+  TEST_ASSERT_TRUE(reclaimed);
+}
+
 void test_lock_upload_ids_are_never_zero_or_reused_in_a_row(void) {
   memset(&lk, 0, sizeof(lk));
   lk.nextId = UINT32_MAX;
@@ -1486,6 +1558,9 @@ int main(int, char**) {
   RUN_TEST(test_save_system_no_memory_reading_tmp);
   RUN_TEST(test_save_system_no_memory_reading_main);
   RUN_TEST(test_boot_main_read_no_memory_uses_backup);
+  RUN_TEST(test_commit_tags_replaces_main_with_overlong_string);
+  RUN_TEST(test_commit_tags_rejects_upload_with_overlong_string);
+  RUN_TEST(test_boot_tags_overlong_main_uses_backup_without_memory_flag);
   RUN_TEST(test_save_system_rejects_missing_wifi_ssid);
   RUN_TEST(test_save_system_rejects_empty_wifi_ssid);
   RUN_TEST(test_save_system_rejects_missing_mqtt_broker);
@@ -1515,6 +1590,8 @@ int main(int, char**) {
   RUN_TEST(test_lock_begin_call_is_never_reclaimed);
   RUN_TEST(test_lock_save_is_never_reclaimed);
   RUN_TEST(test_lock_stale_check_survives_millis_wraparound);
+  RUN_TEST(test_lock_negative_age_is_not_stale);
+  RUN_TEST(test_lock_very_old_upload_reclaimable_after_reanchor);
   RUN_TEST(test_lock_upload_ids_are_never_zero_or_reused_in_a_row);
   RUN_TEST(test_lock_ended_upload_frees_lock);
   RUN_TEST(test_parse_for_save_complete_file_has_no_faults);
