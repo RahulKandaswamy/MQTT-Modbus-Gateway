@@ -1,7 +1,6 @@
 #include "config_service.h"
 #include <LittleFS.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <stdlib.h>
 #include <string.h>
 #include "config_parse.h"
@@ -28,10 +27,31 @@ static portal_config_t gPortalConfig;
 
 static bool gConfigLoaded = false;
 
-// Serializes saves (config_store is not reentrant and toggles the global
-// fault hook). Static storage: creating it cannot fail.
-static StaticSemaphore_t gSaveLockBuf;
-static SemaphoreHandle_t gSaveLock = NULL;
+// Serializes saves and tag uploads (config_store is not reentrant and
+// toggles the global fault hook). A flag, not a FreeRTOS mutex: a tag upload
+// holds it across several calls (begin ... commit/discard), and nobody ever
+// waits for it (SYS_ERR_BUSY instead).
+static portMUX_TYPE gSaveMux = portMUX_INITIALIZER_UNLOCKED;
+static bool gSaveBusy = false;
+
+// Tag upload in progress (owned by one task from begin to commit/discard).
+static config_tags_upload_t gUpload;
+static File gUploadFile;
+
+static bool save_try_lock(void) {
+  bool ok;
+  portENTER_CRITICAL(&gSaveMux);
+  ok = !gSaveBusy;
+  if (ok) gSaveBusy = true;
+  portEXIT_CRITICAL(&gSaveMux);
+  return ok;
+}
+
+static void save_unlock(void) {
+  portENTER_CRITICAL(&gSaveMux);
+  gSaveBusy = false;
+  portEXIT_CRITICAL(&gSaveMux);
+}
 
 static void log_fault(const char* msg) { LOG_WARN(MODULE, "%s", msg); }
 
@@ -139,7 +159,7 @@ static config_read_t fs_read_all(const char* path, size_t maxBytes, char** buf, 
   if (data == NULL) {
     file.close();
     snprintf(reason, reasonLen, "not enough memory to read");
-    return CONFIG_READ_FAILED;
+    return CONFIG_READ_NO_MEMORY;
   }
   size_t got = file.readBytes(data, size);
   file.close();
@@ -218,7 +238,6 @@ sys_status_t config_init(void) {
 
   config_status_reset(&gStatus);
   config_set_fault_hook(log_fault);
-  if (gSaveLock == NULL) gSaveLock = xSemaphoreCreateMutexStatic(&gSaveLockBuf);
 
   LOG_INFO(MODULE, "Mounting LittleFS filesystem...");
   gStatus.fsMounted = LittleFS.begin(true);
@@ -250,14 +269,14 @@ const config_status_t* config_get_status(void) { return &gStatus; }
 /* -------------------------------------------------------------------- saving */
 
 // Takes the save lock without waiting (callers run on the httpd task).
-// Records why a save could not start.
+// Records why a save could not start (the fault hook logs it once).
 static sys_status_t save_begin(const char* file, config_status_t* result) {
   config_status_reset(result);
-  if (!gConfigLoaded || gSaveLock == NULL) {
+  if (!gConfigLoaded) {
     config_status_add_file_fault(result, "%s: save failed, config not initialised", file);
     return SYS_ERR_INVALID_STATE;
   }
-  if (xSemaphoreTake(gSaveLock, 0) != pdTRUE) {
+  if (!save_try_lock()) {
     config_status_add_file_fault(result, "%s: save failed, another save running", file);
     return SYS_ERR_BUSY;
   }
@@ -284,26 +303,66 @@ sys_status_t config_save_system(const char* text, size_t len, config_status_t* r
   sys_status_t rc = save_begin("system_config.json", result);
   if (rc != SYS_OK) return rc;
   rc = config_store_save_system(&kFsOps, text, len, result);
-  xSemaphoreGive(gSaveLock);
+  save_unlock();
   log_save_result("system_config.json", rc, result);
   return rc;
 }
 
+sys_status_t config_begin_tags_upload(void) {
+  if (!gConfigLoaded) return SYS_ERR_INVALID_STATE;
+  if (!gStatus.fsMounted) {
+    LOG_ERROR(MODULE, "Tag upload refused: no filesystem");
+    return SYS_ERR_FAIL;
+  }
+  if (!save_try_lock()) return SYS_ERR_BUSY;  // a save or another upload is running
+
+  config_store_discard_tags(&kFsOps);  // stale .tmp from an earlier attempt
+  gUploadFile = LittleFS.open(CONFIG_TAGS_TMP_PATH, "w");
+  if (!gUploadFile) {
+    save_unlock();
+    LOG_ERROR(MODULE, "Tag upload: cannot create %s", CONFIG_TAGS_TMP_PATH);
+    return SYS_ERR_FAIL;
+  }
+  config_tags_upload_start(&gUpload);
+  LOG_INFO(MODULE, "Tag upload started");
+  return SYS_OK;
+}
+
+sys_status_t config_tags_upload_write(const uint8_t* data, size_t len) {
+  if (data == NULL && len > 0) return SYS_ERR_INVALID_PARAM;
+  sys_status_t rc = config_tags_upload_accept(&gUpload, len);
+  if (rc != SYS_OK || len == 0) return rc;
+  size_t written = gUploadFile.write(data, len);
+  config_tags_upload_wrote(&gUpload, len, written);
+  return written == len ? SYS_OK : SYS_ERR_FAIL;
+}
+
 sys_status_t config_commit_tags_upload(config_status_t* result) {
   if (result == NULL) return SYS_ERR_INVALID_PARAM;
-  sys_status_t rc = save_begin("tag_config.json", result);
-  if (rc != SYS_OK) return rc;
-  rc = config_store_commit_tags(&kFsOps, result);
-  xSemaphoreGive(gSaveLock);
+  if (!gUpload.active) {
+    // Not ours to release: the lock is not held for us.
+    (void)config_tags_upload_finish(&gUpload, result);  // records "no upload started"
+    return SYS_ERR_INVALID_STATE;
+  }
+  gUploadFile.close();
+  sys_status_t rc = config_tags_upload_finish(&gUpload, result);
+  if (rc == SYS_OK) {
+    rc = config_store_commit_tags(&kFsOps, result);
+  } else {
+    config_store_discard_tags(&kFsOps);
+  }
+  save_unlock();
   log_save_result("tag_config.json", rc, result);
   return rc;
 }
 
-void config_discard_tags_upload(void) {
-  if (!gConfigLoaded || gSaveLock == NULL) return;
-  if (xSemaphoreTake(gSaveLock, 0) != pdTRUE) return;  // a commit owns the .tmp now
+sys_status_t config_discard_tags_upload(void) {
+  if (config_tags_upload_abort(&gUpload) != SYS_OK) return SYS_ERR_INVALID_STATE;
+  gUploadFile.close();
   config_store_discard_tags(&kFsOps);
-  xSemaphoreGive(gSaveLock);
+  save_unlock();
+  LOG_INFO(MODULE, "Tag upload discarded");
+  return SYS_OK;
 }
 
 const app_wifi_config_t* config_get_wifi(void) { return &gWifiConfig; }

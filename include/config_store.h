@@ -25,8 +25,13 @@
  *      if main exists but its content is unusable (bad JSON, too large...),
  *      remove it and keep the existing .bak (the last good file); if main
  *      does not exist, keep .bak; if main cannot be read at all
- *      (CONFIG_READ_FAILED), stop with SYS_ERR_FAIL (it may be good).
+ *      (CONFIG_READ_FAILED), stop with SYS_ERR_FAIL (it may be good); if
+ *      reading or parsing main runs out of memory, stop with
+ *      SYS_ERR_NO_MEMORY (it may be good). Only a content fault makes main
+ *      "unusable" here, never a memory or I/O failure.
  *   4. rename .tmp -> main.
+ *   Running out of memory while reading or validating .tmp is
+ *   SYS_ERR_NO_MEMORY too (the content was not judged): .tmp removed.
  *   Any storage failure: SYS_ERR_FAIL, a file-level fault in *result, .tmp
  *   removed (best effort), main or .bak left in place (if step 4 fails after
  *   main was moved, .bak is moved back).
@@ -79,7 +84,8 @@ typedef enum {
   CONFIG_READ_OK = 0,        /* *buf (malloc'd, NUL-terminated) / *len hold the content */
   CONFIG_READ_MISSING = 1,   /* file missing or 0 bytes */
   CONFIG_READ_TOO_LARGE = 2, /* larger than maxBytes; not read; reason set */
-  CONFIG_READ_FAILED = 3     /* not readable / no memory / no filesystem; reason set */
+  CONFIG_READ_FAILED = 3,    /* not readable / no filesystem; reason set */
+  CONFIG_READ_NO_MEMORY = 4  /* no memory for the read buffer; reason set */
 } config_read_t;
 
 typedef struct {
@@ -119,7 +125,9 @@ void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
  * fault fields are meaningful).
  * Returns SYS_OK (saved: main holds the new file, .bak the previous usable
  * one), SYS_ERR_INVALID_PARAM (rejected or bad arguments; nothing changed),
- * SYS_ERR_FAIL (storage failure; see the header comment). */
+ * SYS_ERR_NO_MEMORY (not enough memory to validate the new file or to check
+ * the current one; nothing changed, .tmp removed), SYS_ERR_FAIL (storage
+ * failure; see the header comment). */
 sys_status_t config_store_save_system(const config_fs_ops_t* ops, const char* text, size_t len,
                                       config_status_t* result);
 
@@ -130,5 +138,40 @@ sys_status_t config_store_commit_tags(const config_fs_ops_t* ops, config_status_
 
 /* Removes CONFIG_TAGS_TMP_PATH (aborted upload). */
 void config_store_discard_tags(const config_fs_ops_t* ops);
+
+/* ----------------------------------------------------- tag upload tracking
+ * Bookkeeping for a tag upload streamed into CONFIG_TAGS_TMP_PATH chunk by
+ * chunk (config_service owns the file handle and the lock). Errors are
+ * sticky: once a chunk is refused or a write was short, the upload can only
+ * be finished with that error or discarded. */
+
+typedef struct {
+  bool active;       /* between start and finish/abort */
+  bool tooLarge;     /* a chunk would have exceeded CONFIG_TAGS_MAX_BYTES */
+  bool writeFailed;  /* a write stored fewer bytes than asked */
+  size_t bytes;      /* bytes stored so far */
+} config_tags_upload_t;
+
+/* Marks an upload as started (active, counters cleared). */
+void config_tags_upload_start(config_tags_upload_t* u);
+
+/* May `len` more bytes be written? SYS_OK yes; SYS_ERR_INVALID_STATE no
+ * upload; SYS_ERR_INVALID_PARAM the total would exceed CONFIG_TAGS_MAX_BYTES
+ * (sticky) or u NULL; SYS_ERR_FAIL an earlier write failed. */
+sys_status_t config_tags_upload_accept(config_tags_upload_t* u, size_t len);
+
+/* Records a write of `asked` bytes that stored `written`. */
+void config_tags_upload_wrote(config_tags_upload_t* u, size_t asked, size_t written);
+
+/* Ends the upload (active = false) and says whether the .tmp may be
+ * committed. *result is reset. SYS_OK commit it; SYS_ERR_INVALID_PARAM too
+ * large ("tag_config.json: larger than N bytes"); SYS_ERR_FAIL a write
+ * failed ("tag_config.json: save failed, cannot write temp file");
+ * SYS_ERR_INVALID_STATE no upload was started (fault recorded too);
+ * SYS_ERR_INVALID_PARAM with no fault if result is NULL (upload untouched). */
+sys_status_t config_tags_upload_finish(config_tags_upload_t* u, config_status_t* result);
+
+/* Ends the upload without committing. SYS_ERR_INVALID_STATE if none. */
+sys_status_t config_tags_upload_abort(config_tags_upload_t* u);
 
 #endif

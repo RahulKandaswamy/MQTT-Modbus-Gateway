@@ -317,12 +317,31 @@ void config_system_fallback(config_system_t* out, config_status_t* st,
 static const char* const kSystemSections[] = {"wifi",        "mqtt",      "modbus",
                                               "acquisition", "publisher", "portal"};
 
+// Fields a saved file must set (config_parse_system_for_save). Their defaults
+// do not work on a real site; empty portal credentials would even disable
+// authentication (ISS-030).
+typedef struct {
+  const char* section;
+  const char* key;
+  const char* path;
+  bool nonEmptyString;  // also reject ""
+} save_required_t;
+
+static const save_required_t kSaveRequired[] = {
+    {"wifi", "ssid", "wifi.ssid", true},
+    {"mqtt", "broker", "mqtt.broker", true},
+    {"mqtt", "port", "mqtt.port", false},
+    {"portal", "username", "portal.username", true},
+    {"portal", "password", "portal.password", true},
+};
+
 // text/len non-empty, out/st non-NULL (checked by the callers).
 static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t len,
                                      bool requireSections, config_system_t* out,
                                      config_status_t* st) {
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
+    st->noMemory = true;
     config_system_fallback(out, st, "not enough memory to parse");
     return SYS_OK;
   }
@@ -346,6 +365,20 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
     for (size_t i = 0; i < sizeof(kSystemSections) / sizeof(kSystemSections[0]); i++) {
       if (root[kSystemSections[i]].isNull()) {
         config_status_add_fault(st, "system: missing section %s", kSystemSections[i]);
+      }
+    }
+    // Fields whose default is unusable in the field. A missing section is
+    // already reported above; wrong types are reported by the readers below.
+    for (size_t i = 0; i < sizeof(kSaveRequired) / sizeof(kSaveRequired[0]); i++) {
+      const save_required_t* r = &kSaveRequired[i];
+      JsonVariantConst sec = root[r->section];
+      if (!sec.is<JsonObjectConst>()) continue;
+      JsonVariantConst v = sec[r->key];
+      if (v.isNull()) {
+        config_status_add_fault(st, "system: missing %s", r->path);
+      } else if (r->nonEmptyString && v.is<const char*>()) {
+        const char* s = v.as<const char*>();
+        if (s == NULL || s[0] == '\0') config_status_add_fault(st, "system: %s empty", r->path);
       }
     }
   }
@@ -686,6 +719,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
                                    config_tag_list_t* out, config_status_t* st) {
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
+    st->noMemory = true;
     config_tags_fallback(out, st, "not enough memory to parse");
     return SYS_OK;
   }
@@ -709,6 +743,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
   size_t cap = total > UINT16_MAX ? UINT16_MAX : total;
   tag_config_t* tags = (tag_config_t*)calloc(cap, sizeof(tag_config_t));
   if (tags == NULL) {
+    st->noMemory = true;
     config_tags_fallback(out, st, "not enough memory for tags");
     return SYS_OK;
   }
@@ -724,6 +759,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
       if (st->tagsSkipped < UINT16_MAX) st->tagsSkipped++;
     } else {
       st->tagsSkipped = 0;
+      st->noMemory = true;
       config_tags_fallback(out, st, "not enough memory for tags");
       return SYS_OK;
     }

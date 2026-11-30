@@ -42,6 +42,10 @@ typedef struct {
    * says why). Set by config_store_load_system/_tags. */
   bool systemFromBackup;
   bool tagsFromBackup;
+  /* true if a file could not be read or parsed for lack of memory (set by
+   * config_parse_* and config_store; the content itself may be fine). Saves
+   * use it to tell "out of memory" from "file corrupt". */
+  bool noMemory;
   uint8_t faultCount;   /* messages stored, <= CONFIG_MAX_FAULTS */
   uint16_t faultTotal;  /* all faults, including ones not stored */
   char faults[CONFIG_MAX_FAULTS][CONFIG_FAULT_MSG_LEN];
@@ -177,7 +181,12 @@ sys_status_t config_parse_system(const char* text, size_t len,
 
 /* Like config_parse_system, plus one fault "system: missing section <name>"
  * for each of wifi, mqtt, modbus, acquisition, publisher, portal that is
- * absent from the root object. Used to validate content before it is SAVED
+ * absent from the root object, "system: missing <path>" for each of
+ * wifi.ssid, mqtt.broker, mqtt.port, portal.username, portal.password that
+ * is absent from a present section, and "system: <path> empty" for an empty
+ * wifi.ssid, mqtt.broker, portal.username or portal.password.
+ * Running out of memory sets status->noMemory (also in config_parse_system
+ * and config_parse_tags). Used to validate content before it is SAVED
  * (a save must be complete); boot-time loading stays tolerant and uses
  * config_parse_system. */
 sys_status_t config_parse_system_for_save(const char* text, size_t len,

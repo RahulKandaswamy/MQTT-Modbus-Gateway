@@ -49,29 +49,64 @@ const portal_config_t* config_get_portal(void);
  * failure one file-level fault naming the step. Messages never contain
  * configuration values. The outcome is logged once.
  *
- * Returns
+ * Return codes of config_save_system and config_commit_tags_upload:
  *   SYS_OK                 saved; reboot to apply
- *   SYS_ERR_INVALID_PARAM  content rejected (or result NULL): nothing changed
+ *   SYS_ERR_INVALID_PARAM  content rejected (reasons in *result), or result
+ *                          NULL (nothing recorded): nothing changed
+ *   SYS_ERR_NO_MEMORY      not enough memory to validate the new file or to
+ *                          check the current one; the content was NOT judged
+ *                          and nothing changed (retry later / after reboot)
  *   SYS_ERR_FAIL           storage failure: the previous file (or its .bak)
  *                          is still in place and loads at boot
- *   SYS_ERR_BUSY           another save is running (no waiting)
- *   SYS_ERR_INVALID_STATE  config_init() has not run
- * Do not call from more than one task at a time for the same upload; the
- * functions never block. */
+ *   SYS_ERR_BUSY           another save or a tag upload is running (no
+ *                          waiting); config_save_system only
+ *   SYS_ERR_INVALID_STATE  config_init() has not run (save), or no tag upload
+ *                          was begun (commit)
+ *
+ * One save at a time: saves and tag uploads share one lock, taken without
+ * waiting. None of these functions blocks on another task. */
 
 /* Saves system_config.json from `text` (len bytes, need not be NUL-terminated,
- * at most CONFIG_SYSTEM_MAX_BYTES). The JSON must contain all sections
- * (wifi, mqtt, modbus, acquisition, publisher, portal) and no invalid field. */
+ * at most CONFIG_SYSTEM_MAX_BYTES), in one call (takes and releases the lock).
+ * The JSON must contain all sections (wifi, mqtt, modbus, acquisition,
+ * publisher, portal), a non-empty wifi.ssid, mqtt.broker, portal.username and
+ * portal.password, an mqtt.port, and no invalid field. */
 sys_status_t config_save_system(const char* text, size_t len, config_status_t* result);
 
-/* Validates CONFIG_TAGS_TMP_PATH, which the caller has written completely
- * (e.g. streamed from an upload, at most CONFIG_TAGS_MAX_BYTES), and swaps it
- * in as tag_config.json. Any skipped or defaulted tag rejects the file; an
- * empty or missing .tmp is rejected; `[]` (no tags) is valid. */
+/* Tag upload, streamed into CONFIG_TAGS_TMP_PATH:
+ *   config_begin_tags_upload()  -> config_tags_upload_write() per chunk
+ *   -> config_commit_tags_upload() or config_discard_tags_upload().
+ * ONE task owns the upload from begin to commit/discard (the httpd task);
+ * calls from other tasks in between are not supported. The lock is held for
+ * the whole upload, so config_save_system and a second begin return
+ * SYS_ERR_BUSY until it ends. Every begin must be ended by exactly one
+ * commit or discard (also when the client disconnects), or saves stay
+ * blocked until reboot. */
+
+/* Takes the lock, removes a stale .tmp, creates an empty .tmp.
+ * SYS_OK; SYS_ERR_BUSY (save/upload running); SYS_ERR_FAIL (no filesystem,
+ * cannot create .tmp; lock released); SYS_ERR_INVALID_STATE (no config_init). */
+sys_status_t config_begin_tags_upload(void);
+
+/* Appends one chunk. SYS_OK; SYS_ERR_INVALID_STATE (no upload begun);
+ * SYS_ERR_INVALID_PARAM (total would exceed CONFIG_TAGS_MAX_BYTES, or data
+ * NULL with len > 0); SYS_ERR_FAIL (short write). The first two errors after
+ * a begin are sticky: stop sending and call commit (which then returns that
+ * error with a reason and removes the .tmp) or discard. */
+sys_status_t config_tags_upload_write(const uint8_t* data, size_t len);
+
+/* Ends the upload: closes the .tmp, validates it strictly and swaps it in as
+ * tag_config.json (return codes above). Any skipped or defaulted tag rejects
+ * the file; an empty upload is rejected; `[]` (no tags) is valid. A refused
+ * oversized chunk gives SYS_ERR_INVALID_PARAM ("larger than ..."), a write
+ * error SYS_ERR_FAIL. Releases the lock in every case except
+ * SYS_ERR_INVALID_STATE (no upload begun) and result NULL (upload still
+ * open: call again with a result, or discard). */
 sys_status_t config_commit_tags_upload(config_status_t* result);
 
-/* Removes CONFIG_TAGS_TMP_PATH (upload aborted or failed). Does nothing while
- * a commit is running; a leftover .tmp is also removed at boot. */
-void config_discard_tags_upload(void);
+/* Ends the upload without saving: closes and removes the .tmp, releases the
+ * lock. SYS_OK, or SYS_ERR_INVALID_STATE if no upload was begun. A leftover
+ * .tmp is also removed at boot. */
+sys_status_t config_discard_tags_upload(void);
 
 #endif

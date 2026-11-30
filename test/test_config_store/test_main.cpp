@@ -812,6 +812,414 @@ void test_boot_tags_save_over_corrupt_main_keeps_good_backup(void) {
   assert_live_tags(kTagsNew, kTagsOld);
 }
 
+/* ------------------------------------------------ memory during a save */
+
+static const char* rep(char c, int n) {
+  static char bufs[8][160];
+  static int next = 0;
+  char* b = bufs[next++ % 8];
+  memset(b, c, (size_t)n);
+  b[n] = '\0';
+  return b;
+}
+
+// A valid system file whose strings are all near their maximum length (all
+// different, so ArduinoJson cannot share them): parsing it needs clearly more
+// memory than the short NEW / OLDER files.
+static const char* sys_old_big(void) {
+  static char buf[2048];
+  snprintf(buf, sizeof(buf),
+           "{\"wifi\":{\"ssid\":\"%s\",\"password\":\"%s\",\"autoReconnect\":true,"
+           "\"reconnectTimeoutMs\":20000},"
+           "\"mqtt\":{\"broker\":\"%s\",\"port\":1883,\"username\":\"%s\","
+           "\"password\":\"%s\",\"clientId\":\"%s\",\"secure\":false,"
+           "\"cleanSession\":false,\"autoReconnect\":true,\"keepAlive\":60},"
+           "\"modbus\":{\"baudrate\":19200,\"serialConfig\":\"SERIAL_8E1\",\"txPin\":17,"
+           "\"rxPin\":18,\"timeoutMs\":1000},"
+           "\"acquisition\":{\"scanIntervalMs\":1000},\"publisher\":{\"publishIntervalMs\":5000},"
+           "\"portal\":{\"username\":\"%s\",\"password\":\"%s\"}}",
+           rep('a', 32), rep('b', 64), rep('c', 120), rep('d', 64), rep('e', 128), rep('f', 64),
+           rep('g', 32), rep('h', 64));
+  return buf;
+}
+
+// Tag file with `n` valid tags (n <= 40).
+static const char* tags_with(int n) {
+  static char buf[40 * 320];
+  size_t used = 0;
+  buf[used++] = '[';
+  for (int i = 0; i < n; i++) {
+    used += (size_t)snprintf(buf + used, sizeof(buf) - used,
+                             "%s{\"tagId\":%d,\"name\":\"name%d\",\"unit\":\"unit%d\","
+                             "\"topic\":\"big/topic/%d\",\"dataType\":\"TAG_UINT16\","
+                             "\"modbus\":{\"slaveId\":1,\"address\":%d}}",
+                             i ? "," : "", 100 + i, i, i, i, i);
+  }
+  snprintf(buf + used, sizeof(buf) - used, "]");
+  return buf;
+}
+
+// Parses with a memory cap; true if no memory failure occurred.
+static bool parse_fits(bool isTags, const char* text, size_t limit) {
+  config_status_t s;
+  config_status_reset(&s);
+  config_set_parse_memory_limit(limit);
+  if (isTags) {
+    config_tag_list_t l = {NULL, 0};
+    (void)config_parse_tags(text, strlen(text), &l, &s);
+    config_tag_list_free(&l);
+  } else {
+    config_system_t out;
+    (void)config_parse_system_for_save(text, strlen(text), &out, &s);
+  }
+  config_set_parse_memory_limit(0);
+  return !s.noMemory;
+}
+
+// Smallest parse memory limit (16-byte steps) at which `text` parses.
+static size_t min_limit(bool isTags, const char* text) {
+  for (size_t limit = 16; limit < 256u * 1024u; limit += 16) {
+    if (parse_fits(isTags, text, limit)) return limit;
+  }
+  TEST_FAIL_MESSAGE("no limit fits");
+  return 0;
+}
+
+// A cap at which NEW and OLDER parse but the big OLD file does not.
+static size_t small_limit(bool isTags) {
+  size_t a = min_limit(isTags, isTags ? kTagsNew : kSysNew);
+  size_t b = min_limit(isTags, isTags ? kTagsOlder : kSysOlder);
+  size_t limit = a > b ? a : b;
+  TEST_ASSERT_FALSE_MESSAGE(parse_fits(isTags, isTags ? tags_with(30) : sys_old_big(), limit),
+                            "big OLD file must need more memory");
+  return limit;
+}
+
+// Regression (review of 5ffc3a5): running out of memory while checking the
+// current file must not count as "current file corrupt" (which deleted it
+// and kept the OLDER .bak).
+void test_save_system_no_memory_for_current_file_keeps_it(void) {
+  size_t limit = small_limit(false);
+  char old[2048];
+  strcpy(old, sys_old_big());
+  fake_fs_put(CONFIG_SYSTEM_PATH, old);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  config_set_parse_memory_limit(limit);
+  sys_status_t rc = save_system(kSysNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);
+  assert_live_system(old, kSysOlder);
+  TEST_ASSERT_TRUE(result.noMemory);
+  TEST_ASSERT_TRUE(has_file_fault(&result, "system_config.json: save failed, not enough memory"));
+}
+
+void test_commit_tags_no_memory_for_current_file_keeps_it(void) {
+  size_t limit = small_limit(true);
+  static char old[40 * 320];
+  strcpy(old, tags_with(30));
+  fake_fs_put(CONFIG_TAGS_PATH, old);
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOlder);
+  config_set_parse_memory_limit(limit);
+  sys_status_t rc = upload_and_commit_tags(kTagsNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);
+  assert_live_tags(old, kTagsOlder);
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: save failed, not enough memory"));
+}
+
+// Same situation, power cut after every operation of the (aborted) save:
+// write .tmp, read .tmp, read main, remove .tmp.
+void test_system_no_memory_power_cut_matrix_loads_old(void) {
+  size_t limit = small_limit(false);
+  char old[2048];
+  strcpy(old, sys_old_big());
+  for (int n = 0; n <= 4; n++) {
+    setUp();
+    fake_fs_put(CONFIG_SYSTEM_PATH, old);
+    fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+    gFakeFs.crashAfter = n;
+    config_set_parse_memory_limit(limit);
+    (void)save_system(kSysNew);
+    config_set_parse_memory_limit(0);
+    boot_system();
+    char msg[48];
+    snprintf(msg, sizeof(msg), "cut after %d ops", n);
+    TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, old), msg);
+    TEST_ASSERT_FALSE_MESSAGE(st.systemFromBackup, msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(kSysOlder, fake_fs_get(CONFIG_SYSTEM_BAK_PATH), msg);
+  }
+}
+
+// Boot may fall back to .bak when main does not fit in memory, but a later
+// save must still not delete main because of it.
+void test_boot_main_no_memory_uses_backup_and_save_keeps_main(void) {
+  size_t limit = small_limit(false);
+  char old[2048];
+  strcpy(old, sys_old_big());
+  fake_fs_put(CONFIG_SYSTEM_PATH, old);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+
+  config_set_parse_memory_limit(limit);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOlder));
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_TRUE(st.noMemory);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "not enough memory to parse, backup used"));
+
+  config_set_parse_memory_limit(limit);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, save_system(kSysNew));
+  config_set_parse_memory_limit(0);
+  assert_live_system(old, kSysOlder);
+
+  boot_system();  // enough memory again
+  TEST_ASSERT_TRUE(system_equals(&sys, old));
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_FALSE(st.noMemory);
+}
+
+void test_save_system_no_memory_validating_new_file(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  config_set_parse_memory_limit(64);
+  sys_status_t rc = save_system(kSysNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);  // not "your file is invalid"
+  TEST_ASSERT_TRUE(result.noMemory);
+  TEST_ASSERT_TRUE(has_file_fault(&result, "system_config.json: not enough memory to parse"));
+  assert_no_outcome_suffix(&result);
+  assert_live_system(kSysOld, NULL);
+}
+
+void test_commit_tags_no_memory_validating_new_file(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  config_set_parse_memory_limit(64);
+  sys_status_t rc = upload_and_commit_tags(kTagsNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: not enough memory to parse"));
+  assert_no_outcome_suffix(&result);
+  assert_live_tags(kTagsOld, NULL);
+}
+
+void test_save_system_no_memory_reading_tmp(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  gFakeFs.noMemoryReadOp = 1;  // read .tmp
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "system_config.json: save failed, not enough memory"));
+  assert_live_system(kSysOld, NULL);
+}
+
+void test_save_system_no_memory_reading_main(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  gFakeFs.noMemoryReadOp = 2;  // read main
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, save_system(kSysNew));
+  assert_live_system(kSysOld, kSysOlder);
+}
+
+void test_boot_main_read_no_memory_uses_backup(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  fake_fs_reboot();
+  gFakeFs.noMemoryReadOp = 1;  // op 0 exists .tmp, op 1 read main
+  config_status_reset(&st);
+  config_store_load_system(&kFakeFsOps, &sys, &st);
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOlder));
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_TRUE(st.noMemory);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "not enough memory to read, backup used"));
+}
+
+/* ------------------------------------------- save-only required fields */
+
+static const char* sys_new_with(const char* from, const char* to) {
+  static char buf[1024];
+  const char* at = strstr(kSysNew, from);
+  TEST_ASSERT_NOT_NULL_MESSAGE(at, from);
+  size_t head = (size_t)(at - kSysNew);
+  snprintf(buf, sizeof(buf), "%.*s%s%s", (int)head, kSysNew, to, at + strlen(from));
+  return buf;
+}
+
+static void assert_required_rejected(const char* from, const char* to, const char* reason) {
+  char text[1024];
+  strcpy(text, sys_new_with(from, to));
+  assert_system_rejected(text, reason);
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, result.faultTotal, reason);
+  // Boot stays tolerant: the same file loads without a fault.
+  config_status_t s;
+  config_status_reset(&s);
+  config_system_t out;
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system(text, strlen(text), &out, &s));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, s.faultTotal, reason);
+}
+
+void test_save_system_rejects_missing_wifi_ssid(void) {
+  assert_required_rejected("\"ssid\":\"new-net\",", "", "system: missing wifi.ssid");
+}
+void test_save_system_rejects_empty_wifi_ssid(void) {
+  assert_required_rejected("\"ssid\":\"new-net\"", "\"ssid\":\"\"", "system: wifi.ssid empty");
+}
+void test_save_system_rejects_missing_mqtt_broker(void) {
+  assert_required_rejected("\"broker\":\"b.example\",", "", "system: missing mqtt.broker");
+}
+void test_save_system_rejects_empty_mqtt_broker(void) {
+  assert_required_rejected("\"broker\":\"b.example\"", "\"broker\":\"\"",
+                           "system: mqtt.broker empty");
+}
+void test_save_system_rejects_missing_mqtt_port(void) {
+  assert_required_rejected("\"port\":8883,", "", "system: missing mqtt.port");
+}
+void test_save_system_rejects_missing_portal_username(void) {
+  assert_required_rejected("\"username\":\"admin\",", "", "system: missing portal.username");
+}
+void test_save_system_rejects_empty_portal_username(void) {
+  assert_required_rejected("\"username\":\"admin\"", "\"username\":\"\"",
+                           "system: portal.username empty");
+}
+void test_save_system_rejects_missing_portal_password(void) {
+  assert_required_rejected(",\"password\":\"secret\"", "", "system: missing portal.password");
+}
+void test_save_system_rejects_empty_portal_password(void) {
+  assert_required_rejected("\"password\":\"secret\"", "\"password\":\"\"",
+                           "system: portal.password empty");
+}
+
+/* ----------------------------------------------- more power-cut coverage */
+
+void test_tags_power_cut_with_corrupt_main_loads_backup_or_new(void) {
+  // Ops: upload write, read .tmp, read main, exists main, remove main, rename = 6.
+  for (int n = 0; n <= 6; n++) {
+    setUp();
+    fake_fs_put(CONFIG_TAGS_PATH, "[{\"tagId\":1,");
+    fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+    gFakeFs.crashAfter = n;
+    (void)upload_and_commit_tags(kTagsNew);
+    boot_tags();
+    char msg[48];
+    snprintf(msg, sizeof(msg), "cut after %d ops", n);
+    bool isNew = tags_equal(&tags, kTagsNew);
+    TEST_ASSERT_TRUE_MESSAGE(isNew || tags_equal(&tags, kTagsOld), msg);
+    TEST_ASSERT_EQUAL_MESSAGE(n >= 6, isNew, msg);
+    TEST_ASSERT_EQUAL_MESSAGE(!isNew, st.tagsFromBackup, msg);
+    TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_TAGS_TMP_PATH), msg);
+  }
+}
+
+// Leaves the fake FS as a system save over OLD (with an OLDER .bak) cut
+// after `n` operations.
+static void make_cut_save_state(int n) {
+  setUp();
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  gFakeFs.crashAfter = n;
+  (void)save_system(kSysNew);
+}
+
+// The boot loader only removes .tmp and reads; a power cut during boot (e.g.
+// right after removing .tmp) must not change what the next boot loads.
+void test_power_cut_during_boot_gives_same_result_next_boot(void) {
+  for (int n = 0; n <= SYSTEM_SAVE_OPS; n++) {
+    make_cut_save_state(n);
+    boot_system();
+    config_system_t expect = sys;
+    bool expectBak = st.systemFromBackup;
+
+    // Boot operations: exists .tmp, remove .tmp, read main, read .bak.
+    for (int k = 0; k <= 4; k++) {
+      make_cut_save_state(n);
+      fake_fs_reboot();
+      gFakeFs.crashAfter = k;
+      config_status_reset(&st);
+      config_store_load_system(&kFakeFsOps, &sys, &st);  // cut during boot
+      boot_system();                                      // next boot
+      char msg[64];
+      snprintf(msg, sizeof(msg), "save cut %d, boot cut %d", n, k);
+      TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&expect, &sys, sizeof(expect), msg);
+      TEST_ASSERT_EQUAL_MESSAGE(expectBak, st.systemFromBackup, msg);
+      TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH), msg);
+    }
+  }
+}
+
+/* ------------------------------------------------- tag upload tracking */
+
+void test_upload_accept_without_start_is_invalid_state(void) {
+  config_tags_upload_t u;
+  memset(&u, 0, sizeof(u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_tags_upload_accept(&u, 1));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_tags_upload_abort(&u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_tags_upload_finish(&u, &result));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: save failed, no upload started"));
+}
+
+void test_upload_exact_limit_accepted(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_accept(&u, CONFIG_TAGS_MAX_BYTES - 1));
+  config_tags_upload_wrote(&u, CONFIG_TAGS_MAX_BYTES - 1, CONFIG_TAGS_MAX_BYTES - 1);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_accept(&u, 1));
+  config_tags_upload_wrote(&u, 1, 1);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_accept(&u, 0));
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_finish(&u, &result));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+  TEST_ASSERT_FALSE(u.active);
+}
+
+void test_upload_over_limit_is_sticky_and_rejected(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_accept(&u, CONFIG_TAGS_MAX_BYTES));
+  config_tags_upload_wrote(&u, CONFIG_TAGS_MAX_BYTES, CONFIG_TAGS_MAX_BYTES);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_tags_upload_accept(&u, 1));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_tags_upload_accept(&u, 0));  // sticky
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_tags_upload_finish(&u, &result));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: larger than 262144 bytes"));
+  TEST_ASSERT_FALSE(u.active);
+}
+
+void test_upload_huge_chunk_does_not_overflow(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  config_tags_upload_wrote(&u, 10, 10);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_tags_upload_accept(&u, (size_t)-1));
+}
+
+void test_upload_short_write_is_sticky_and_fails(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_accept(&u, 10));
+  config_tags_upload_wrote(&u, 10, 4);
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, config_tags_upload_accept(&u, 1));
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, config_tags_upload_finish(&u, &result));
+  TEST_ASSERT_TRUE(
+      has_file_fault(&result, "tag_config.json: save failed, cannot write temp file"));
+}
+
+void test_upload_abort_ends_upload(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  TEST_ASSERT_EQUAL(SYS_OK, config_tags_upload_abort(&u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_tags_upload_abort(&u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_STATE, config_tags_upload_accept(&u, 1));
+}
+
+void test_upload_finish_null_result_keeps_upload_open(void) {
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_tags_upload_finish(&u, NULL));
+  TEST_ASSERT_TRUE(u.active);
+}
+
+void test_upload_finish_does_not_call_fault_hook(void) {
+  config_set_fault_hook(count_hook);
+  config_tags_upload_t u;
+  config_tags_upload_start(&u);
+  config_tags_upload_wrote(&u, 2, 1);
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, config_tags_upload_finish(&u, &result));
+  TEST_ASSERT_EQUAL_INT(0, hookCalls);
+  TEST_ASSERT_TRUE(config_get_fault_hook() == count_hook);
+}
+
 /* ------------------------------------------------- parse: save strictness */
 
 void test_parse_for_save_complete_file_has_no_faults(void) {
@@ -884,6 +1292,34 @@ int main(int, char**) {
   RUN_TEST(test_boot_tags_corrupt_main_and_backup_zero_tags);
   RUN_TEST(test_boot_tags_leftover_tmp_removed_and_ignored);
   RUN_TEST(test_boot_tags_save_over_corrupt_main_keeps_good_backup);
+  RUN_TEST(test_save_system_no_memory_for_current_file_keeps_it);
+  RUN_TEST(test_commit_tags_no_memory_for_current_file_keeps_it);
+  RUN_TEST(test_system_no_memory_power_cut_matrix_loads_old);
+  RUN_TEST(test_boot_main_no_memory_uses_backup_and_save_keeps_main);
+  RUN_TEST(test_save_system_no_memory_validating_new_file);
+  RUN_TEST(test_commit_tags_no_memory_validating_new_file);
+  RUN_TEST(test_save_system_no_memory_reading_tmp);
+  RUN_TEST(test_save_system_no_memory_reading_main);
+  RUN_TEST(test_boot_main_read_no_memory_uses_backup);
+  RUN_TEST(test_save_system_rejects_missing_wifi_ssid);
+  RUN_TEST(test_save_system_rejects_empty_wifi_ssid);
+  RUN_TEST(test_save_system_rejects_missing_mqtt_broker);
+  RUN_TEST(test_save_system_rejects_empty_mqtt_broker);
+  RUN_TEST(test_save_system_rejects_missing_mqtt_port);
+  RUN_TEST(test_save_system_rejects_missing_portal_username);
+  RUN_TEST(test_save_system_rejects_empty_portal_username);
+  RUN_TEST(test_save_system_rejects_missing_portal_password);
+  RUN_TEST(test_save_system_rejects_empty_portal_password);
+  RUN_TEST(test_tags_power_cut_with_corrupt_main_loads_backup_or_new);
+  RUN_TEST(test_power_cut_during_boot_gives_same_result_next_boot);
+  RUN_TEST(test_upload_accept_without_start_is_invalid_state);
+  RUN_TEST(test_upload_exact_limit_accepted);
+  RUN_TEST(test_upload_over_limit_is_sticky_and_rejected);
+  RUN_TEST(test_upload_huge_chunk_does_not_overflow);
+  RUN_TEST(test_upload_short_write_is_sticky_and_fails);
+  RUN_TEST(test_upload_abort_ends_upload);
+  RUN_TEST(test_upload_finish_null_result_keeps_upload_open);
+  RUN_TEST(test_upload_finish_does_not_call_fault_hook);
   RUN_TEST(test_parse_for_save_complete_file_has_no_faults);
   RUN_TEST(test_parse_for_boot_empty_object_has_no_faults);
   return UNITY_END();

@@ -7,6 +7,8 @@
 //     the power fails (k and every later operation fail);
 //   - silentTornWriteOp = k: write_all at operation k stores half the data
 //     and reports success (undetected short write);
+//   - noMemoryReadOp = k: read_all at operation k returns
+//     CONFIG_READ_NO_MEMORY (no buffer for the file);
 //   - renameOverwrites = false (default): rename fails if `to` exists, so
 //     tests prove the save sequence does not rely on overwriting renames.
 // Header-only; one instance (gFakeFs) per test executable.
@@ -39,6 +41,7 @@ typedef struct {
   int failOp;
   int tornWriteOp;
   int silentTornWriteOp;
+  int noMemoryReadOp;  // read_all at this operation returns CONFIG_READ_NO_MEMORY
   bool renameOverwrites;
   char log[FAKE_FS_LOG_LEN];  // "op path;" per attempted operation
 } fake_fs_t;
@@ -97,6 +100,7 @@ static inline void fake_fs_reboot(void) {
   gFakeFs.failOp = -1;
   gFakeFs.tornWriteOp = -1;
   gFakeFs.silentTornWriteOp = -1;
+  gFakeFs.noMemoryReadOp = -1;
   gFakeFs.log[0] = '\0';
 }
 
@@ -170,9 +174,14 @@ static inline config_read_t fake_fs_read_all(const char* path, size_t maxBytes, 
                                              size_t* len, char* reason, size_t reasonLen) {
   *buf = NULL;
   *len = 0;
-  if (fake_fs_begin("read", path) < 0) {
+  int idx = fake_fs_begin("read", path);
+  if (idx < 0) {
     snprintf(reason, reasonLen, "read error");
     return CONFIG_READ_FAILED;
+  }
+  if (idx == gFakeFs.noMemoryReadOp) {
+    snprintf(reason, reasonLen, "not enough memory to read");
+    return CONFIG_READ_NO_MEMORY;
   }
   fake_fs_file_t* f = fake_fs_find(path);
   if (f == NULL || f->len == 0) return CONFIG_READ_MISSING;
