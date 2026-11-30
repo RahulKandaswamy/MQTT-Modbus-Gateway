@@ -37,6 +37,11 @@ typedef struct {
   config_source_t tagsSource;
   uint16_t tagsLoaded;
   uint16_t tagsSkipped;
+  /* true if the main file was unusable and <file>.bak was loaded instead
+   * (source stays CONFIG_SOURCE_FILE; a file-level "..., backup used" fault
+   * says why). Set by config_store_load_system/_tags. */
+  bool systemFromBackup;
+  bool tagsFromBackup;
   uint8_t faultCount;   /* messages stored, <= CONFIG_MAX_FAULTS */
   uint16_t faultTotal;  /* all faults, including ones not stored */
   char faults[CONFIG_MAX_FAULTS][CONFIG_FAULT_MSG_LEN];
@@ -80,6 +85,9 @@ bool config_has_faults(const config_status_t* s);
  * contain configuration values, so no secrets reach it. */
 typedef void (*config_fault_hook_t)(const char* msg);
 void config_set_fault_hook(config_fault_hook_t hook);
+/* Current hook (NULL if none); lets config_store silence it while it parses
+ * candidate files and restore it afterwards. */
+config_fault_hook_t config_get_fault_hook(void);
 
 /* ------------------------------------------------------------- file checks */
 
@@ -166,6 +174,14 @@ void config_system_defaults(config_system_t* out);
  * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* status);
+
+/* Like config_parse_system, plus one fault "system: missing section <name>"
+ * for each of wifi, mqtt, modbus, acquisition, publisher, portal that is
+ * absent from the root object. Used to validate content before it is SAVED
+ * (a save must be complete); boot-time loading stays tolerant and uses
+ * config_parse_system. */
+sys_status_t config_parse_system_for_save(const char* text, size_t len,
+                                          config_system_t* out, config_status_t* status);
 
 /* File-level failure detected outside the parser (file too large, no
  * filesystem, read buffer not allocated): all defaults,

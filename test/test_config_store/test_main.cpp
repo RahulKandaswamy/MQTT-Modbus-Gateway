@@ -1,0 +1,890 @@
+// Host-side tests for atomic, validated config saves and the boot loader with
+// backup fallback (ISS-002). The power-cut tests run a save that is cut after
+// every possible number of file system operations, then "reboot" and check
+// that the loader gets exactly the old or exactly the new configuration.
+// Run with:  pio test -e native -f test_config_store
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unity.h>
+
+#include "../fakes/fake_config_fs.h"
+#include "config_parse.h"
+#include "config_store.h"
+
+/* ----------------------------------------------------------------- inputs */
+
+#define SYSTEM_JSON(ssid, port, scan)                                                       \
+  "{\"wifi\":{\"ssid\":\"" ssid "\",\"password\":\"pw\",\"autoReconnect\":true,"           \
+  "\"reconnectTimeoutMs\":20000},"                                                         \
+  "\"mqtt\":{\"broker\":\"b.example\",\"port\":" #port ",\"username\":\"u\","              \
+  "\"password\":\"p\",\"clientId\":\"c\",\"secure\":false,\"cleanSession\":false,"         \
+  "\"autoReconnect\":true,\"keepAlive\":60},"                                              \
+  "\"modbus\":{\"baudrate\":19200,\"serialConfig\":\"SERIAL_8E1\",\"txPin\":17,"           \
+  "\"rxPin\":18,\"timeoutMs\":1000},"                                                      \
+  "\"acquisition\":{\"scanIntervalMs\":" #scan "},"                                        \
+  "\"publisher\":{\"publishIntervalMs\":5000},"                                            \
+  "\"portal\":{\"username\":\"admin\",\"password\":\"secret\"}}"
+
+static const char* const kSysOlder = SYSTEM_JSON("older-net", 1880, 3000);
+static const char* const kSysOld = SYSTEM_JSON("old-net", 1883, 1000);
+static const char* const kSysNew = SYSTEM_JSON("new-net", 8883, 2000);
+
+#define TAG(id, topic, type)                                                               \
+  "{\"tagId\":" #id ",\"name\":\"N\",\"unit\":\"U\",\"topic\":\"" topic "\","             \
+  "\"topicType\":\"PUBLISH\",\"source\":\"MODBUS\",\"access\":\"READ_ONLY\","             \
+  "\"dataType\":\"" type "\",\"modbus\":{\"slaveId\":1,\"address\":" #id ","              \
+  "\"functionCode\":3,\"wordOrder\":\"WORD_ABCD\"}}"
+
+static const char* const kTagsOlder = "[" TAG(7, "older/a", "TAG_UINT16") "]";
+static const char* const kTagsOld = "[" TAG(1, "old/a", "TAG_UINT16") "," TAG(2, "old/b",
+                                                                           "TAG_FLOAT32") "]";
+static const char* const kTagsNew = "[" TAG(10, "new/a", "TAG_INT16") "," TAG(
+    11, "new/b", "TAG_UINT32") "," TAG(12, "new/c", "TAG_BOOL") "]";
+
+/* ------------------------------------------------------------------ state */
+
+static config_status_t st;      // boot load status
+static config_status_t result;  // save result
+static config_system_t sys;
+static config_tag_list_t tags;
+static int hookCalls;
+static char lastHookMsg[CONFIG_FAULT_MSG_LEN];
+
+static void count_hook(const char* msg) {
+  hookCalls++;
+  strncpy(lastHookMsg, msg, sizeof(lastHookMsg) - 1);
+  lastHookMsg[sizeof(lastHookMsg) - 1] = '\0';
+}
+
+void setUp(void) {
+  fake_fs_reset();
+  config_status_reset(&st);
+  config_status_reset(&result);
+  memset(&sys, 0, sizeof(sys));
+  tags.tags = NULL;
+  tags.count = 0;
+  hookCalls = 0;
+  lastHookMsg[0] = '\0';
+  config_set_fault_hook(NULL);
+  config_set_parse_memory_limit(0);
+}
+
+void tearDown(void) {
+  config_tag_list_free(&tags);
+  config_set_fault_hook(NULL);
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+static bool has_fault(const config_status_t* s, const char* needle) {
+  for (uint8_t i = 0; i < s->faultCount; i++) {
+    if (strstr(s->faults[i], needle) != NULL) return true;
+  }
+  return false;
+}
+
+static bool has_file_fault(const config_status_t* s, const char* needle) {
+  for (uint8_t i = 0; i < s->faultCount; i++) {
+    if (strstr(s->faults[i], needle) != NULL && config_fault_is_file_level(s->faults[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// No reason in a save result may claim an outcome that did not happen.
+static void assert_no_outcome_suffix(const config_status_t* s) {
+  for (uint8_t i = 0; i < s->faultCount; i++) {
+    TEST_ASSERT_NULL_MESSAGE(strstr(s->faults[i], "used"), s->faults[i]);
+    TEST_ASSERT_NULL_MESSAGE(strstr(s->faults[i], "skipped"), s->faults[i]);
+    TEST_ASSERT_NULL_MESSAGE(strstr(s->faults[i], "0 tags"), s->faults[i]);
+  }
+}
+
+static void parse_system_expect(const char* text, config_system_t* out) {
+  config_status_t tmp;
+  config_status_reset(&tmp);
+  memset(out, 0, sizeof(*out));
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system(text, strlen(text), out, &tmp));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, tmp.faultTotal, "test input must be valid");
+}
+
+static bool system_equals(const config_system_t* a, const char* text) {
+  config_system_t expect;
+  parse_system_expect(text, &expect);
+  return memcmp(a, &expect, sizeof(expect)) == 0;
+}
+
+static bool tags_equal(const config_tag_list_t* a, const char* text) {
+  config_status_t tmp;
+  config_status_reset(&tmp);
+  config_tag_list_t expect = {NULL, 0};
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_tags(text, strlen(text), &expect, &tmp));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, tmp.faultTotal, "test input must be valid");
+  bool same = a->count == expect.count;
+  for (uint16_t i = 0; same && i < a->count; i++) {
+    same = a->tags[i].tagId == expect.tags[i].tagId &&
+           a->tags[i].dataType == expect.tags[i].dataType &&
+           strcmp(a->tags[i].topic, expect.tags[i].topic) == 0 &&
+           a->tags[i].sourceConfig.modbus.address == expect.tags[i].sourceConfig.modbus.address;
+  }
+  config_tag_list_free(&expect);
+  return same;
+}
+
+static void boot_system(void) {
+  fake_fs_reboot();
+  config_status_reset(&st);
+  memset(&sys, 0, sizeof(sys));
+  config_store_load_system(&kFakeFsOps, &sys, &st);
+}
+
+static void boot_tags(void) {
+  fake_fs_reboot();
+  config_status_reset(&st);
+  config_tag_list_free(&tags);
+  config_store_load_tags(&kFakeFsOps, &tags, &st);
+}
+
+static sys_status_t save_system(const char* text) {
+  return config_store_save_system(&kFakeFsOps, text, text != NULL ? strlen(text) : 0, &result);
+}
+
+// What the web step does: stream the upload into the .tmp, then commit.
+static sys_status_t upload_and_commit_tags(const char* text) {
+  if (!fake_fs_write_all(CONFIG_TAGS_TMP_PATH, text, strlen(text))) {
+    return SYS_ERR_FAIL;  // upload failed: the web step would discard / not commit
+  }
+  return config_store_commit_tags(&kFakeFsOps, &result);
+}
+
+static void assert_live_system(const char* mainText, const char* bakText) {
+  TEST_ASSERT_EQUAL_STRING(mainText, fake_fs_get(CONFIG_SYSTEM_PATH));
+  if (bakText == NULL) {
+    TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_BAK_PATH));
+  } else {
+    TEST_ASSERT_EQUAL_STRING(bakText, fake_fs_get(CONFIG_SYSTEM_BAK_PATH));
+  }
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+}
+
+static void assert_live_tags(const char* mainText, const char* bakText) {
+  TEST_ASSERT_EQUAL_STRING(mainText, fake_fs_get(CONFIG_TAGS_PATH));
+  if (bakText == NULL) {
+    TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_BAK_PATH));
+  } else {
+    TEST_ASSERT_EQUAL_STRING(bakText, fake_fs_get(CONFIG_TAGS_BAK_PATH));
+  }
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+}
+
+/* FS operations of a successful save over a usable file:
+ * write .tmp, read .tmp, read main, remove .bak, rename main->.bak,
+ * rename .tmp->main. */
+#define SYSTEM_SAVE_OPS 6
+/* Tag upload (write .tmp, done by the web step) + commit (5 operations). */
+#define TAGS_UPLOAD_AND_COMMIT_OPS 6
+
+/* ====================================================== system: save path */
+
+void test_save_system_valid_moves_old_to_backup(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+  assert_live_system(kSysNew, kSysOld);
+  TEST_ASSERT_EQUAL_INT_MESSAGE(SYSTEM_SAVE_OPS, gFakeFs.opCount, gFakeFs.log);
+}
+
+void test_save_system_replaces_older_backup(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, kSysOld);
+  TEST_ASSERT_EQUAL_INT_MESSAGE(SYSTEM_SAVE_OPS, gFakeFs.opCount, gFakeFs.log);
+}
+
+void test_save_system_without_existing_file(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, NULL);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysNew));
+}
+
+void test_save_system_works_when_rename_overwrites(void) {
+  gFakeFs.renameOverwrites = true;
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, kSysOld);
+}
+
+void test_save_system_does_not_call_fault_hook(void) {
+  config_set_fault_hook(count_hook);
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system("{}"));
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_EQUAL_INT(0, hookCalls);
+  TEST_ASSERT_TRUE(config_get_fault_hook() == count_hook);  // restored
+}
+
+/* ------------------------------------------------------ system: rejection */
+
+static void assert_system_rejected(const char* text, const char* reason) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system(text));
+  assert_live_system(kSysOld, kSysOlder);
+  TEST_ASSERT_TRUE_MESSAGE(has_fault(&result, reason), reason);
+  TEST_ASSERT_TRUE(result.faultTotal > 0);
+  assert_no_outcome_suffix(&result);
+}
+
+void test_save_system_rejects_invalid_json(void) {
+  assert_system_rejected("{\"wifi\":", "system_config.json: bad JSON");
+}
+
+void test_save_system_rejects_non_object_root(void) {
+  assert_system_rejected("[1,2]", "root not an object");
+}
+
+void test_save_system_rejects_empty_object_with_missing_sections(void) {
+  assert_system_rejected("{}", "missing section wifi");
+  const char* names[] = {"wifi", "mqtt", "modbus", "acquisition", "publisher", "portal"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char needle[40];
+    snprintf(needle, sizeof(needle), "missing section %s", names[i]);
+    TEST_ASSERT_TRUE_MESSAGE(has_fault(&result, needle), needle);
+  }
+  TEST_ASSERT_EQUAL_UINT16(6, result.faultTotal);
+}
+
+void test_save_system_rejects_one_missing_section(void) {
+  // kSysNew without the "portal" section.
+  char text[1024];
+  strncpy(text, kSysNew, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  char* portal = strstr(text, ",\"portal\"");
+  TEST_ASSERT_NOT_NULL(portal);
+  strcpy(portal, "}");
+  assert_system_rejected(text, "missing section portal");
+  TEST_ASSERT_EQUAL_UINT16(1, result.faultTotal);
+}
+
+void test_save_system_rejects_wrong_type_field(void) {
+  char text[1024];
+  strncpy(text, kSysNew, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  char* port = strstr(text, "\"port\":8883");
+  TEST_ASSERT_NOT_NULL(port);
+  memcpy(port, "\"port\":\"xy\"", 11);  // same length as "port":8883
+  assert_system_rejected(text, "mqtt.port wrong type");
+}
+
+void test_save_system_rejects_out_of_range_field(void) {
+  char text[1024];
+  strncpy(text, kSysNew, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  char* port = strstr(text, "\"port\":8883");
+  TEST_ASSERT_NOT_NULL(port);
+  memcpy(port, "\"port\":0   ", 11);
+  assert_system_rejected(text, "mqtt.port out of range");
+}
+
+void test_save_system_rejects_empty(void) {
+  assert_system_rejected("", "missing or empty");
+  TEST_ASSERT_EQUAL_INT(0, gFakeFs.opCount);  // nothing touched
+}
+
+void test_save_system_rejects_null_text(void) {
+  assert_system_rejected(NULL, "missing or empty");
+}
+
+void test_save_system_rejects_oversized(void) {
+  static char big[CONFIG_SYSTEM_MAX_BYTES + 2];
+  memset(big, ' ', sizeof(big) - 1);
+  big[0] = '{';
+  big[sizeof(big) - 2] = '}';
+  big[sizeof(big) - 1] = '\0';
+  TEST_ASSERT_EQUAL_size_t(CONFIG_SYSTEM_MAX_BYTES + 1, strlen(big));
+  assert_system_rejected(big, "larger than 16384 bytes");
+  TEST_ASSERT_EQUAL_INT(0, gFakeFs.opCount);
+}
+
+void test_save_system_accepts_exact_size_limit(void) {
+  static char exact[CONFIG_SYSTEM_MAX_BYTES + 1];
+  size_t n = strlen(kSysNew);
+  memcpy(exact, kSysNew, n);
+  memset(exact + n, ' ', CONFIG_SYSTEM_MAX_BYTES - n);
+  exact[CONFIG_SYSTEM_MAX_BYTES] = '\0';
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(exact));
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysNew));
+}
+
+void test_save_system_reject_removes_stale_tmp(void) {
+  fake_fs_put(CONFIG_SYSTEM_TMP_PATH, "garbage");
+  assert_system_rejected("{\"wifi\":", "bad JSON");
+}
+
+/* ---------------------------------------------- system: storage failures */
+
+void test_save_system_silent_short_write_fails_and_keeps_old(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  gFakeFs.silentTornWriteOp = 0;
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "temp file differs"));
+  assert_live_system(kSysOld, NULL);
+}
+
+void test_save_system_write_failure_keeps_old(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  gFakeFs.failOp = 0;
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "system_config.json: save failed, cannot write"));
+  assert_live_system(kSysOld, NULL);
+}
+
+void test_save_system_final_rename_failure_restores_old(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  gFakeFs.failOp = SYSTEM_SAVE_OPS - 1;  // rename .tmp -> main
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "cannot rename temp file"));
+  // The old file was moved back from .bak; .tmp removed.
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+}
+
+void test_save_system_every_single_op_failure_leaves_old(void) {
+  for (int k = 0; k < SYSTEM_SAVE_OPS; k++) {
+    setUp();
+    fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+    fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+    gFakeFs.failOp = k;
+    char msg[48];
+    snprintf(msg, sizeof(msg), "failing op %d", k);
+    TEST_ASSERT_EQUAL_MESSAGE(SYS_ERR_FAIL, save_system(kSysNew), msg);
+    TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH), msg);
+    boot_system();
+    TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysOld), msg);
+    TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, st.systemSource, msg);
+  }
+}
+
+/* --------------------------------------------------- system: power cuts */
+
+// Saves NEW over OLD (optionally with an OLDER .bak), cuts the power after
+// `ops` operations, reboots and returns true if NEW was loaded. Asserts the
+// load is exactly OLD or NEW and the status says where it came from.
+static bool system_power_cut_run(int ops, bool withOlderBak) {
+  setUp();
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  if (withOlderBak) fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  gFakeFs.crashAfter = ops;
+  sys_status_t rc = save_system(kSysNew);
+
+  char msg[64];
+  snprintf(msg, sizeof(msg), "cut after %d ops, older bak %d", ops, (int)withOlderBak);
+  TEST_ASSERT_EQUAL_MESSAGE(ops >= SYSTEM_SAVE_OPS ? SYS_OK : SYS_ERR_FAIL, rc, msg);
+
+  boot_system();
+  TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH), msg);
+  TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, st.systemSource, msg);
+  bool isNew = system_equals(&sys, kSysNew);
+  bool isOld = system_equals(&sys, kSysOld);
+  TEST_ASSERT_TRUE_MESSAGE(isNew || isOld, msg);
+  if (isNew) {
+    TEST_ASSERT_FALSE_MESSAGE(st.systemFromBackup, msg);
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.faultTotal, msg);
+  } else if (st.systemFromBackup) {
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, st.faultTotal, msg);
+    TEST_ASSERT_TRUE_MESSAGE(has_file_fault(&st, "system_config.json: missing or empty, backup used"),
+                             msg);
+  } else {
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.faultTotal, msg);
+  }
+  return isNew;
+}
+
+void test_system_power_cut_at_every_step_loads_old_or_new(void) {
+  for (int withBak = 0; withBak <= 1; withBak++) {
+    for (int n = 0; n <= SYSTEM_SAVE_OPS; n++) {
+      bool isNew = system_power_cut_run(n, withBak != 0);
+      char msg[48];
+      snprintf(msg, sizeof(msg), "cut after %d ops", n);
+      // The new file takes effect exactly with the last operation.
+      TEST_ASSERT_EQUAL_MESSAGE(n >= SYSTEM_SAVE_OPS, isNew, msg);
+    }
+  }
+}
+
+void test_system_power_cut_during_tmp_write_loads_old(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  gFakeFs.tornWriteOp = 0;  // half of .tmp written, then the power fails
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));  // torn file left behind
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+}
+
+// Device booted from .bak because main was corrupt; the next save must not
+// replace that good .bak with the corrupt file.
+void test_system_save_over_corrupt_main_keeps_good_backup(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, kSysOld);
+}
+
+void test_system_power_cut_with_corrupt_main_loads_backup_or_new(void) {
+  // Ops: write, read tmp, read main, exists main, remove main, rename = 6.
+  for (int n = 0; n <= 6; n++) {
+    setUp();
+    fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+    fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+    gFakeFs.crashAfter = n;
+    (void)save_system(kSysNew);
+    boot_system();
+    char msg[48];
+    snprintf(msg, sizeof(msg), "cut after %d ops", n);
+    bool isNew = system_equals(&sys, kSysNew);
+    TEST_ASSERT_TRUE_MESSAGE(isNew || system_equals(&sys, kSysOld), msg);
+    TEST_ASSERT_EQUAL_MESSAGE(n >= 6, isNew, msg);
+    TEST_ASSERT_EQUAL_MESSAGE(!isNew, st.systemFromBackup, msg);
+  }
+}
+
+/* ============================================================ system: boot */
+
+void test_boot_system_main_valid(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_boot_system_corrupt_main_uses_backup(void) {
+  config_set_fault_hook(count_hook);
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: bad JSON"));
+  TEST_ASSERT_TRUE(has_fault(&st, ", backup used"));
+  TEST_ASSERT_FALSE(has_fault(&st, "defaults used"));
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+  // Logged once, with the final message (no "defaults used" from the main parse).
+  TEST_ASSERT_EQUAL_INT(1, hookCalls);
+  TEST_ASSERT_NOT_NULL(strstr(lastHookMsg, "backup used"));
+}
+
+void test_boot_system_missing_main_uses_backup(void) {
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: missing or empty, backup used"));
+}
+
+void test_boot_system_oversized_main_uses_backup(void) {
+  static char big[CONFIG_SYSTEM_MAX_BYTES + 2];
+  memset(big, ' ', sizeof(big) - 1);
+  big[sizeof(big) - 1] = '\0';
+  fake_fs_put(CONFIG_SYSTEM_PATH, big);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_TRUE(has_file_fault(&st, "larger than 16384 bytes, backup used"));
+}
+
+void test_boot_system_field_fault_in_main_does_not_use_backup(void) {
+  char text[1024];
+  strncpy(text, kSysNew, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  char* port = strstr(text, "\"port\":8883");
+  TEST_ASSERT_NOT_NULL(port);
+  memcpy(port, "\"port\":\"xy\"", 11);
+  fake_fs_put(CONFIG_SYSTEM_PATH, text);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_STRING("new-net", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_UINT16(1883, sys.mqtt.port);  // field default
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_TRUE(has_fault(&st, "mqtt.port wrong type, default used"));
+}
+
+void test_boot_system_main_without_sections_is_tolerated(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{}");
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);  // defaults per field, as before
+}
+
+void test_boot_system_corrupt_main_no_backup_uses_defaults(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+  boot_system();
+  config_system_t defaults;
+  config_system_defaults(&defaults);
+  TEST_ASSERT_EQUAL_MEMORY(&defaults, &sys, sizeof(defaults));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: bad JSON"));
+  TEST_ASSERT_TRUE(has_fault(&st, "defaults used"));
+}
+
+void test_boot_system_nothing_uses_defaults_like_before(void) {
+  boot_system();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: missing or empty, defaults used", st.faults[0]);
+}
+
+void test_boot_system_corrupt_main_and_backup_uses_defaults(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, "not json");
+  boot_system();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "bad JSON"));
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: backup unusable too"));
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
+}
+
+void test_boot_system_leftover_tmp_removed_and_ignored(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_TMP_PATH, kSysNew);  // complete but never swapped in
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysOld));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_boot_system_null_ops_uses_defaults(void) {
+  config_store_load_system(NULL, &sys, &st);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: no filesystem access"));
+}
+
+void test_boot_system_backup_faults_follow_file_level_fault(void) {
+  // .bak has one field fault: it is used, with the field fault reported.
+  char text[1024];
+  strncpy(text, kSysOld, sizeof(text) - 1);
+  text[sizeof(text) - 1] = '\0';
+  char* port = strstr(text, "\"port\":1883");
+  TEST_ASSERT_NOT_NULL(port);
+  memcpy(port, "\"port\":\"xy\"", 11);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, text);
+  fake_fs_put(CONFIG_SYSTEM_PATH, "");
+  boot_system();
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_STRING("old-net", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_TRUE(config_fault_is_file_level(st.faults[0]));
+  TEST_ASSERT_TRUE(has_fault(&st, "mqtt.port wrong type"));
+}
+
+/* ======================================================== tags: save path */
+
+void test_commit_tags_valid_moves_old_to_backup(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(kTagsNew));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+  assert_live_tags(kTagsNew, kTagsOld);
+  TEST_ASSERT_EQUAL_INT_MESSAGE(TAGS_UPLOAD_AND_COMMIT_OPS, gFakeFs.opCount, gFakeFs.log);
+}
+
+void test_commit_tags_empty_array_is_valid(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags("[]"));
+  assert_live_tags("[]", kTagsOld);
+  boot_tags();
+  TEST_ASSERT_EQUAL_UINT16(0, tags.count);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.tagsSource);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+static void assert_tags_rejected(const char* upload, const char* reason) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOlder);
+  if (upload != NULL) fake_fs_put(CONFIG_TAGS_TMP_PATH, upload);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_store_commit_tags(&kFakeFsOps, &result));
+  assert_live_tags(kTagsOld, kTagsOlder);
+  TEST_ASSERT_TRUE_MESSAGE(has_fault(&result, reason), reason);
+  assert_no_outcome_suffix(&result);
+}
+
+void test_commit_tags_rejects_one_skipped_tag(void) {
+  assert_tags_rejected("[" TAG(1, "a", "TAG_UINT16") "," TAG(1, "b", "TAG_UINT16") "]",
+                       "tag 1: duplicate tagId");
+  TEST_ASSERT_EQUAL_UINT16(1, result.faultTotal);
+  TEST_ASSERT_EQUAL_UINT16(1, result.tagsSkipped);
+}
+
+void test_commit_tags_rejects_defaulted_enum(void) {
+  assert_tags_rejected("[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\","
+                       "\"access\":\"SOMETIMES\",\"modbus\":{}}]",
+                       "tag 1: unknown access");
+}
+
+void test_commit_tags_rejects_invalid_json(void) {
+  assert_tags_rejected("[{\"tagId\":", "tag_config.json: bad JSON");
+}
+
+void test_commit_tags_rejects_object_root(void) {
+  assert_tags_rejected("{}", "tag_config.json: root not an array");
+}
+
+void test_commit_tags_rejects_empty_upload(void) {
+  assert_tags_rejected("", "tag_config.json: missing or empty");
+}
+
+void test_commit_tags_rejects_missing_upload(void) {
+  assert_tags_rejected(NULL, "tag_config.json: missing or empty");
+}
+
+void test_commit_tags_rejects_oversized_upload(void) {
+  size_t n = CONFIG_TAGS_MAX_BYTES + 1;
+  char* big = (char*)malloc(n + 1);
+  TEST_ASSERT_NOT_NULL(big);
+  memset(big, ' ', n);
+  big[0] = '[';
+  big[n - 1] = ']';
+  big[n] = '\0';
+  assert_tags_rejected(big, "tag_config.json: larger than 262144 bytes");
+  free(big);
+}
+
+void test_commit_tags_unreadable_upload_fails(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, kTagsNew);
+  gFakeFs.failOp = 0;  // read .tmp
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, config_store_commit_tags(&kFakeFsOps, &result));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: save failed, temp file not readable"));
+  assert_live_tags(kTagsOld, NULL);
+}
+
+void test_discard_tags_removes_tmp(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, "[{\"half");
+  config_store_discard_tags(&kFakeFsOps);
+  assert_live_tags(kTagsOld, NULL);
+  config_store_discard_tags(&kFakeFsOps);  // nothing to remove: fine
+}
+
+void test_commit_tags_null_result_rejected(void) {
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, config_store_commit_tags(&kFakeFsOps, NULL));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM,
+                    config_store_save_system(&kFakeFsOps, kSysNew, strlen(kSysNew), NULL));
+}
+
+/* ----------------------------------------------------- tags: power cuts */
+
+void test_tags_power_cut_at_every_step_loads_old_or_new(void) {
+  for (int withBak = 0; withBak <= 1; withBak++) {
+    for (int n = 0; n <= TAGS_UPLOAD_AND_COMMIT_OPS; n++) {
+      setUp();
+      fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+      if (withBak) fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOlder);
+      gFakeFs.crashAfter = n;
+      sys_status_t rc = upload_and_commit_tags(kTagsNew);
+
+      char msg[48];
+      snprintf(msg, sizeof(msg), "cut after %d ops, older bak %d", n, withBak);
+      TEST_ASSERT_EQUAL_MESSAGE(n >= TAGS_UPLOAD_AND_COMMIT_OPS ? SYS_OK : SYS_ERR_FAIL, rc, msg);
+
+      boot_tags();
+      TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_TAGS_TMP_PATH), msg);
+      TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, st.tagsSource, msg);
+      bool isNew = tags_equal(&tags, kTagsNew);
+      bool isOld = tags_equal(&tags, kTagsOld);
+      TEST_ASSERT_TRUE_MESSAGE(isNew || isOld, msg);
+      TEST_ASSERT_EQUAL_MESSAGE(n >= TAGS_UPLOAD_AND_COMMIT_OPS, isNew, msg);
+      TEST_ASSERT_EQUAL_UINT16_MESSAGE(tags.count, st.tagsLoaded, msg);
+      TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.tagsSkipped, msg);
+      if (st.tagsFromBackup) {
+        TEST_ASSERT_TRUE_MESSAGE(isOld, msg);
+        TEST_ASSERT_TRUE_MESSAGE(
+            has_file_fault(&st, "tag_config.json: missing or empty, backup used"), msg);
+      } else {
+        TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.faultTotal, msg);
+      }
+    }
+  }
+}
+
+void test_tags_power_cut_during_upload_loads_old(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  gFakeFs.tornWriteOp = 0;
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, upload_and_commit_tags(kTagsNew));
+  TEST_ASSERT_TRUE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+  boot_tags();
+  TEST_ASSERT_TRUE(tags_equal(&tags, kTagsOld));
+  TEST_ASSERT_FALSE(st.tagsFromBackup);
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+}
+
+void test_tags_silent_short_upload_rejected(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  gFakeFs.silentTornWriteOp = 0;  // upload truncated without an error
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, upload_and_commit_tags(kTagsNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "tag_config.json: bad JSON"));
+  assert_live_tags(kTagsOld, NULL);
+}
+
+/* ============================================================== tags: boot */
+
+void test_boot_tags_corrupt_main_uses_backup(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, "[{\"tagId\":1,");
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  boot_tags();
+  TEST_ASSERT_TRUE(tags_equal(&tags, kTagsOld));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.tagsSource);
+  TEST_ASSERT_TRUE(st.tagsFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(2, st.tagsLoaded);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "tag_config.json: bad JSON"));
+  TEST_ASSERT_TRUE(has_fault(&st, ", backup used"));
+}
+
+void test_boot_tags_skipped_tag_in_main_does_not_use_backup(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, "[" TAG(1, "a", "TAG_UINT16") ",{\"tagId\":2}]");
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  boot_tags();
+  TEST_ASSERT_FALSE(st.tagsFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(1, tags.count);
+  TEST_ASSERT_EQUAL_UINT16(1, st.tagsLoaded);
+  TEST_ASSERT_EQUAL_UINT16(1, st.tagsSkipped);
+  TEST_ASSERT_TRUE(has_fault(&st, "tag 2: missing dataType, skipped"));
+}
+
+void test_boot_tags_corrupt_main_no_backup_zero_tags(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, "[{\"tagId\":1,");
+  boot_tags();
+  TEST_ASSERT_EQUAL_UINT16(0, tags.count);
+  TEST_ASSERT_NULL(tags.tags);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_FALSE(st.tagsFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_TRUE(has_fault(&st, "tag_config.json: bad JSON"));
+  TEST_ASSERT_TRUE(has_fault(&st, ", 0 tags"));
+}
+
+void test_boot_tags_corrupt_main_and_backup_zero_tags(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, "[{\"tagId\":1,");
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, "{}");
+  boot_tags();
+  TEST_ASSERT_EQUAL_UINT16(0, tags.count);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "tag_config.json: backup unusable too"));
+}
+
+void test_boot_tags_leftover_tmp_removed_and_ignored(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, kTagsNew);
+  boot_tags();
+  TEST_ASSERT_TRUE(tags_equal(&tags, kTagsOld));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_TMP_PATH));
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_boot_tags_save_over_corrupt_main_keeps_good_backup(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, "[{\"tagId\":1,");
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(kTagsNew));
+  assert_live_tags(kTagsNew, kTagsOld);
+}
+
+/* ------------------------------------------------- parse: save strictness */
+
+void test_parse_for_save_complete_file_has_no_faults(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system_for_save(kSysNew, strlen(kSysNew), &sys, &st));
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_parse_for_boot_empty_object_has_no_faults(void) {
+  // Boot stays tolerant: the save-only section check does not apply.
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system("{}", 2, &sys, &st));
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_save_system_valid_moves_old_to_backup);
+  RUN_TEST(test_save_system_replaces_older_backup);
+  RUN_TEST(test_save_system_without_existing_file);
+  RUN_TEST(test_save_system_works_when_rename_overwrites);
+  RUN_TEST(test_save_system_does_not_call_fault_hook);
+  RUN_TEST(test_save_system_rejects_invalid_json);
+  RUN_TEST(test_save_system_rejects_non_object_root);
+  RUN_TEST(test_save_system_rejects_empty_object_with_missing_sections);
+  RUN_TEST(test_save_system_rejects_one_missing_section);
+  RUN_TEST(test_save_system_rejects_wrong_type_field);
+  RUN_TEST(test_save_system_rejects_out_of_range_field);
+  RUN_TEST(test_save_system_rejects_empty);
+  RUN_TEST(test_save_system_rejects_null_text);
+  RUN_TEST(test_save_system_rejects_oversized);
+  RUN_TEST(test_save_system_accepts_exact_size_limit);
+  RUN_TEST(test_save_system_reject_removes_stale_tmp);
+  RUN_TEST(test_save_system_silent_short_write_fails_and_keeps_old);
+  RUN_TEST(test_save_system_write_failure_keeps_old);
+  RUN_TEST(test_save_system_final_rename_failure_restores_old);
+  RUN_TEST(test_save_system_every_single_op_failure_leaves_old);
+  RUN_TEST(test_system_power_cut_at_every_step_loads_old_or_new);
+  RUN_TEST(test_system_power_cut_during_tmp_write_loads_old);
+  RUN_TEST(test_system_save_over_corrupt_main_keeps_good_backup);
+  RUN_TEST(test_system_power_cut_with_corrupt_main_loads_backup_or_new);
+  RUN_TEST(test_boot_system_main_valid);
+  RUN_TEST(test_boot_system_corrupt_main_uses_backup);
+  RUN_TEST(test_boot_system_missing_main_uses_backup);
+  RUN_TEST(test_boot_system_oversized_main_uses_backup);
+  RUN_TEST(test_boot_system_field_fault_in_main_does_not_use_backup);
+  RUN_TEST(test_boot_system_main_without_sections_is_tolerated);
+  RUN_TEST(test_boot_system_corrupt_main_no_backup_uses_defaults);
+  RUN_TEST(test_boot_system_nothing_uses_defaults_like_before);
+  RUN_TEST(test_boot_system_corrupt_main_and_backup_uses_defaults);
+  RUN_TEST(test_boot_system_leftover_tmp_removed_and_ignored);
+  RUN_TEST(test_boot_system_null_ops_uses_defaults);
+  RUN_TEST(test_boot_system_backup_faults_follow_file_level_fault);
+  RUN_TEST(test_commit_tags_valid_moves_old_to_backup);
+  RUN_TEST(test_commit_tags_empty_array_is_valid);
+  RUN_TEST(test_commit_tags_rejects_one_skipped_tag);
+  RUN_TEST(test_commit_tags_rejects_defaulted_enum);
+  RUN_TEST(test_commit_tags_rejects_invalid_json);
+  RUN_TEST(test_commit_tags_rejects_object_root);
+  RUN_TEST(test_commit_tags_rejects_empty_upload);
+  RUN_TEST(test_commit_tags_rejects_missing_upload);
+  RUN_TEST(test_commit_tags_rejects_oversized_upload);
+  RUN_TEST(test_commit_tags_unreadable_upload_fails);
+  RUN_TEST(test_discard_tags_removes_tmp);
+  RUN_TEST(test_commit_tags_null_result_rejected);
+  RUN_TEST(test_tags_power_cut_at_every_step_loads_old_or_new);
+  RUN_TEST(test_tags_power_cut_during_upload_loads_old);
+  RUN_TEST(test_tags_silent_short_upload_rejected);
+  RUN_TEST(test_boot_tags_corrupt_main_uses_backup);
+  RUN_TEST(test_boot_tags_skipped_tag_in_main_does_not_use_backup);
+  RUN_TEST(test_boot_tags_corrupt_main_no_backup_zero_tags);
+  RUN_TEST(test_boot_tags_corrupt_main_and_backup_zero_tags);
+  RUN_TEST(test_boot_tags_leftover_tmp_removed_and_ignored);
+  RUN_TEST(test_boot_tags_save_over_corrupt_main_keeps_good_backup);
+  RUN_TEST(test_parse_for_save_complete_file_has_no_faults);
+  RUN_TEST(test_parse_for_boot_empty_object_has_no_faults);
+  return UNITY_END();
+}

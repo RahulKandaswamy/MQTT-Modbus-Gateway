@@ -1,22 +1,18 @@
 #include "config_service.h"
 #include <LittleFS.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <stdlib.h>
 #include <string.h>
 #include "config_parse.h"
+#include "config_store.h"
 #include "tag_registry.h"
 #include "logger.h"
 
 #define MODULE "CONFIG"
 
-#define SYSTEM_CONFIG_PATH "/system_config.json"
-#define TAG_CONFIG_PATH "/tag_config.json"
-// Larger files are treated as invalid content (defaults + fault).
-#define SYSTEM_CONFIG_MAX_BYTES (16u * 1024u)
-// 256 KB assumes PSRAM (BOARD_HAS_PSRAM: large malloc()s are served from the
-// 8 MB PSRAM). The file buffer plus the parsed JsonDocument need roughly
-// 2-3x the file size; internal SRAM alone could not hold that. Lower this
-// limit for a board without PSRAM.
-#define TAG_CONFIG_MAX_BYTES (256u * 1024u)
+// Paths and size limits (16 KB system, 256 KB tags; the latter assumes PSRAM)
+// are defined in config_store.h and apply to loading and saving.
 
 // Parsed system config; the string fields of the service configs below point
 // into it, so it must live forever (static).
@@ -31,6 +27,11 @@ static publisher_config_t gPubConfig;
 static portal_config_t gPortalConfig;
 
 static bool gConfigLoaded = false;
+
+// Serializes saves (config_store is not reentrant and toggles the global
+// fault hook). Static storage: creating it cannot fail.
+static StaticSemaphore_t gSaveLockBuf;
+static SemaphoreHandle_t gSaveLock = NULL;
 
 static void log_fault(const char* msg) { LOG_WARN(MODULE, "%s", msg); }
 
@@ -76,34 +77,59 @@ static void apply_system_config(void) {
   gPortalConfig.password = gSystem.portalPassword;
 }
 
-typedef enum {
-  FILE_READ_OK,      // *buf/*len hold the content
-  FILE_READ_MISSING, // missing or empty: the parser reports it
-  FILE_READ_FAILED   // not usable; `reason` says why (adapter reports it)
-} file_read_t;
+/* ------------------------------------------------ LittleFS ops for config_store */
+
+// exists() is checked first everywhere: LittleFS.open(path, "r") and
+// LittleFS.remove() log an error for a missing file.
+static bool fs_exists(const char* path) {
+  return gStatus.fsMounted && LittleFS.exists(path);
+}
+
+static bool fs_remove(const char* path) {
+  if (!gStatus.fsMounted) return false;
+  if (!LittleFS.exists(path)) return true;
+  return LittleFS.remove(path);
+}
+
+static bool fs_rename(const char* from, const char* to) {
+  return gStatus.fsMounted && LittleFS.rename(from, to);
+}
+
+static bool fs_write_all(const char* path, const char* data, size_t len) {
+  if (!gStatus.fsMounted) return false;
+  File file = LittleFS.open(path, "w");
+  if (!file) return false;
+  size_t written = file.write((const uint8_t*)data, len);
+  file.close();  // close() reports no error; config_store reads the file back
+  return written == len;
+}
 
 // Reads a whole file into a malloc'd, NUL-terminated buffer.
-static file_read_t read_file(const char* path, size_t maxBytes, char** buf, size_t* len,
-                             char* reason, size_t reasonLen) {
+static config_read_t fs_read_all(const char* path, size_t maxBytes, char** buf, size_t* len,
+                                 char* reason, size_t reasonLen) {
   *buf = NULL;
   *len = 0;
   if (!gStatus.fsMounted) {
     snprintf(reason, reasonLen, "no filesystem");
-    return FILE_READ_FAILED;
+    return CONFIG_READ_FAILED;
   }
+  if (!LittleFS.exists(path)) return CONFIG_READ_MISSING;
 
   File file = LittleFS.open(path, "r");
-  if (!file) return FILE_READ_MISSING;
+  if (!file) {
+    snprintf(reason, reasonLen, "cannot open");
+    return CONFIG_READ_FAILED;
+  }
 
   size_t size = file.size();
   switch (config_check_file_size(size, maxBytes)) {
     case CONFIG_FILE_SIZE_EMPTY:
       file.close();
-      return FILE_READ_MISSING;
+      return CONFIG_READ_MISSING;
     case CONFIG_FILE_SIZE_TOO_LARGE:
       file.close();
       snprintf(reason, reasonLen, "larger than %lu bytes", (unsigned long)maxBytes);
-      return FILE_READ_FAILED;
+      return CONFIG_READ_TOO_LARGE;
     case CONFIG_FILE_SIZE_OK:
       break;
   }
@@ -113,48 +139,53 @@ static file_read_t read_file(const char* path, size_t maxBytes, char** buf, size
   if (data == NULL) {
     file.close();
     snprintf(reason, reasonLen, "not enough memory to read");
-    return FILE_READ_FAILED;
+    return CONFIG_READ_FAILED;
   }
   size_t got = file.readBytes(data, size);
   file.close();
+  if (got != size) {
+    free(data);
+    snprintf(reason, reasonLen, "read error");
+    return CONFIG_READ_FAILED;
+  }
   data[got] = '\0';
   *buf = data;
   *len = got;
-  return FILE_READ_OK;
+  return CONFIG_READ_OK;
 }
 
+static const config_fs_ops_t kFsOps = {fs_exists, fs_remove, fs_rename, fs_write_all,
+                                       fs_read_all};
+
+/* ------------------------------------------------------------------- loading */
+
 static void load_system_config(void) {
-  char* text = NULL;
-  size_t len = 0;
-  char reason[40];
-  if (read_file(SYSTEM_CONFIG_PATH, SYSTEM_CONFIG_MAX_BYTES, &text, &len, reason,
-                sizeof(reason)) == FILE_READ_FAILED) {
-    config_system_fallback(&gSystem, &gStatus, reason);
+  if (gStatus.fsMounted) {
+    config_store_load_system(&kFsOps, &gSystem, &gStatus);
   } else {
-    (void)config_parse_system(text, len, &gSystem, &gStatus);  // only fails on NULL args
+    config_system_fallback(&gSystem, &gStatus, "no filesystem");
   }
-  free(text);
   apply_system_config();
 
-  if (gStatus.systemSource == CONFIG_SOURCE_FILE) {
-    LOG_INFO(MODULE, "System configuration loaded from %s", SYSTEM_CONFIG_PATH);
-  } else {
+  if (gStatus.systemSource == CONFIG_SOURCE_DEFAULTS) {
     LOG_WARN(MODULE, "System configuration: using built-in defaults");
+  } else if (gStatus.systemFromBackup) {
+    LOG_WARN(MODULE, "System configuration loaded from backup %s", CONFIG_SYSTEM_BAK_PATH);
+  } else {
+    LOG_INFO(MODULE, "System configuration loaded from %s", CONFIG_SYSTEM_PATH);
   }
 }
 
 static void load_tags_config(void) {
-  char* text = NULL;
-  size_t len = 0;
-  char reason[40];
   config_tag_list_t list = {NULL, 0};
-  if (read_file(TAG_CONFIG_PATH, TAG_CONFIG_MAX_BYTES, &text, &len, reason,
-                sizeof(reason)) == FILE_READ_FAILED) {
-    config_tags_fallback(&list, &gStatus, reason);
+  if (gStatus.fsMounted) {
+    config_store_load_tags(&kFsOps, &list, &gStatus);
   } else {
-    (void)config_parse_tags(text, len, &list, &gStatus);  // only fails on NULL args
+    config_tags_fallback(&list, &gStatus, "no filesystem");
   }
-  free(text);
+  if (gStatus.tagsFromBackup) {
+    LOG_WARN(MODULE, "Tag configuration loaded from backup %s", CONFIG_TAGS_BAK_PATH);
+  }
 
   // Registry size follows the tag count: failure is a file fault (0 tags).
   if (tag_registry_init(list.count) != SYS_OK) {
@@ -187,6 +218,7 @@ sys_status_t config_init(void) {
 
   config_status_reset(&gStatus);
   config_set_fault_hook(log_fault);
+  if (gSaveLock == NULL) gSaveLock = xSemaphoreCreateMutexStatic(&gSaveLockBuf);
 
   LOG_INFO(MODULE, "Mounting LittleFS filesystem...");
   gStatus.fsMounted = LittleFS.begin(true);
@@ -214,6 +246,65 @@ sys_status_t config_init(void) {
 }
 
 const config_status_t* config_get_status(void) { return &gStatus; }
+
+/* -------------------------------------------------------------------- saving */
+
+// Takes the save lock without waiting (callers run on the httpd task).
+// Records why a save could not start.
+static sys_status_t save_begin(const char* file, config_status_t* result) {
+  config_status_reset(result);
+  if (!gConfigLoaded || gSaveLock == NULL) {
+    config_status_add_file_fault(result, "%s: save failed, config not initialised", file);
+    return SYS_ERR_INVALID_STATE;
+  }
+  if (xSemaphoreTake(gSaveLock, 0) != pdTRUE) {
+    config_status_add_file_fault(result, "%s: save failed, another save running", file);
+    return SYS_ERR_BUSY;
+  }
+  return SYS_OK;
+}
+
+// Logs the outcome once: OK at INFO, rejects/failures with each stored reason.
+static void log_save_result(const char* file, sys_status_t rc, const config_status_t* r) {
+  if (rc == SYS_OK) {
+    LOG_INFO(MODULE, "Saved %s (previous file kept as .bak)", file);
+    return;
+  }
+  if (rc == SYS_ERR_INVALID_PARAM) {
+    LOG_WARN(MODULE, "Rejected %s: %u fault(s), nothing changed", file, (unsigned)r->faultTotal);
+  } else {
+    LOG_ERROR(MODULE, "Saving %s failed (status %d)", file, (int)rc);
+  }
+  uint8_t n = r->faultCount > CONFIG_MAX_FAULTS ? CONFIG_MAX_FAULTS : r->faultCount;
+  for (uint8_t i = 0; i < n; i++) LOG_WARN(MODULE, "  %s", r->faults[i]);
+}
+
+sys_status_t config_save_system(const char* text, size_t len, config_status_t* result) {
+  if (result == NULL) return SYS_ERR_INVALID_PARAM;
+  sys_status_t rc = save_begin("system_config.json", result);
+  if (rc != SYS_OK) return rc;
+  rc = config_store_save_system(&kFsOps, text, len, result);
+  xSemaphoreGive(gSaveLock);
+  log_save_result("system_config.json", rc, result);
+  return rc;
+}
+
+sys_status_t config_commit_tags_upload(config_status_t* result) {
+  if (result == NULL) return SYS_ERR_INVALID_PARAM;
+  sys_status_t rc = save_begin("tag_config.json", result);
+  if (rc != SYS_OK) return rc;
+  rc = config_store_commit_tags(&kFsOps, result);
+  xSemaphoreGive(gSaveLock);
+  log_save_result("tag_config.json", rc, result);
+  return rc;
+}
+
+void config_discard_tags_upload(void) {
+  if (!gConfigLoaded || gSaveLock == NULL) return;
+  if (xSemaphoreTake(gSaveLock, 0) != pdTRUE) return;  // a commit owns the .tmp now
+  config_store_discard_tags(&kFsOps);
+  xSemaphoreGive(gSaveLock);
+}
 
 const app_wifi_config_t* config_get_wifi(void) { return &gWifiConfig; }
 const mqtt_config_t* config_get_mqtt(void) { return &gMqttConfig; }

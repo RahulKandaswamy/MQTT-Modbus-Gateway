@@ -84,6 +84,8 @@ config_file_size_t config_check_file_size(size_t size, size_t limit) {
 
 void config_set_fault_hook(config_fault_hook_t hook) { gFaultHook = hook; }
 
+config_fault_hook_t config_get_fault_hook(void) { return gFaultHook; }
+
 void config_status_reset(config_status_t* s) {
   if (s == NULL) return;
   memset(s, 0, sizeof(*s));
@@ -311,9 +313,14 @@ void config_system_fallback(config_system_t* out, config_status_t* st,
                                reason != NULL ? reason : "unusable");
 }
 
-// text/len non-empty, out/st non-NULL (checked by config_parse_system).
+// Sections a saved system_config.json must contain (config_parse_system_for_save).
+static const char* const kSystemSections[] = {"wifi",        "mqtt",      "modbus",
+                                              "acquisition", "publisher", "portal"};
+
+// text/len non-empty, out/st non-NULL (checked by the callers).
 static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t len,
-                                     config_system_t* out, config_status_t* st) {
+                                     bool requireSections, config_system_t* out,
+                                     config_status_t* st) {
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
     config_system_fallback(out, st, "not enough memory to parse");
@@ -334,6 +341,14 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
 
   st->systemSource = CONFIG_SOURCE_FILE;
   JsonObjectConst root = doc.as<JsonObjectConst>();
+
+  if (requireSections) {
+    for (size_t i = 0; i < sizeof(kSystemSections) / sizeof(kSystemSections[0]); i++) {
+      if (root[kSystemSections[i]].isNull()) {
+        config_status_add_fault(st, "system: missing section %s", kSystemSections[i]);
+      }
+    }
+  }
 
   JsonObjectConst wifi = section(root, "wifi", st);
   read_str(wifi, "ssid", "wifi.ssid", out->wifi.ssid, sizeof(out->wifi.ssid), st);
@@ -381,7 +396,7 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
   return SYS_OK;
 }
 
-sys_status_t config_parse_system(const char* text, size_t len,
+static sys_status_t parse_system(const char* text, size_t len, bool requireSections,
                                  config_system_t* out, config_status_t* st) {
   if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
 
@@ -393,10 +408,20 @@ sys_status_t config_parse_system(const char* text, size_t len,
   // Production (no limit) uses ArduinoJson's default allocator.
   if (gJsonAllocator.limited()) {
     JsonDocument doc(&gJsonAllocator);
-    return parse_system_doc(doc, text, len, out, st);
+    return parse_system_doc(doc, text, len, requireSections, out, st);
   }
   JsonDocument doc;
-  return parse_system_doc(doc, text, len, out, st);
+  return parse_system_doc(doc, text, len, requireSections, out, st);
+}
+
+sys_status_t config_parse_system(const char* text, size_t len,
+                                 config_system_t* out, config_status_t* st) {
+  return parse_system(text, len, false, out, st);
+}
+
+sys_status_t config_parse_system_for_save(const char* text, size_t len,
+                                          config_system_t* out, config_status_t* st) {
+  return parse_system(text, len, true, out, st);
 }
 
 /* =============================================================== tag config */

@@ -1,0 +1,134 @@
+#ifndef CONFIG_STORE_H
+#define CONFIG_STORE_H
+
+/**
+ * @file config_store.h
+ * @brief Host-testable storage logic for the configuration files: atomic,
+ *        validated saves with a backup, and the boot loader that falls back
+ *        to the backup (ISS-002).
+ *
+ * No Arduino / LittleFS / FreeRTOS dependencies: every file system access
+ * goes through a config_fs_ops_t table. config_service.cpp provides the
+ * LittleFS-backed table; host tests provide an in-memory fake.
+ *
+ * Files (per config file): main `<path>`, temp `<path>.tmp`, backup
+ * `<path>.bak`.
+ *
+ * Save (config_store_save_system / config_store_commit_tags):
+ *   1. (system only) write the text to .tmp
+ *   2. read .tmp back (system: must equal the text) and validate it STRICTLY:
+ *      any fault (file-level, field, skipped or defaulted tag, missing system
+ *      section) or a missing/empty/too large .tmp rejects the save:
+ *      .tmp is removed, SYS_ERR_INVALID_PARAM, reasons in *result.
+ *   3. read main: if it is usable (would load without a file-level fault),
+ *      remove .bak and rename main -> .bak (main becomes the backup);
+ *      if main exists but its content is unusable (bad JSON, too large...),
+ *      remove it and keep the existing .bak (the last good file); if main
+ *      does not exist, keep .bak; if main cannot be read at all
+ *      (CONFIG_READ_FAILED), stop with SYS_ERR_FAIL (it may be good).
+ *   4. rename .tmp -> main.
+ *   Any storage failure: SYS_ERR_FAIL, a file-level fault in *result, .tmp
+ *   removed (best effort), main or .bak left in place (if step 4 fails after
+ *   main was moved, .bak is moved back).
+ *   Rename is never assumed to overwrite an existing destination.
+ *   A save never changes the running configuration.
+ *
+ * Boot load (config_store_load_system / config_store_load_tags):
+ *   remove a leftover .tmp (interrupted save); load main; if main is unusable
+ *   (missing, empty, too large, unreadable, bad JSON, wrong root, out of
+ *   memory: a file-level fault, NOT mere field/tag faults) load .bak; if .bak
+ *   is usable it is used, status->{system,tags}FromBackup = true and one
+ *   file-level fault "<file>: <reason>, backup used" is recorded; otherwise
+ *   defaults / 0 tags exactly as config_parse_* report them, plus
+ *   "<file>: backup unusable too" if a non-empty .bak exists.
+ *
+ * Power-cut safety: after an interruption at any point of a save, the boot
+ * loader loads either the complete old or the complete new file.
+ *
+ * Not reentrant: the functions share static scratch buffers and silence the
+ * global fault hook while parsing candidates. Callers serialize them
+ * (config_service holds a mutex).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "config_parse.h"
+#include "system_err.h"
+
+/* ------------------------------------------------------------------ paths */
+
+#define CONFIG_SYSTEM_PATH "/system_config.json"
+#define CONFIG_SYSTEM_TMP_PATH "/system_config.json.tmp"
+#define CONFIG_SYSTEM_BAK_PATH "/system_config.json.bak"
+
+#define CONFIG_TAGS_PATH "/tag_config.json"
+#define CONFIG_TAGS_TMP_PATH "/tag_config.json.tmp"   /* tag uploads stream here */
+#define CONFIG_TAGS_BAK_PATH "/tag_config.json.bak"
+
+/* Size limits, for loading and saving. Larger files are invalid content.
+ * 256 KB for tags assumes PSRAM (BOARD_HAS_PSRAM: large malloc()s are served
+ * from the 8 MB PSRAM); the file buffer plus the parsed JsonDocument need
+ * roughly 2-3x the file size. Lower it for a board without PSRAM. */
+#define CONFIG_SYSTEM_MAX_BYTES (16u * 1024u)
+#define CONFIG_TAGS_MAX_BYTES (256u * 1024u)
+
+/* ------------------------------------------------------------ file system */
+
+typedef enum {
+  CONFIG_READ_OK = 0,        /* *buf (malloc'd, NUL-terminated) / *len hold the content */
+  CONFIG_READ_MISSING = 1,   /* file missing or 0 bytes */
+  CONFIG_READ_TOO_LARGE = 2, /* larger than maxBytes; not read; reason set */
+  CONFIG_READ_FAILED = 3     /* not readable / no memory / no filesystem; reason set */
+} config_read_t;
+
+typedef struct {
+  /* true if the file exists */
+  bool (*exists)(const char* path);
+  /* true if the file is gone afterwards (also if it did not exist) */
+  bool (*remove)(const char* path);
+  /* true on success; must not be relied on to overwrite an existing `to` */
+  bool (*rename)(const char* from, const char* to);
+  /* create/truncate + write all bytes + close; true if every byte was written */
+  bool (*write_all)(const char* path, const char* data, size_t len);
+  /* reads the whole file into a malloc'd NUL-terminated buffer (caller
+   * free()s it); *buf NULL and *len 0 unless CONFIG_READ_OK. For TOO_LARGE /
+   * FAILED writes a short reason (<= 28 chars) into reason. */
+  config_read_t (*read_all)(const char* path, size_t maxBytes, char** buf, size_t* len,
+                            char* reason, size_t reasonLen);
+} config_fs_ops_t;
+
+/* ------------------------------------------------------------------- boot */
+
+/* Loads the system config into *out following the boot order above and
+ * records the result in *status (systemSource, systemFromBackup, faults).
+ * Does not reset *status. Never fails: missing args -> defaults + fault. */
+void config_store_load_system(const config_fs_ops_t* ops, config_system_t* out,
+                              config_status_t* status);
+
+/* Loads the tag list into *out (must be empty; free with
+ * config_tag_list_free) following the boot order above; sets tagsSource,
+ * tagsFromBackup, tagsLoaded, tagsSkipped and faults in *status. */
+void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
+                            config_status_t* status);
+
+/* ------------------------------------------------------------------- save */
+
+/* Saves `text` (len bytes, need not be NUL-terminated) as the system config.
+ * *result is reset and then describes the outcome (fault messages; only the
+ * fault fields are meaningful).
+ * Returns SYS_OK (saved: main holds the new file, .bak the previous usable
+ * one), SYS_ERR_INVALID_PARAM (rejected or bad arguments; nothing changed),
+ * SYS_ERR_FAIL (storage failure; see the header comment). */
+sys_status_t config_store_save_system(const config_fs_ops_t* ops, const char* text, size_t len,
+                                      config_status_t* result);
+
+/* Validates CONFIG_TAGS_TMP_PATH (already written by the caller) and swaps
+ * it in. Same results as config_store_save_system; a missing or empty .tmp
+ * (empty upload) is rejected. */
+sys_status_t config_store_commit_tags(const config_fs_ops_t* ops, config_status_t* result);
+
+/* Removes CONFIG_TAGS_TMP_PATH (aborted upload). */
+void config_store_discard_tags(const config_fs_ops_t* ops);
+
+#endif
