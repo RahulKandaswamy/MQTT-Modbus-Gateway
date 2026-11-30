@@ -11,8 +11,10 @@
  *
  * Shape (fixed: the portal and other clients rely on it):
  *   "config": { "ok", "fsMounted", "system": "file"|"defaults",
- *               "tags": "file"|"defaults", "tagsLoaded", "tagsSkipped",
+ *               "tags": "file"|"defaults", "systemFromBackup",
+ *               "tagsFromBackup", "tagsLoaded", "tagsSkipped",
  *               "faultTotal", "faults": [ "<message>", ... ] }
+ *   (*FromBackup: the main file was unusable and <file>.bak was loaded.)
  *   "boot":   { "complete", "degraded", "recoveryFailed", "faultTotal",
  *               "faults": [ { "step", "status", "skipped", "error" }, ... ] }
  *
@@ -35,7 +37,7 @@
  * (keys, values, the comma between them; not the enclosing braces):
  * 8 config faults of 63 chars that all need escaping, 8 boot faults with
  * 23-char step names that all need escaping, every number at its widest.
- * Measured worst case is 2174 bytes; checked by test_web_status. */
+ * Measured worst case is 2190 bytes; checked by test_web_status. */
 #define WEB_STATUS_JSON_MAX_LEN 2304
 
 /* Fixed name per sys_status_t: SYS_OK "ok", SYS_ERR_FAIL "fail",
@@ -44,6 +46,12 @@
  * "no_memory", SYS_ERR_TIMEOUT "timeout", SYS_ERR_BUSY "busy",
  * anything else "unknown". Never NULL. */
 const char* web_status_error_name(sys_status_t status);
+
+/* Copies at most dstSize - 1 bytes of src into dst (stops at NUL or after
+ * srcSize bytes, so src need not be NUL-terminated), replacing every byte
+ * outside printable ASCII (0x20..0x7E) with '?'. dst is always
+ * NUL-terminated. No-op if dst is NULL or dstSize is 0; src NULL gives "". */
+void web_copy_printable(char* dst, size_t dstSize, const char* src, size_t srcSize);
 
 /* Adds root["config"] built from *cs. cs is written once by config_init()
  * before the web server starts, so it is read without synchronisation.

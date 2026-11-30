@@ -2,11 +2,10 @@
 
 #include <string.h>
 
-// Copies at most dstSize - 1 bytes of src (stops at NUL or the end of the
-// source buffer), replacing non-printable / non-ASCII bytes with '?'.
-static void copy_printable(char* dst, size_t dstSize, const char* src, size_t srcSize) {
+void web_copy_printable(char* dst, size_t dstSize, const char* src, size_t srcSize) {
+  if (dst == NULL || dstSize == 0) return;
   size_t n = 0;
-  while (n + 1 < dstSize && n < srcSize && src[n] != '\0') {
+  while (src != NULL && n + 1 < dstSize && n < srcSize && src[n] != '\0') {
     unsigned char c = (unsigned char)src[n];
     dst[n] = (c >= 0x20 && c <= 0x7E) ? (char)c : '?';
     n++;
@@ -40,6 +39,8 @@ void web_status_add_config(JsonObject root, const config_status_t* cs) {
   o["fsMounted"] = cs->fsMounted;
   o["system"] = source_name(cs->systemSource);
   o["tags"] = source_name(cs->tagsSource);
+  o["systemFromBackup"] = cs->systemFromBackup;
+  o["tagsFromBackup"] = cs->tagsFromBackup;
   o["tagsLoaded"] = cs->tagsLoaded;
   o["tagsSkipped"] = cs->tagsSkipped;
   o["faultTotal"] = cs->faultTotal;
@@ -49,7 +50,7 @@ void web_status_add_config(JsonObject root, const config_status_t* cs) {
   if (count > CONFIG_MAX_FAULTS) count = CONFIG_MAX_FAULTS;
   char msg[CONFIG_FAULT_MSG_LEN];
   for (size_t i = 0; i < count; i++) {
-    copy_printable(msg, sizeof(msg), cs->faults[i], CONFIG_FAULT_MSG_LEN);
+    web_copy_printable(msg, sizeof(msg), cs->faults[i], CONFIG_FAULT_MSG_LEN);
     faults.add((const char*)msg);  // const char*: copied into the document
   }
 }
@@ -72,7 +73,7 @@ void web_status_add_boot(JsonObject root, const system_boot_status_t* bs, bool c
   for (size_t i = 0; i < count; i++) {
     const system_boot_fault_t* f = &bs->faults[i];
     JsonObject e = faults.add<JsonObject>();
-    copy_printable(step, sizeof(step), f->step, SYSTEM_BOOT_STEP_NAME_LEN);
+    web_copy_printable(step, sizeof(step), f->step, SYSTEM_BOOT_STEP_NAME_LEN);
     e["step"] = (const char*)step;  // const char*: copied into the document
     e["status"] = (int)f->status;
     e["skipped"] = f->skipped;
