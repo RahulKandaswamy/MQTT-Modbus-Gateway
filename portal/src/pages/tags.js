@@ -62,10 +62,13 @@ export function init() {
     if (!confirm('Upload this tag registry? The gateway checks it and reboots to apply it.')) return;
     const btn = document.getElementById('btn-upload-tags');
     btn.disabled = true; btn.textContent = 'Uploading...';
-    const fd = new FormData(); fd.append('file', selectedFile);
     let rebooting = false;
     try {
-      const res = await apiUpload('/api/upload-tags', fd);
+      // Raw body, not multipart: only the firmware's raw-body path recovers
+      // when the connection drops mid-upload (PsychicHttp multipart hangs).
+      const res = await apiUpload('/api/upload-tags', selectedFile, (pct) => {
+        btn.textContent = `Uploading... ${pct}%`;
+      }, 'application/json');
       if (res.status === 200) {
         selectedFile = null; input.value = ''; nameEl.style.display = 'none';
         if (res.body && res.body.rebooting === false) {

@@ -397,6 +397,59 @@ void test_null_arguments(void) {
   assert_ended_once();
 }
 
+// ------------------------------------------------- transport classification
+
+static const web_tag_upload_err_t kAllErrs[] = {
+    WEB_TAG_UPLOAD_ERR_NONE, WEB_TAG_UPLOAD_ERR_BEGIN, WEB_TAG_UPLOAD_ERR_WRITE,
+    WEB_TAG_UPLOAD_ERR_MULTIPLE, WEB_TAG_UPLOAD_ERR_STREAM};
+#define N_ERRS (sizeof(kAllErrs) / sizeof(kAllErrs[0]))
+
+void test_transport_ok_when_loop_succeeded(void) {
+  for (size_t i = 0; i < N_ERRS; i++) {
+    TEST_ASSERT_TRUE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_OK, kAllErrs[i]));
+    TEST_ASSERT_TRUE(web_tag_upload_transport_ok(true, WEB_TAG_UPLOAD_RX_OK, kAllErrs[i]));
+  }
+}
+
+void test_transport_ok_when_multipart_has_no_boundary(void) {
+  for (size_t i = 0; i < N_ERRS; i++) {
+    TEST_ASSERT_TRUE(web_tag_upload_transport_ok(true, WEB_TAG_UPLOAD_RX_NO_BOUNDARY, kAllErrs[i]));
+    TEST_ASSERT_TRUE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_NO_BOUNDARY, kAllErrs[i]));
+  }
+}
+
+void test_raw_fail_after_our_refusal_is_not_a_transport_error(void) {
+  // Raw body: our callback returned ESP_FAIL to stop reading.
+  TEST_ASSERT_TRUE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, WEB_TAG_UPLOAD_ERR_BEGIN));
+  TEST_ASSERT_TRUE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, WEB_TAG_UPLOAD_ERR_WRITE));
+  TEST_ASSERT_TRUE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, WEB_TAG_UPLOAD_ERR_MULTIPLE));
+}
+
+void test_raw_fail_on_broken_stream_or_socket_is_a_transport_error(void) {
+  // STREAM: recv() returned 0 / a bad length (peer closed); NONE: socket error.
+  TEST_ASSERT_FALSE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, WEB_TAG_UPLOAD_ERR_STREAM));
+  TEST_ASSERT_FALSE(web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, WEB_TAG_UPLOAD_ERR_NONE));
+}
+
+void test_multipart_fail_is_always_a_transport_error(void) {
+  // Multipart ignores the callback's return value: a failure is the socket.
+  for (size_t i = 0; i < N_ERRS; i++) {
+    TEST_ASSERT_FALSE(web_tag_upload_transport_ok(true, WEB_TAG_UPLOAD_RX_FAIL, kAllErrs[i]));
+  }
+}
+
+void test_raw_peer_close_ends_in_discard(void) {
+  // The raw-body path end to end: data, then recv() returns 0 (peer closed).
+  TEST_ASSERT_TRUE(chunk(0, "[1,2", false));
+  TEST_ASSERT_FALSE(web_tag_upload_chunk(&U, 4, (const uint8_t*)"", 0, false, CHUNK));
+  bool ok = web_tag_upload_transport_ok(false, WEB_TAG_UPLOAD_RX_FAIL, U.err);
+  TEST_ASSERT_FALSE(ok);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, finish(ok));
+  TEST_ASSERT_EQUAL(0, F.commits);
+  TEST_ASSERT_EQUAL(1, F.discards);
+  TEST_ASSERT_EQUAL(WEB_TAG_UPLOAD_END_DISCARD, U.ended);
+}
+
 void test_missing_ops_never_begins(void) {
   web_tag_upload_reset(&U, NULL);
   TEST_ASSERT_FALSE(chunk(0, "[]", true));
@@ -436,6 +489,12 @@ int main(int, char**) {
   RUN_TEST(test_finish_twice_ends_only_once);
   RUN_TEST(test_ended_reports_how_the_upload_ended);
   RUN_TEST(test_null_arguments);
+  RUN_TEST(test_transport_ok_when_loop_succeeded);
+  RUN_TEST(test_transport_ok_when_multipart_has_no_boundary);
+  RUN_TEST(test_raw_fail_after_our_refusal_is_not_a_transport_error);
+  RUN_TEST(test_raw_fail_on_broken_stream_or_socket_is_a_transport_error);
+  RUN_TEST(test_multipart_fail_is_always_a_transport_error);
+  RUN_TEST(test_raw_peer_close_ends_in_discard);
   RUN_TEST(test_missing_ops_never_begins);
   return UNITY_END();
 }

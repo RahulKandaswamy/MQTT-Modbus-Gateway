@@ -23,7 +23,10 @@
  * of the chunk in its file, so index 0 starts a file; a second index 0 means
  * a second file. A chunk with len 0 that is not final, a chunk larger than
  * maxChunk, or data NULL with len > 0 means the connection broke (the
- * library passes recv() results through unchecked).
+ * library passes recv() results through unchecked). That only happens on
+ * the raw-body path, which is also the only one where returning false stops
+ * the receive loop: a peer that closes mid-multipart is never reported (the
+ * library's multipart loop spins), so clients should send raw bodies.
  */
 
 #include <stdbool.h>
@@ -73,6 +76,31 @@ typedef struct {
 #define WEB_TAG_UPLOAD_MSG_MULTIPLE "tag_config.json: more than one file in the request"
 #define WEB_TAG_UPLOAD_MSG_INCOMPLETE "tag_config.json: upload incomplete"
 #define WEB_TAG_UPLOAD_MSG_BEGIN_FAILED "tag_config.json: cannot start the upload (storage)"
+
+/* Result of the library's receive loop (esp_err_t mapped by the caller):
+ * ESP_OK, ESP_ERR_HTTPD_INVALID_REQ (multipart without a boundary: no file),
+ * anything else (ESP_FAIL). */
+typedef enum {
+  WEB_TAG_UPLOAD_RX_OK = 0,
+  WEB_TAG_UPLOAD_RX_NO_BOUNDARY,
+  WEB_TAG_UPLOAD_RX_FAIL
+} web_tag_upload_rx_t;
+
+/* Was the request body received without a transport failure? Call before
+ * web_tag_upload_finish with recorded = u->err.
+ *   RX_OK, RX_NO_BOUNDARY                       -> true
+ *   RX_FAIL, raw body, recorded BEGIN / WRITE / MULTIPLE
+ *                                               -> true (our callback refused
+ *                                                  a chunk to stop reading)
+ *   RX_FAIL, raw body, recorded NONE / STREAM   -> false (socket error, or
+ *                                                  recv() returned 0 / a bad
+ *                                                  length: peer closed)
+ *   RX_FAIL, multipart                          -> false (multipart ignores
+ *                                                  the callback's return value,
+ *                                                  so only the socket fails it)
+ * false: the caller closes the connection after replying. */
+bool web_tag_upload_transport_ok(bool multipart, web_tag_upload_rx_t rx,
+                                 web_tag_upload_err_t recorded);
 
 /* Starts a request. If *u still holds a begun upload (finish was never
  * called), that upload is discarded first. */

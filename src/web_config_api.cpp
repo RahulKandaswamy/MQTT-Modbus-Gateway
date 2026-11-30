@@ -84,6 +84,19 @@ int web_config_api_reply(web_config_op_t op, sys_status_t status, const config_s
   return s.code;
 }
 
+int web_config_api_reboot_gate(bool rebootPending, char* out, size_t outSize) {
+  if (!rebootPending) return 0;
+  if (out != NULL && outSize > 0) {
+    static const char kBody[] = "{\"status\":\"error\",\"message\":\"Device is rebooting\"}";
+    if (sizeof(kBody) <= outSize) {
+      memcpy(out, kBody, sizeof(kBody));
+    } else {
+      out[0] = '\0';
+    }
+  }
+  return 503;
+}
+
 int web_config_api_too_large(uint32_t maxBytes, char* out, size_t outSize) {
   if (out != NULL && outSize > 0) {
     int n = snprintf(out, outSize,

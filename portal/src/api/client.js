@@ -22,11 +22,13 @@ export async function apiPost(url, body = null) {
   return { ok: res.ok, status: res.status, body: parseJson(await res.text()) };
 }
 
-// Multipart upload with progress. Same result shape as apiPost.
-export async function apiUpload(url, formData, onProgress) {
+// Upload with progress. `data` is a FormData (multipart) or a File/Blob sent
+// as the raw request body with `contentType`. Same result shape as apiPost.
+export async function apiUpload(url, data, onProgress, contentType = null) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
+    if (contentType) xhr.setRequestHeader('Content-Type', contentType);
     if (onProgress) {
       xhr.upload.addEventListener('progress', (e) => {
         if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
@@ -38,7 +40,7 @@ export async function apiUpload(url, formData, onProgress) {
       body: parseJson(xhr.responseText)
     });
     xhr.onerror = () => reject(new Error('Upload failed'));
-    xhr.send(formData);
+    xhr.send(data);
   });
 }
 

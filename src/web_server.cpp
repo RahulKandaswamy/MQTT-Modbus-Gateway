@@ -95,6 +95,12 @@ static sys_status_t web_schedule_reboot(uint32_t delayMs) {
   return SYS_OK;
 }
 
+// True once a reboot is scheduled (the timer is only armed from httpd
+// handlers, so this cannot change during a handler).
+static bool reboot_pending(void) {
+  return gRebootTimer != NULL && esp_timer_is_active(gRebootTimer);
+}
+
 // ----------------------------------------------------------------- replies
 
 static esp_err_t send_json(PsychicResponse* response, int code, const char* body,
@@ -119,6 +125,16 @@ static esp_err_t send_save_reply(PsychicResponse* response, web_config_op_t op, 
   return send_json(response, code, gApiJson, retryAfterS);
 }
 
+// While a reboot is pending, replies 503 "Device is rebooting" and returns
+// true (*sent: the send result); nothing may be saved then. Otherwise false.
+static bool refused_while_rebooting(PsychicResponse* response, const char* what, esp_err_t* sent) {
+  int code = web_config_api_reboot_gate(reboot_pending(), gApiJson, sizeof(gApiJson));
+  if (code == 0) return false;
+  LOG_WARN(MODULE, "%s refused: reboot pending", what);
+  *sent = send_json(response, code, gApiJson, 0);
+  return true;
+}
+
 // Schedules the reboot that applies a successful save. false: not scheduled
 // (the reply then tells the user to reboot).
 static bool reboot_after_save(sys_status_t rc) {
@@ -139,13 +155,21 @@ static bool reboot_after_save(sys_status_t rc) {
 //    produces no callback. The callback's return value is ignored. A
 //    malformed body stops the parser silently and still returns ESP_OK
 //    (no final chunk).
-//  - Raw body: index = bytes so far, final when Content-Length is reached;
-//    returning ESP_FAIL from the callback stops reading. recv() results
-//    other than timeout/fail (0 when the peer closed, other negatives) are
-//    passed to the callback unchecked as len.
+//  - Raw body (any Content-Type that does not contain
+//    "multipart/form-data", PsychicRequest::isMultipart()): index = bytes so
+//    far, final when Content-Length is reached; returning ESP_FAIL from the
+//    callback stops reading. recv() results other than timeout/fail (0 when
+//    the peer closed, other negatives) are passed to the callback unchecked
+//    as len; web_tag_upload_chunk treats them as a broken stream.
 // So this handler overrides handleRequest(): every request ends in exactly
 // one commit or discard (web_tag_upload_finish) and exactly one reply built
 // here, whatever the library reported.
+//
+// Disconnects: only the raw-body path recovers (the upload is discarded and
+// the config lock released at once). The library's multipart loop never
+// ends when recv() returns 0 after the peer closed: httpd hangs in it. The
+// portal therefore sends the file as the raw body (application/json);
+// multipart is still accepted for curl -F users.
 
 static const web_tag_upload_ops_t kTagUploadOps = {
     config_begin_tags_upload, config_tags_upload_write, config_commit_tags_upload,
@@ -171,6 +195,10 @@ class TagUploadHandler : public PsychicUploadHandler {
   }
 
   esp_err_t handleRequest(PsychicRequest* request, PsychicResponse* response) override {
+    esp_err_t sent = ESP_OK;
+    if (refused_while_rebooting(response, "Tag upload", &sent)) {
+      return sent;  // nothing begun; httpd drains the body (the restart is ~1.5 s away)
+    }
     size_t contentLen = request->contentLength();
     if (contentLen > WEB_TAG_UPLOAD_MAX_REQUEST) {
       LOG_WARN(MODULE, "Tag upload refused: request of %lu bytes", (unsigned long)contentLen);
@@ -180,16 +208,13 @@ class TagUploadHandler : public PsychicUploadHandler {
     }
 
     web_tag_upload_reset(&_upload, &kTagUploadOps);
-    esp_err_t err = request->isMultipart() ? _multipartUploadHandler(request)
-                                           : _basicUploadHandler(request);
+    bool multipart = request->isMultipart();
+    esp_err_t err = multipart ? _multipartUploadHandler(request) : _basicUploadHandler(request);
 
-    // ESP_FAIL from the raw-body loop after our callback refused a chunk is
-    // not a transport error, unless the refusal was a broken stream.
-    web_tag_upload_err_t recorded = _upload.err;
-    bool refusedByUs = (err == ESP_FAIL) && recorded != WEB_TAG_UPLOAD_ERR_NONE &&
-                       recorded != WEB_TAG_UPLOAD_ERR_STREAM;
-    // ESP_ERR_HTTPD_INVALID_REQ: multipart without a boundary (no file).
-    bool transportOk = (err == ESP_OK) || (err == ESP_ERR_HTTPD_INVALID_REQ) || refusedByUs;
+    web_tag_upload_rx_t rx = (err == ESP_OK)                      ? WEB_TAG_UPLOAD_RX_OK
+                             : (err == ESP_ERR_HTTPD_INVALID_REQ) ? WEB_TAG_UPLOAD_RX_NO_BOUNDARY
+                                                                  : WEB_TAG_UPLOAD_RX_FAIL;
+    bool transportOk = web_tag_upload_transport_ok(multipart, rx, _upload.err);
 
     web_config_op_t op = WEB_CONFIG_OP_UPLOAD;
     sys_status_t rc = web_tag_upload_finish(&_upload, transportOk, &gSaveResult, &op);
@@ -199,7 +224,7 @@ class TagUploadHandler : public PsychicUploadHandler {
                gSaveResult.faultCount > 0 ? gSaveResult.faults[0] : "-");
     }
     bool rebooting = reboot_after_save(rc);
-    esp_err_t sent = send_save_reply(response, op, rc, &gSaveResult, rebooting);
+    sent = send_save_reply(response, op, rc, &gSaveResult, rebooting);
     // A broken transfer: close the connection. Otherwise httpd drains any
     // unread rest of the body and keeps the connection.
     return transportOk ? sent : ESP_FAIL;
@@ -263,8 +288,10 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
 
   // 3. POST API: save the system configuration. The raw body goes to
   // config_save_system (validated, atomic, with backup); reboot only after a
-  // successful save, from a timer.
+  // successful save, from a timer. 503 while a reboot is pending.
   server.on("/api/config", HTTP_POST, [](PsychicRequest *request, PsychicResponse *response) {
+    esp_err_t sent = ESP_OK;
+    if (refused_while_rebooting(response, "Config save", &sent)) return sent;
     const char* body = request->bodyCStr();
     size_t len = strlen(body);
     if (len != request->contentLength()) {
@@ -291,12 +318,15 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
       return next();
     });
 
-  // 4. POST API: upload tag_config.json (multipart or raw body), streamed
-  // into the config service's temp file and committed only when complete.
+  // 4. POST API: upload tag_config.json (raw body, as the portal sends it,
+  // or multipart), streamed into the config service's temp file and
+  // committed only when complete. 503 while a reboot is pending.
   server.on("/api/upload-tags", HTTP_POST, new TagUploadHandler())->addMiddleware(&basicAuth);
 
-  // 5. POST API: Reboot
+  // 5. POST API: Reboot (503 if one is already pending)
   server.on("/api/reboot", HTTP_POST, [](PsychicRequest *request, PsychicResponse *response) {
+    esp_err_t sent = ESP_OK;
+    if (refused_while_rebooting(response, "Reboot", &sent)) return sent;
     if (web_schedule_reboot(WEB_REBOOT_DELAY_MS) != SYS_OK) {
       return send_json(response, 500,
                        "{\"status\":\"error\",\"message\":\"Reboot could not be scheduled\"}", 0);

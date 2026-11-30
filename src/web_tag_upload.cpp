@@ -18,6 +18,14 @@ static void fail(web_tag_upload_t* u, web_tag_upload_err_t err, sys_status_t sta
   }
 }
 
+bool web_tag_upload_transport_ok(bool multipart, web_tag_upload_rx_t rx,
+                                 web_tag_upload_err_t recorded) {
+  if (rx == WEB_TAG_UPLOAD_RX_OK || rx == WEB_TAG_UPLOAD_RX_NO_BOUNDARY) return true;
+  if (multipart) return false;  // the callback cannot fail the multipart loop
+  return recorded == WEB_TAG_UPLOAD_ERR_BEGIN || recorded == WEB_TAG_UPLOAD_ERR_WRITE ||
+         recorded == WEB_TAG_UPLOAD_ERR_MULTIPLE;
+}
+
 void web_tag_upload_reset(web_tag_upload_t* u, const web_tag_upload_ops_t* ops) {
   if (u == NULL) return;
   // A begun upload whose request never reached finish: end it here so the

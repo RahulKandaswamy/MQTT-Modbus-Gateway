@@ -208,6 +208,26 @@ void test_null_output_still_returns_code(void) {
 
 // ------------------------------------------------------------------ helpers
 
+void test_reboot_gate_refuses_while_reboot_pending(void) {
+  char out[96];
+  memset(out, 'X', sizeof(out));
+  TEST_ASSERT_EQUAL(503, web_config_api_reboot_gate(true, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("{\"status\":\"error\",\"message\":\"Device is rebooting\"}", out);
+}
+
+void test_reboot_gate_passes_without_pending_reboot(void) {
+  char out[96] = "untouched";
+  TEST_ASSERT_EQUAL(0, web_config_api_reboot_gate(false, out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("untouched", out);
+}
+
+void test_reboot_gate_small_or_null_buffer(void) {
+  char tiny[8];
+  TEST_ASSERT_EQUAL(503, web_config_api_reboot_gate(true, tiny, sizeof(tiny)));
+  TEST_ASSERT_EQUAL_STRING("", tiny);
+  TEST_ASSERT_EQUAL(503, web_config_api_reboot_gate(true, NULL, 0));
+}
+
 void test_too_large_body(void) {
   char out[96];
   TEST_ASSERT_EQUAL(413, web_config_api_too_large(16384, out, sizeof(out)));
@@ -256,6 +276,9 @@ int main(int, char**) {
   RUN_TEST(test_worst_case_fits_max_len);
   RUN_TEST(test_small_buffer_falls_back_to_short_body);
   RUN_TEST(test_null_output_still_returns_code);
+  RUN_TEST(test_reboot_gate_refuses_while_reboot_pending);
+  RUN_TEST(test_reboot_gate_passes_without_pending_reboot);
+  RUN_TEST(test_reboot_gate_small_or_null_buffer);
   RUN_TEST(test_too_large_body);
   RUN_TEST(test_set_fault_resets_and_records_one);
   RUN_TEST(test_set_fault_truncates_long_message);

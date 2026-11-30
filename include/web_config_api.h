@@ -62,6 +62,15 @@ typedef enum {
 int web_config_api_reply(web_config_op_t op, sys_status_t status, const config_status_t* result,
                          bool rebooting, char* out, size_t outSize, uint32_t* retryAfterS);
 
+/* Gate for every request that saves configuration or reboots (POST
+ * /api/config, /api/upload-tags before the upload begins, /api/reboot).
+ * rebootPending: a reboot is already scheduled. Then nothing may be saved
+ * (the save would race the restart): writes
+ * {"status":"error","message":"Device is rebooting"} and returns 503 ("" if
+ * it does not fit; out may be NULL). Otherwise returns 0 and leaves out
+ * untouched: go ahead. */
+int web_config_api_reboot_gate(bool rebootPending, char* out, size_t outSize);
+
 /* Body for a request larger than maxBytes (HTTP 413):
  * {"status":"error","message":"Too large (max <maxBytes> bytes)"}.
  * Returns 413. */
