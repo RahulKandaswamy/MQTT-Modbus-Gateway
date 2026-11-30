@@ -116,7 +116,8 @@ void config_set_parse_memory_limit(size_t maxBytes);
 typedef enum {
   CONFIG_SERIAL_8N1 = 0,
   CONFIG_SERIAL_8E1 = 1,
-  CONFIG_SERIAL_8O1 = 2
+  CONFIG_SERIAL_8O1 = 2,
+  CONFIG_SERIAL_8N2 = 3  /* appended: values are never renumbered */
 } config_serial_mode_t;
 
 /* Buffer sizes include the terminating NUL. Longer strings in the file are

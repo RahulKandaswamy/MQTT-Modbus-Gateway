@@ -1129,6 +1129,216 @@ void test_save_system_rejects_empty_portal_password(void) {
                            "system: portal.password empty");
 }
 
+/* --------------------------------- exact rejection text, one per format */
+
+// The save result of a rejection must state the problem only: no outcome
+// ending ("default used", "defaults used", "skipped", "0 tags") because
+// nothing was used or skipped - nothing was saved.
+static bool result_has_exact(const char* text) {
+  for (uint8_t i = 0; i < result.faultCount; i++) {
+    if (strcmp(result.faults[i], text) == 0) return true;
+  }
+  return false;
+}
+
+static void assert_system_rejected_exact(const char* from, const char* to, const char* exact) {
+  char text[1024];
+  strcpy(text, sys_new_with(from, to));
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL_MESSAGE(SYS_ERR_INVALID_PARAM, save_system(text), exact);
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, result.faultTotal, exact);
+  TEST_ASSERT_EQUAL_STRING(exact, result.faults[0]);
+  assert_live_system(kSysOld, NULL);
+}
+
+void test_reject_text_system_wrong_type(void) {
+  assert_system_rejected_exact("\"port\":8883", "\"port\":true", "system: mqtt.port wrong type");
+}
+void test_reject_text_system_wrong_type_string(void) {
+  assert_system_rejected_exact("\"clientId\":\"c\"", "\"clientId\":5",
+                               "system: mqtt.clientId wrong type");
+}
+void test_reject_text_system_wrong_type_bool(void) {
+  assert_system_rejected_exact("\"secure\":false", "\"secure\":1",
+                               "system: mqtt.secure wrong type");
+}
+void test_reject_text_system_out_of_range(void) {
+  assert_system_rejected_exact("\"port\":8883", "\"port\":70000",
+                               "system: mqtt.port out of range");
+}
+void test_reject_text_system_out_of_range_negative(void) {
+  assert_system_rejected_exact("\"timeoutMs\":1000", "\"timeoutMs\":-5",
+                               "system: modbus.timeoutMs out of range");
+}
+void test_reject_text_system_too_long(void) {
+  char longSsid[64];
+  snprintf(longSsid, sizeof(longSsid), "\"ssid\":\"%s\"", rep('s', CONFIG_WIFI_SSID_LEN));
+  assert_system_rejected_exact("\"ssid\":\"new-net\"", longSsid, "system: wifi.ssid too long");
+}
+void test_reject_text_system_unknown_value(void) {
+  assert_system_rejected_exact("\"serialConfig\":\"SERIAL_8E1\"", "\"serialConfig\":\"SERIAL_9X9\"",
+                               "system: modbus.serialConfig unknown value");
+}
+void test_reject_text_system_not_an_object(void) {
+  assert_system_rejected_exact("\"publisher\":{\"publishIntervalMs\":5000}", "\"publisher\":7",
+                               "system: publisher not an object");
+}
+void test_reject_text_system_bad_json(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system("{\"wifi\":"));
+  TEST_ASSERT_EQUAL_STRING("system_config.json: bad JSON (IncompleteInput)", result.faults[0]);
+}
+void test_reject_text_system_root_not_object(void) {
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system("[]"));
+  TEST_ASSERT_EQUAL_STRING("system_config.json: root not an object", result.faults[0]);
+}
+void test_reject_text_system_empty_and_too_large(void) {
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system(""));
+  TEST_ASSERT_EQUAL_STRING("system_config.json: missing or empty", result.faults[0]);
+  static char big[CONFIG_SYSTEM_MAX_BYTES + 2];
+  memset(big, ' ', sizeof(big) - 1);
+  big[sizeof(big) - 1] = '\0';
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system(big));
+  TEST_ASSERT_EQUAL_STRING("system_config.json: larger than 16384 bytes", result.faults[0]);
+}
+void test_reject_text_system_memory(void) {
+  config_set_parse_memory_limit(64);
+  sys_status_t rc = save_system(kSysNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);
+  TEST_ASSERT_TRUE(result_has_exact("system_config.json: not enough memory to parse"));
+  assert_no_outcome_suffix(&result);
+}
+
+static void assert_tags_rejected_exact(const char* upload, const char* exact) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, upload);
+  TEST_ASSERT_EQUAL_MESSAGE(SYS_ERR_INVALID_PARAM,
+                            config_store_commit_tags(&kFakeFsOps, &result), exact);
+  TEST_ASSERT_TRUE_MESSAGE(result_has_exact(exact), result.faultCount ? result.faults[0] : exact);
+  assert_no_outcome_suffix(&result);
+  assert_live_tags(kTagsOld, NULL);
+}
+
+void test_reject_text_tag_skipped_with_id(void) {
+  assert_tags_rejected_exact("[{\"tagId\":4,\"topic\":\"t\"}]", "tag 4: missing dataType");
+}
+void test_reject_text_tag_skipped_without_id(void) {
+  assert_tags_rejected_exact("[{\"topic\":\"t\"}]", "tag[0]: missing tagId");
+}
+void test_reject_text_tag_unknown_source(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"source\":\"X\","
+      "\"modbus\":{}}]",
+      "tag 1: unknown source");
+}
+void test_reject_text_tag_unknown_topic_type(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"topicType\":\"X\","
+      "\"modbus\":{}}]",
+      "tag 1: unknown topicType");
+}
+void test_reject_text_tag_unknown_access(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"access\":\"X\","
+      "\"modbus\":{}}]",
+      "tag 1: unknown access");
+}
+void test_reject_text_tag_unknown_word_order(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\","
+      "\"modbus\":{\"wordOrder\":\"X\"}}]",
+      "tag 1: unknown wordOrder");
+}
+void test_reject_text_tags_bad_json(void) {
+  assert_tags_rejected_exact("[{", "tag_config.json: bad JSON (IncompleteInput)");
+}
+void test_reject_text_tags_root_not_array(void) {
+  assert_tags_rejected_exact("{}", "tag_config.json: root not an array");
+}
+void test_reject_text_tags_empty(void) {
+  assert_tags_rejected_exact("", "tag_config.json: missing or empty");
+}
+void test_reject_text_tags_too_large(void) {
+  size_t n = CONFIG_TAGS_MAX_BYTES + 1;
+  char* big = (char*)malloc(n + 1);
+  TEST_ASSERT_NOT_NULL(big);
+  memset(big, ' ', n);
+  big[n] = '\0';
+  assert_tags_rejected_exact(big, "tag_config.json: larger than 262144 bytes");
+  free(big);
+}
+void test_reject_text_tags_string_too_big(void) {
+  char* bad = tags_with_overlong_name();
+  assert_tags_rejected_exact(bad, "tag_config.json: string or document too big");
+  free(bad);
+}
+void test_reject_text_tags_more_than_65535(void) {
+  // 65536 empty objects ("{}," = 3 bytes each, ~192 KB): the cap applies.
+  size_t count = 65536, n = 2 + count * 3;
+  char* buf = (char*)malloc(n + 1);
+  TEST_ASSERT_NOT_NULL(buf);
+  size_t pos = 0;
+  buf[pos++] = '[';
+  for (size_t i = 0; i < count; i++) {
+    if (i) buf[pos++] = ',';
+    buf[pos++] = '{';
+    buf[pos++] = '}';
+  }
+  buf[pos++] = ']';
+  buf[pos] = '\0';
+  assert_tags_rejected_exact(buf, "tag_config.json: more than 65535 tags");
+  free(buf);
+}
+void test_reject_text_tags_memory(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  config_set_parse_memory_limit(64);
+  sys_status_t rc = upload_and_commit_tags(kTagsNew);
+  config_set_parse_memory_limit(0);
+  TEST_ASSERT_EQUAL(SYS_ERR_NO_MEMORY, rc);
+  TEST_ASSERT_TRUE(result_has_exact("tag_config.json: not enough memory to parse"));
+  assert_no_outcome_suffix(&result);
+}
+
+/* ----------------------------------------------------- SERIAL_8N2 (portal) */
+
+void test_serial_8n2_parses_at_boot(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, sys_new_with("SERIAL_8E1", "SERIAL_8N2"));
+  boot_system();
+  TEST_ASSERT_EQUAL(CONFIG_SERIAL_8N2, sys.modbus.serialConfig);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_serial_8n2_accepted_by_save(void) {
+  char text[1024];
+  strcpy(text, sys_new_with("SERIAL_8E1", "SERIAL_8N2"));
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(text));
+  assert_live_system(text, kSysOld);
+}
+
+void test_serial_enum_values_are_stable(void) {
+  // Appended, never renumbered.
+  TEST_ASSERT_EQUAL(0, CONFIG_SERIAL_8N1);
+  TEST_ASSERT_EQUAL(1, CONFIG_SERIAL_8E1);
+  TEST_ASSERT_EQUAL(2, CONFIG_SERIAL_8O1);
+  TEST_ASSERT_EQUAL(3, CONFIG_SERIAL_8N2);
+}
+
+void test_serial_unknown_value_fault_at_boot(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, sys_new_with("SERIAL_8E1", "SERIAL_7N1"));
+  boot_system();
+  TEST_ASSERT_EQUAL(CONFIG_SERIAL_8N1, sys.modbus.serialConfig);  // field default
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: modbus.serialConfig unknown value, default used",
+                           st.faults[0]);
+}
+
+void test_serial_unknown_value_rejected_by_save(void) {
+  assert_system_rejected_exact("SERIAL_8E1", "SERIAL_7N1",
+                               "system: modbus.serialConfig unknown value");
+}
+
 /* ----------------------------------------------- more power-cut coverage */
 
 void test_tags_power_cut_with_corrupt_main_loads_backup_or_new(void) {
@@ -1570,6 +1780,36 @@ int main(int, char**) {
   RUN_TEST(test_save_system_rejects_empty_portal_username);
   RUN_TEST(test_save_system_rejects_missing_portal_password);
   RUN_TEST(test_save_system_rejects_empty_portal_password);
+  RUN_TEST(test_reject_text_system_wrong_type);
+  RUN_TEST(test_reject_text_system_wrong_type_string);
+  RUN_TEST(test_reject_text_system_wrong_type_bool);
+  RUN_TEST(test_reject_text_system_out_of_range);
+  RUN_TEST(test_reject_text_system_out_of_range_negative);
+  RUN_TEST(test_reject_text_system_too_long);
+  RUN_TEST(test_reject_text_system_unknown_value);
+  RUN_TEST(test_reject_text_system_not_an_object);
+  RUN_TEST(test_reject_text_system_bad_json);
+  RUN_TEST(test_reject_text_system_root_not_object);
+  RUN_TEST(test_reject_text_system_empty_and_too_large);
+  RUN_TEST(test_reject_text_system_memory);
+  RUN_TEST(test_reject_text_tag_skipped_with_id);
+  RUN_TEST(test_reject_text_tag_skipped_without_id);
+  RUN_TEST(test_reject_text_tag_unknown_source);
+  RUN_TEST(test_reject_text_tag_unknown_topic_type);
+  RUN_TEST(test_reject_text_tag_unknown_access);
+  RUN_TEST(test_reject_text_tag_unknown_word_order);
+  RUN_TEST(test_reject_text_tags_bad_json);
+  RUN_TEST(test_reject_text_tags_root_not_array);
+  RUN_TEST(test_reject_text_tags_empty);
+  RUN_TEST(test_reject_text_tags_too_large);
+  RUN_TEST(test_reject_text_tags_string_too_big);
+  RUN_TEST(test_reject_text_tags_more_than_65535);
+  RUN_TEST(test_reject_text_tags_memory);
+  RUN_TEST(test_serial_8n2_parses_at_boot);
+  RUN_TEST(test_serial_8n2_accepted_by_save);
+  RUN_TEST(test_serial_enum_values_are_stable);
+  RUN_TEST(test_serial_unknown_value_fault_at_boot);
+  RUN_TEST(test_serial_unknown_value_rejected_by_save);
   RUN_TEST(test_tags_power_cut_with_corrupt_main_loads_backup_or_new);
   RUN_TEST(test_power_cut_during_boot_gives_same_result_next_boot);
   RUN_TEST(test_upload_accept_without_start_is_invalid_state);

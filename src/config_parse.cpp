@@ -335,6 +335,7 @@ static void read_serial(JsonObjectConst obj, const char* key, const char* path,
   if (s != NULL && strcmp(s, "SERIAL_8N1") == 0) { *dst = CONFIG_SERIAL_8N1; return; }
   if (s != NULL && strcmp(s, "SERIAL_8E1") == 0) { *dst = CONFIG_SERIAL_8E1; return; }
   if (s != NULL && strcmp(s, "SERIAL_8O1") == 0) { *dst = CONFIG_SERIAL_8O1; return; }
+  if (s != NULL && strcmp(s, "SERIAL_8N2") == 0) { *dst = CONFIG_SERIAL_8N2; return; }
   config_status_add_fault(st, "system: %s unknown value, default used", path);
 }
 

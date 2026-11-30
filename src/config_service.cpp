@@ -49,6 +49,7 @@ static uint32_t to_arduino_serial(config_serial_mode_t mode) {
   switch (mode) {
     case CONFIG_SERIAL_8E1: return SERIAL_8E1;
     case CONFIG_SERIAL_8O1: return SERIAL_8O1;
+    case CONFIG_SERIAL_8N2: return SERIAL_8N2;
     case CONFIG_SERIAL_8N1:
     default: return SERIAL_8N1;
   }
