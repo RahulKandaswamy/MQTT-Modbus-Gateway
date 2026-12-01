@@ -393,6 +393,14 @@ void config_store_discard_tags(const config_fs_ops_t* ops) {
   if (ops->exists(kTagsFile.tmp)) (void)ops->remove(kTagsFile.tmp);
 }
 
+/* ============================================================ legacy files */
+
+config_legacy_t config_store_remove_legacy(const config_fs_ops_t* ops) {
+  if (!ops_valid(ops)) return CONFIG_LEGACY_NONE;
+  if (!ops->exists(CONFIG_LEGACY_PORTAL_PATH)) return CONFIG_LEGACY_NONE;
+  return ops->remove(CONFIG_LEGACY_PORTAL_PATH) ? CONFIG_LEGACY_REMOVED : CONFIG_LEGACY_FAILED;
+}
+
 /* ===================================================== tag upload tracking */
 
 void config_tags_upload_start(config_tags_upload_t* u) {

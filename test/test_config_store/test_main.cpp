@@ -1700,8 +1700,57 @@ void test_parse_for_boot_empty_object_has_no_faults(void) {
   TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
 }
 
+/* ------------------------------------------------------------ legacy files */
+
+void test_legacy_portal_removed_once(void) {
+  fake_fs_put(CONFIG_LEGACY_PORTAL_PATH, "<html></html>");
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  TEST_ASSERT_EQUAL(CONFIG_LEGACY_REMOVED, config_store_remove_legacy(&kFakeFsOps));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_LEGACY_PORTAL_PATH));
+  // Configuration files are untouched.
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_EQUAL_STRING(kSysOlder, fake_fs_get(CONFIG_SYSTEM_BAK_PATH));
+  TEST_ASSERT_EQUAL_STRING(kTagsOld, fake_fs_get(CONFIG_TAGS_PATH));
+  // Second boot: nothing left to remove.
+  TEST_ASSERT_EQUAL(CONFIG_LEGACY_NONE, config_store_remove_legacy(&kFakeFsOps));
+}
+
+void test_legacy_none_when_absent(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(CONFIG_LEGACY_NONE, config_store_remove_legacy(&kFakeFsOps));
+  TEST_ASSERT_EQUAL_STRING("exists /index.html;", gFakeFs.log);  // only checked
+  TEST_ASSERT_TRUE(fake_fs_has(CONFIG_SYSTEM_PATH));
+}
+
+void test_legacy_remove_failure_reported(void) {
+  fake_fs_put(CONFIG_LEGACY_PORTAL_PATH, "<html></html>");
+  gFakeFs.failOp = 1;  // op 0 exists, op 1 remove
+  TEST_ASSERT_EQUAL(CONFIG_LEGACY_FAILED, config_store_remove_legacy(&kFakeFsOps));
+  TEST_ASSERT_TRUE(fake_fs_has(CONFIG_LEGACY_PORTAL_PATH));
+}
+
+void test_legacy_null_ops(void) {
+  TEST_ASSERT_EQUAL(CONFIG_LEGACY_NONE, config_store_remove_legacy(NULL));
+}
+
+void test_legacy_records_no_fault(void) {
+  fake_fs_put(CONFIG_LEGACY_PORTAL_PATH, "<html></html>");
+  config_set_fault_hook(count_hook);
+  hookCalls = 0;
+  config_store_remove_legacy(&kFakeFsOps);
+  config_set_fault_hook(NULL);
+  TEST_ASSERT_EQUAL_INT(0, hookCalls);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_legacy_portal_removed_once);
+  RUN_TEST(test_legacy_none_when_absent);
+  RUN_TEST(test_legacy_remove_failure_reported);
+  RUN_TEST(test_legacy_null_ops);
+  RUN_TEST(test_legacy_records_no_fault);
   RUN_TEST(test_save_system_valid_moves_old_to_backup);
   RUN_TEST(test_save_system_replaces_older_backup);
   RUN_TEST(test_save_system_without_existing_file);

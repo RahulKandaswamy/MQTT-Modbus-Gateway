@@ -13,10 +13,14 @@
 #include "config_store.h"  /* CONFIG_*_PATH, CONFIG_*_MAX_BYTES */
 
 /* Mounts LittleFS and loads both config files. The mount never formats
- * silently (config_mount_fs, ISS-029): it is retried once, then the partition
- * is formatted, status fsFormatted is set and a file-level fault
- * "LittleFS unreadable, formatted (config lost)" is recorded (the files are
- * then missing: defaults / 0 tags). A leftover <file>.tmp (an
+ * silently (config_mount_fs, ISS-029): it is retried once after 100 ms; only
+ * a partition without a valid filesystem is formatted, with a file-level
+ * fault ("LittleFS empty, formatted (first boot)" for erased flash,
+ * otherwise "LittleFS unreadable, formatted (config lost)" and status
+ * fsFormatted); any other mount error leaves it untouched and unmounted
+ * ("LittleFS mount failed (<error>)"). After a format the files are missing:
+ * defaults / 0 tags. After a successful mount a legacy /index.html (portal
+ * of older firmware) is removed. A leftover <file>.tmp (an
  * interrupted save) is removed; an unusable file falls back to <file>.bak
  * (status *FromBackup, "..., backup used" fault), then to defaults / 0 tags.
  * Bad or missing file content
@@ -34,6 +38,13 @@ sys_status_t config_init(void);
 /* Load result: FS mount, source of each file, tag counts, fault messages.
  * Valid after config_init(); the pointer stays valid forever. */
 const config_status_t* config_get_status(void);
+
+/* The system configuration in use since boot (file, backup or defaults, as
+ * config_get_status() says). Saves do not change it (reboot to apply).
+ * Valid after config_init(); the pointer stays valid forever; read-only.
+ * Write it as system_config.json with config_system_to_json()
+ * (config_json.h), e.g. for GET /api/config when no file exists. */
+const config_system_t* config_get_system(void);
 
 const app_wifi_config_t* config_get_wifi(void);
 const mqtt_config_t* config_get_mqtt(void);

@@ -33,9 +33,10 @@ typedef enum { CONFIG_SOURCE_FILE = 0, CONFIG_SOURCE_DEFAULTS = 1 } config_sourc
 
 typedef struct {
   bool fsMounted;
-  /* true if the filesystem could not be mounted and was formatted at this
-   * boot: every config file and backup on it was erased (ISS-029). Always
-   * comes with a "LittleFS ..." file-level fault. Set by config_mount_fs. */
+  /* true if the filesystem was corrupt and was formatted at this boot: every
+   * config file and backup on it was erased (ISS-029). Always comes with a
+   * "LittleFS ..." file-level fault. Not set when a blank partition (first
+   * boot) was formatted: nothing was lost. Set by config_mount_fs. */
   bool fsFormatted;
   config_source_t systemSource;
   config_source_t tagsSource;

@@ -140,6 +140,22 @@ sys_status_t config_store_commit_tags(const config_fs_ops_t* ops, config_status_
 /* Removes CONFIG_TAGS_TMP_PATH (aborted upload). */
 void config_store_discard_tags(const config_fs_ops_t* ops);
 
+/* ---------------------------------------------------------- legacy files */
+
+/* The portal page older firmware served from LittleFS; it is built into the
+ * firmware now (ADR 0006), so the file is dead weight. */
+#define CONFIG_LEGACY_PORTAL_PATH "/index.html"
+
+typedef enum {
+  CONFIG_LEGACY_NONE = 0,     /* nothing to remove (or ops invalid) */
+  CONFIG_LEGACY_REMOVED = 1,  /* the file existed and was removed */
+  CONFIG_LEGACY_FAILED = 2    /* the file exists but could not be removed */
+} config_legacy_t;
+
+/* Removes CONFIG_LEGACY_PORTAL_PATH if it exists. Call once after a
+ * successful mount. Never records a fault (not a configuration problem). */
+config_legacy_t config_store_remove_legacy(const config_fs_ops_t* ops);
+
 /* ----------------------------------------------------- tag upload tracking
  * Bookkeeping for a tag upload streamed into CONFIG_TAGS_TMP_PATH chunk by
  * chunk (config_service owns the file handle and the lock). Errors are
