@@ -226,7 +226,8 @@ function updateFaultBanner(info) {
   const boot = info && info.boot && typeof info.boot === 'object' ? info.boot : null;
   const sysBackup = !!cfg && cfg.systemFromBackup === true;
   const tagsBackup = !!cfg && cfg.tagsFromBackup === true;
-  const cfgBad = !!cfg && (cfg.ok === false || sysBackup || tagsBackup);
+  const fsFormatted = !!cfg && cfg.fsFormatted === true;
+  const cfgBad = !!cfg && (cfg.ok === false || sysBackup || tagsBackup || fsFormatted);
   const bootBad = !!boot && boot.degraded === true;
 
   el.replaceChildren();
@@ -247,6 +248,9 @@ function updateFaultBanner(info) {
 
   if (cfgBad) {
     add(el, 'strong', 'Configuration problems');
+    if (fsFormatted) {
+      add(el, 'p', 'The filesystem was unreadable and was formatted; configuration was reset to defaults.');
+    }
     const skipped = Number(cfg.tagsSkipped) || 0;
     const total = Number(cfg.faultTotal) || 0;
     // One "..., backup used" fault per file loaded from its backup.

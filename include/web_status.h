@@ -10,11 +10,13 @@
  * system_boot_is_complete()) and passes them in.
  *
  * Shape (fixed: the portal and other clients rely on it):
- *   "config": { "ok", "fsMounted", "system": "file"|"defaults",
+ *   "config": { "ok", "fsMounted", "fsFormatted", "system": "file"|"defaults",
  *               "tags": "file"|"defaults", "systemFromBackup",
  *               "tagsFromBackup", "tagsLoaded", "tagsSkipped",
  *               "faultTotal", "faults": [ "<message>", ... ] }
- *   (*FromBackup: the main file was unusable and <file>.bak was loaded.)
+ *   (*FromBackup: the main file was unusable and <file>.bak was loaded.
+ *    fsFormatted: the filesystem was unreadable and formatted at this boot,
+ *    every config file and backup was erased (ISS-029).)
  *   "boot":   { "complete", "degraded", "recoveryFailed", "faultTotal",
  *               "faults": [ { "step", "status", "skipped", "error" }, ... ] }
  *
@@ -37,7 +39,7 @@
  * (keys, values, the comma between them; not the enclosing braces):
  * 8 config faults of 63 chars that all need escaping, 8 boot faults with
  * 23-char step names that all need escaping, every number at its widest.
- * Measured worst case is 2190 bytes; checked by test_web_status. */
+ * Measured worst case is 2210 bytes; checked by test_web_status. */
 #define WEB_STATUS_JSON_MAX_LEN 2304
 
 /* Fixed name per sys_status_t: SYS_OK "ok", SYS_ERR_FAIL "fail",

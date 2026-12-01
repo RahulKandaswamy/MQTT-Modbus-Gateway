@@ -6,7 +6,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## [Unreleased]
 
+> **Upgrade note:** the web portal is now part of the firmware (ADR 0006). Flash firmware and
+> LittleFS image from the same release; an older firmware with this `littlefs.bin` has no
+> portal page. After upgrading, the old `/index.html` on LittleFS is deleted automatically.
+
 ### Fixed
+- A filesystem that cannot be mounted is no longer formatted silently: the gateway retries
+  once, formats only an unreadable (corrupt) or blank partition, never on other errors, and
+  reports it (`config.fsFormatted`, fault "LittleFS unreadable, formatted (config lost)" or
+  "LittleFS empty, formatted (first boot)") (ISS-029).
+- The portal page can no longer be lost to a filesystem problem: it is served from the
+  firmware (ISS-029).
 - The gateway no longer stops at boot when `system_config.json` or `tag_config.json` is
   missing, empty, corrupt, too large or invalid: it falls back to built-in defaults (or 0 tags)
   and always brings up the setup hotspot and portal (ISS-001).
@@ -34,6 +44,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - JSON replies for configuration saves: 400 with the rejection reasons, 409 busy or upload
   expired, 413 too large, 500 storage failure, 503 not enough memory (`Retry-After`) or
   already rebooting (ISS-002).
+- `/api/system` `config.fsFormatted`; the dashboard says when the filesystem was formatted.
+- `npm run dev` proxies `/api` to a device (`GATEWAY_URL`), so portal pages can be developed
+  against real data without flashing.
 
 ### Changed
 - Tags are validated when loaded. A tag is skipped, with the reason reported, when it has no
@@ -51,6 +64,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   list. Boot loading stays tolerant. Under the pre-1.0 rule this calls for a MINOR bump.
 - The portal uploads the tag file as the raw request body (`application/json`) instead of
   `multipart/form-data`; the firmware still accepts multipart.
+- The web portal is built into the firmware and served compressed from flash; the LittleFS
+  image (`littlefs.bin`, `data/`) holds configuration only, and the portal build output moved
+  from `data/index.html` to `portal/build/index.html`. A portal change now ships as a firmware
+  update (ADR 0006).
+- `GET /api/config` returns the configuration the device is running (defaults included,
+  unknown keys dropped) instead of the stored file; it works when no file exists.
+- Boot mounts LittleFS with an explicit probe instead of `LittleFS.begin(true)`.
 
 ## [0.1.0] - 2026-11-17
 

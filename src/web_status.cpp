@@ -37,6 +37,7 @@ void web_status_add_config(JsonObject root, const config_status_t* cs) {
   JsonObject o = root["config"].to<JsonObject>();
   o["ok"] = !config_has_faults(cs);
   o["fsMounted"] = cs->fsMounted;
+  o["fsFormatted"] = cs->fsFormatted;
   o["system"] = source_name(cs->systemSource);
   o["tags"] = source_name(cs->tagsSource);
   o["systemFromBackup"] = cs->systemFromBackup;

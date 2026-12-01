@@ -12,6 +12,7 @@
 #include "config_service.h"
 #include "system_boot.h"
 #include "web_status.h"
+#include "web_portal.h"
 #include "web_config_api.h"
 #include "web_tag_upload.h"
 
@@ -43,8 +44,12 @@
 #error "web_server.cpp: static response buffers and save state assume one httpd task; PsychicHttp ENABLE_ASYNC runs handlers concurrently (add locking first)"
 #endif
 
-// Serialized /api/system response.
-static char gSystemJson[SYSTEM_JSON_MAX_LEN];
+// Serialized reply of GET /api/system and GET /api/config (one buffer: the
+// single httpd task sends each reply before it handles the next request).
+#define GET_JSON_BUF_LEN \
+  ((SYSTEM_JSON_MAX_LEN) > (WEB_CONFIG_GET_JSON_MAX_LEN + 1) ? (SYSTEM_JSON_MAX_LEN) \
+                                                             : (WEB_CONFIG_GET_JSON_MAX_LEN + 1))
+static char gGetJson[GET_JSON_BUF_LEN];
 // Serialized reply of POST /api/config, /api/upload-tags.
 static char gApiJson[WEB_CONFIG_API_JSON_MAX_LEN + 1];
 // Outcome of the last config save / tag upload (~530 bytes).
@@ -257,33 +262,43 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
   basicAuth.setRealm("Secure Setup Portal");
   basicAuth.setAuthMethod(BASIC_AUTH);
 
-  // 1. Route Root / (Serves index.html)
+  // 1. GET /: the portal page built into the firmware (gzip, ADR 0006).
+  // Never read from LittleFS, so a formatted filesystem keeps the UI.
+  const web_portal_asset_t* portal = web_portal_asset();
+  if (web_portal_gzip_valid(portal->gz, portal->gzLen, portal->htmlLen)) {
+    LOG_INFO(MODULE, "Portal built in: %lu bytes (gzip %lu), sha256 %s",
+             (unsigned long)portal->htmlLen, (unsigned long)portal->gzLen, portal->htmlSha256);
+  } else {
+    LOG_ERROR(MODULE, "Built-in portal page is invalid: GET / will answer 500");
+  }
   server.on("/", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
-    if (LittleFS.exists("/index.html")) {
-      PsychicFileResponse fileResponse(response, LittleFS, "/index.html", "text/html");
-      return fileResponse.send();
+    (void)request;
+    web_portal_reply_t reply;
+    web_portal_reply(web_portal_asset(), &reply);
+    response->setCode(reply.code);
+    response->setContentType(reply.contentType);
+    if (reply.contentEncoding != NULL) {
+      response->addHeader("Content-Encoding", reply.contentEncoding);
     }
-    response->setCode(404);
-    response->setContentType("text/plain");
-    response->setContent("index.html missing");
+    response->addHeader("Cache-Control", reply.cacheControl);
+    response->setContent(reply.body, reply.bodyLen);  // static storage: not copied
     return response->send();
   })->addMiddleware(&basicAuth);
 
-  // 2. GET API: the system configuration file that was loaded at boot: the
-  // backup if the main file was unusable (config status systemFromBackup).
+  // 2. GET API: the running system configuration (what the device uses,
+  // including defaults that replaced bad fields), in the system_config.json
+  // schema. Never read from LittleFS: after a format there is no file
+  // (ISS-029). Passwords are included as before; masking them is ISS-017.
   server.on("/api/config", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
-    const config_status_t* cs = config_get_status();
-    bool fromBackup = (cs != NULL) && cs->systemFromBackup;
-    const char* path = fromBackup ? CONFIG_SYSTEM_BAK_PATH : CONFIG_SYSTEM_PATH;
-    if (fromBackup && !LittleFS.exists(path)) path = CONFIG_SYSTEM_PATH;
-    if (LittleFS.exists(path)) {
-      PsychicFileResponse fileResponse(response, LittleFS, path, "application/json");
-      return fileResponse.send();
+    (void)request;
+    uint32_t retryAfterS = 0;
+    sys_status_t rc = SYS_OK;
+    int code = web_config_api_get_reply(config_get_system(), NULL, gGetJson, sizeof(gGetJson),
+                                        &retryAfterS, &rc);
+    if (rc != SYS_OK) {
+      LOG_WARN(MODULE, "GET /api/config: %d (%s)", code, web_status_error_name(rc));
     }
-    response->setCode(404);
-    response->setContentType("text/plain");
-    response->setContent("system_config.json missing");
-    return response->send();
+    return send_json(response, code, gGetJson, retryAfterS);
   })->addMiddleware(&basicAuth);
 
   // 3. POST API: save the system configuration. The raw body goes to
@@ -371,8 +386,8 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     web_status_add_boot(root, system_get_boot_status(), bootComplete);
 
     size_t len = measureJson(doc);
-    if (doc.overflowed() || len >= sizeof(gSystemJson) ||
-        serializeJson(doc, gSystemJson, sizeof(gSystemJson)) != len) {
+    if (doc.overflowed() || len >= sizeof(gGetJson) ||
+        serializeJson(doc, gGetJson, sizeof(gGetJson)) != len) {
       LOG_ERROR(MODULE, "/api/system response too large (%lu bytes)", (unsigned long)len);
       response->setCode(500);
       response->setContentType("application/json");
@@ -381,7 +396,7 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     }
     response->setCode(200);
     response->setContentType("application/json");
-    response->setContent(gSystemJson);
+    response->setContent(gGetJson);
     return response->send();
   })->addMiddleware(&basicAuth);
 

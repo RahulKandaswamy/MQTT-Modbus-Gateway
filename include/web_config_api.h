@@ -4,7 +4,8 @@
 /**
  * @file web_config_api.h
  * @brief Host-testable HTTP replies for configuration saves (ISS-002):
- *        POST /api/config and POST /api/upload-tags.
+ *        POST /api/config and POST /api/upload-tags; and the GET
+ *        /api/config reply built from the running configuration (ISS-029).
  *
  * No Arduino / PsychicHttp / LittleFS dependencies: web_server.cpp calls
  * config_save_system() / the tag upload functions and passes their result in.
@@ -34,6 +35,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include <ArduinoJson.h>
 
 #include "config_parse.h"
 #include "system_err.h"
@@ -75,6 +78,47 @@ int web_config_api_reboot_gate(bool rebootPending, char* out, size_t outSize);
  * {"status":"error","message":"Too large (max <maxBytes> bytes)"}.
  * Returns 413. */
 int web_config_api_too_large(uint32_t maxBytes, char* out, size_t outSize);
+
+/* --------------------------------------------------------- GET /api/config
+ *
+ * The reply is built from the running system configuration
+ * (config_get_system()), never read from LittleFS: after a format there is
+ * no file, and the running values (including defaults that replaced bad
+ * fields) are what the device uses (ISS-029).
+ *
+ * Largest body web_config_api_get_reply() writes on 200 (without the NUL):
+ * every string at its maximum length (config_parse.h) made only of control
+ * characters (each escaped as \u00XX, 6 bytes), every number at its widest.
+ * Measured worst case is 3921 bytes; checked by test_web_config_get. */
+#define WEB_CONFIG_GET_JSON_MAX_LEN 4096
+
+/* Builds the GET /api/config reply into out (NUL-terminated):
+ *   cfg NULL             503 {"status":"error","message":"Configuration not loaded"}
+ *                        *rc SYS_ERR_INVALID_STATE
+ *   SYS_OK               200, the configuration in the system_config.json
+ *                        schema (config_system_to_json), *rc SYS_OK.
+ *                        Control characters in strings are escaped as
+ *                        \u00XX (ArduinoJson writes most of them raw,
+ *                        which browsers reject). It
+ *                        passes config_parse_system_for_save when cfg's
+ *                        required strings are not empty, so the portal can
+ *                        send it back unchanged. Passwords are included as
+ *                        before: masking them needs "empty = unchanged" on
+ *                        save first (ISS-017).
+ *   out of memory        503 {"status":"error","message":"Not enough memory,
+ *                        try again"}, *retryAfterS WEB_CONFIG_API_RETRY_AFTER_S,
+ *                        *rc SYS_ERR_NO_MEMORY
+ *   body > outSize - 1   500 {"status":"error","message":"Configuration reply
+ *                        too large"}, *rc SYS_ERR_FAIL (out is smaller than
+ *                        WEB_CONFIG_GET_JSON_MAX_LEN + 1: a bug, retrying
+ *                        does not help)
+ * An error body that does not fit gives "". alloc: allocator of the JSON
+ * document (NULL: ArduinoJson's default; host tests inject failures).
+ * retryAfterS and rc may be NULL (*retryAfterS 0 except as listed).
+ * out NULL or outSize 0: nothing is written and a configuration that was
+ * built counts as "too large" (500). Returns the HTTP status code. */
+int web_config_api_get_reply(const config_system_t* cfg, ArduinoJson::Allocator* alloc, char* out,
+                             size_t outSize, uint32_t* retryAfterS, sys_status_t* rc);
 
 /* Resets *result and records one fault message (copied as given, truncated
  * to CONFIG_FAULT_MSG_LEN - 1). For rejections decided by the web layer

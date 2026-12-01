@@ -7,7 +7,8 @@ without a USB cable).
 
 Stack: PlatformIO + Arduino (ESP32-S3, 16 MB flash, 8 MB OPI PSRAM), FreeRTOS, eModbus,
 PsychicMqttClient, PsychicHttp, ArduinoJson 7. Portal: Vite vanilla-JS in `portal/`,
-built into `data/index.html` (LittleFS). See `README.md` for hardware and layout.
+built into `portal/build/index.html` and embedded in the firmware (ADR 0006); LittleFS holds
+configuration only. See `README.md` for hardware and layout.
 
 ## Project state: read before starting work
 
@@ -27,7 +28,7 @@ and agent sees the same state. Update them as described in "Keeping state" below
 pio test -e native                    # host unit tests (CI runs the same)
 pio test -e native -f "test_modbus*"  # one module's tests
 pio run -e esp32-s3-relay-1ch         # firmware build
-cd portal && npm run build            # rebuild data/index.html (commit it)
+cd portal && npm run build            # rebuild portal/build/index.html (commit it)
 ```
 
 On this Windows machine `pio` may not be on PATH: use `~/.platformio/penv/Scripts/pio.exe`.

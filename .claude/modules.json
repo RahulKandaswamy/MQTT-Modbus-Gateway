@@ -69,7 +69,7 @@
       "skills": ["portal-change"],
       "paths": [
         "src/web_*.cpp", "include/web_*.h",
-        "portal/**", "data/index.html",
+        "portal/**",
         "test/test_web*/**"
       ],
       "tests": ["test_web*"]

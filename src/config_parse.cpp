@@ -137,6 +137,7 @@ void config_status_reset(config_status_t* s) {
   if (s == NULL) return;
   memset(s, 0, sizeof(*s));
   s->fsMounted = false;
+  s->fsFormatted = false;
   s->systemSource = CONFIG_SOURCE_FILE;
   s->tagsSource = CONFIG_SOURCE_FILE;
 }
@@ -202,15 +203,15 @@ void config_status_add_file_fault(config_status_t* s, const char* fmt, ...) {
     }
   }
   // Only a run with more than CONFIG_MAX_FAULTS file-level faults (not
-  // possible today: at most mount + one per file + registry) leaves it
-  // unstored; it is still logged.
+  // possible today: mount/format faults, two per file (main + backup) and
+  // the registry stay below the cap) leaves it unstored; it is still logged.
   if (s->faultCount < CONFIG_MAX_FAULTS) append_fault(s, msg);
   if (gFaultHook != NULL) gFaultHook(msg);
 }
 
 bool config_has_faults(const config_status_t* s) {
   if (s == NULL) return false;
-  return s->faultTotal > 0 || s->systemSource == CONFIG_SOURCE_DEFAULTS ||
+  return s->faultTotal > 0 || s->fsFormatted || s->systemSource == CONFIG_SOURCE_DEFAULTS ||
          s->tagsSource == CONFIG_SOURCE_DEFAULTS;
 }
 

@@ -47,7 +47,9 @@ only its part; list the other parts in its report so they can be done in the sam
 6. **Secrets**: password fields are write-only through the API (GET returns them masked or
    empty; an empty value on POST means "unchanged").
 7. **Portal**: form field, client-side validation (`portal/src/utils/validation.js`),
-   rebuild `data/index.html` (`portal-change` skill).
+   rebuild `portal/build/index.html` (`portal-change` skill). If the field is part of the
+   system config, also extend `config_system_to_json()` (`src/config_json.cpp`), which
+   `GET /api/config` uses, and its round-trip test.
 8. **Docs**: README Configuration section; CHANGELOG entry.
 9. **Tests**: host tests for parsing and validation with valid, missing, wrong-type and
    out-of-range input, plus a config written by the previous version.
