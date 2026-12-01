@@ -12,6 +12,7 @@
 #include "config_service.h"
 #include "system_boot.h"
 #include "web_status.h"
+#include "web_portal.h"
 #include "web_config_api.h"
 #include "web_tag_upload.h"
 
@@ -257,15 +258,26 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
   basicAuth.setRealm("Secure Setup Portal");
   basicAuth.setAuthMethod(BASIC_AUTH);
 
-  // 1. Route Root / (Serves index.html)
+  // 1. GET /: the portal page built into the firmware (gzip, ADR 0006).
+  // Never read from LittleFS, so a formatted filesystem keeps the UI.
+  const web_portal_asset_t* portal = web_portal_asset();
+  if (web_portal_gzip_valid(portal->gz, portal->gzLen, portal->htmlLen)) {
+    LOG_INFO(MODULE, "Portal built in: %lu bytes (gzip %lu), sha256 %s",
+             (unsigned long)portal->htmlLen, (unsigned long)portal->gzLen, portal->htmlSha256);
+  } else {
+    LOG_ERROR(MODULE, "Built-in portal page is invalid: GET / will answer 500");
+  }
   server.on("/", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
-    if (LittleFS.exists("/index.html")) {
-      PsychicFileResponse fileResponse(response, LittleFS, "/index.html", "text/html");
-      return fileResponse.send();
+    (void)request;
+    web_portal_reply_t reply;
+    web_portal_reply(web_portal_asset(), &reply);
+    response->setCode(reply.code);
+    response->setContentType(reply.contentType);
+    if (reply.contentEncoding != NULL) {
+      response->addHeader("Content-Encoding", reply.contentEncoding);
     }
-    response->setCode(404);
-    response->setContentType("text/plain");
-    response->setContent("index.html missing");
+    response->addHeader("Cache-Control", reply.cacheControl);
+    response->setContent(reply.body, reply.bodyLen);  // static storage: not copied
     return response->send();
   })->addMiddleware(&basicAuth);
 

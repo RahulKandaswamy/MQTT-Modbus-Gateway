@@ -72,7 +72,7 @@ void tearDown(void) {}
 void test_all_ok_exact_shape(void) {
   build(true);
   TEST_ASSERT_EQUAL_STRING(
-      "{\"config\":{\"ok\":true,\"fsMounted\":true,\"system\":\"file\",\"tags\":\"file\","
+      "{\"config\":{\"ok\":true,\"fsMounted\":true,\"fsFormatted\":false,\"system\":\"file\",\"tags\":\"file\","
       "\"systemFromBackup\":false,\"tagsFromBackup\":false,\"tagsLoaded\":12,\"tagsSkipped\":0,\"faultTotal\":0,\"faults\":[]},"
       "\"boot\":{\"complete\":true,\"degraded\":false,\"recoveryFailed\":false,"
       "\"faultTotal\":0,\"faults\":[]}}",
@@ -127,6 +127,42 @@ void test_config_fs_not_mounted(void) {
   TEST_ASSERT_EQUAL(0, c["tagsLoaded"].as<int>());
   TEST_ASSERT_EQUAL(1, c["faults"].size());
   TEST_ASSERT_EQUAL_STRING("LittleFS mount failed", c["faults"][0].as<const char*>());
+}
+
+// ISS-029: the filesystem was unreadable and formatted at this boot.
+void test_config_fs_formatted_is_reported(void) {
+  gCfg.fsFormatted = true;
+  gCfg.systemSource = CONFIG_SOURCE_DEFAULTS;
+  gCfg.tagsSource = CONFIG_SOURCE_DEFAULTS;
+  gCfg.tagsLoaded = 0;
+  cfg_add("LittleFS unreadable, formatted (config lost)");
+  build(true);
+
+  JsonObject c = gDoc["config"];
+  TEST_ASSERT_TRUE(c["fsFormatted"].is<bool>());
+  TEST_ASSERT_TRUE(c["fsFormatted"].as<bool>());
+  TEST_ASSERT_TRUE(c["fsMounted"].as<bool>());
+  TEST_ASSERT_FALSE(c["ok"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("LittleFS unreadable, formatted (config lost)",
+                           c["faults"][0].as<const char*>());
+}
+
+// Formatted but the mount after the format failed: both flags as they are.
+void test_config_fs_formatted_and_not_mounted(void) {
+  gCfg.fsFormatted = true;
+  gCfg.fsMounted = false;
+  cfg_add("LittleFS mount failed");
+  build(true);
+  TEST_ASSERT_TRUE(gDoc["config"]["fsFormatted"].as<bool>());
+  TEST_ASSERT_FALSE(gDoc["config"]["fsMounted"].as<bool>());
+}
+
+// Formatted with no fault message recorded: still not ok (config_has_faults).
+void test_config_fs_formatted_without_message_is_not_ok(void) {
+  gCfg.fsFormatted = true;
+  build(true);
+  TEST_ASSERT_TRUE(gDoc["config"]["fsFormatted"].as<bool>());
+  TEST_ASSERT_FALSE(gDoc["config"]["ok"].as<bool>());
 }
 
 void test_config_loaded_from_backup_flags(void) {
@@ -368,6 +404,9 @@ int main(int, char**) {
   RUN_TEST(test_config_system_defaults_and_tag_faults);
   RUN_TEST(test_config_tag_fault_only_is_not_ok);
   RUN_TEST(test_config_fs_not_mounted);
+  RUN_TEST(test_config_fs_formatted_is_reported);
+  RUN_TEST(test_config_fs_formatted_and_not_mounted);
+  RUN_TEST(test_config_fs_formatted_without_message_is_not_ok);
   RUN_TEST(test_config_loaded_from_backup_flags);
   RUN_TEST(test_config_defaults_without_messages_is_not_ok);
   RUN_TEST(test_config_eight_stored_faults_total_above_cap);
