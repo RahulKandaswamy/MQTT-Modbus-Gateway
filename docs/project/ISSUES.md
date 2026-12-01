@@ -34,13 +34,19 @@ hardware** yet (`hardware-test` checklist test 2). Known limits: a corrupt Littl
 (ISS-029); recovery login is `admin`/`admin` when `system_config.json` is unreadable
 (documented in README; see Q-007).
 
-### ISS-002 · config, web · critical · open
+### ISS-002 · config, web · critical · fixed (`fix/iss-002-atomic-config-writes`)
 **Config writes are not atomic or validated.** `POST /api/config` and `/api/upload-tags`
-overwrite the file in place (`src/web_server.cpp:76`, `:103`), accept any JSON (`{}` too),
-and the tag upload replies "ok" and reboots even if the write failed. `http_client_service`
-tag download does the same. A power cut during a write, or a bad upload, leads to ISS-001.
+overwrote the file in place, accepted any JSON (`{}` too), and the tag upload replied "ok"
+and rebooted even if the write failed. A power cut during a write, or a bad upload, lost the
+working configuration.
 Done when: write `.tmp` → validate → rename, keep `.bak` of the last good file, reject
 invalid content with 400 and do not reboot, report upload failures.
+Verified: host tests (`test_config_store` incl. a power cut after every FS operation of a
+save, `test_config_parse`, `test_web_config_api`, `test_web_tag_upload`), firmware and portal
+builds, per-step and end-to-end reviews. **Not verified on hardware** (LittleFS rename/remove
+atomicity on power loss, httpd behaviour, real disconnects). Remaining parts tracked
+separately: the unused `http_client_service` tag download (ISS-035) and a client that
+disconnects mid multipart upload or stalls (ISS-034).
 
 ### ISS-003 · config · high · open
 **Incomplete validation of tag and system config content.** Done by ISS-001: invalid/missing/
@@ -146,8 +152,8 @@ not implement: the request hits the captive-portal redirect. Depends on the OTA 
 
 ### ISS-019 · web · low · open
 Unknown paths redirect to `http://192.168.4.1/` also for clients on the STA network.
-Reboot after save is done with `vTaskDelay(2000)` inside the httpd handler (blocks the
-server); use a one-shot timer.
+(The reboot half is fixed by ISS-002: reboots are scheduled with an esp_timer, no
+`vTaskDelay`/`esp_restart` in handlers.)
 
 ### ISS-020 · network · medium · open
 Setup hotspot SSID `Xpredict_Gateway` and password are the same for every unit
@@ -200,8 +206,10 @@ Done when: mount without auto-format, format explicitly and record a file-level 
 **Empty portal credentials disable authentication.** `"portal":{"password":""}` is accepted,
 and PsychicHttp's AuthenticationMiddleware skips auth when username or password is empty:
 the whole portal, including `GET /api/config` with Wi-Fi/MQTT passwords, is open on the
-hotspot. Done when: empty credentials are rejected (default + fault) in config parsing and
-`web_server_init` refuses them.
+hotspot. Saves through the portal/API already reject empty credentials (ISS-002); still open:
+a file with empty credentials loaded at boot (old file, `uploadfs`). Done when: empty
+credentials are rejected at boot (default + fault) in config parsing and `web_server_init`
+refuses them.
 
 ### ISS-031 · modbus, acquisition · low · open
 If `modbus init` fails at boot, acquisition still runs and every scan logs 2–3 ERROR lines per
@@ -214,13 +222,35 @@ or Modbus tags are skipped while Modbus is not initialised.
 setting a state that allows a retry (`src/wifi_service.cpp`). No crash (wifi start is then
 skipped by the boot table), but no recovery either.
 
-### ISS-033 · web · medium · open
-Portal hygiene found in the ISS-001 web step: `showToast` puts its message into `innerHTML`
-(`portal/src/components/toast.js:12`), unsafe if ever given device text; the dashboard only
-logs a failed `/api/system` fetch to the console instead of showing a toast. The static
-`/api/system` response buffer in `src/web_server.cpp` assumes PsychicHttp runs handlers on
-one task: add `#ifdef ENABLE_ASYNC #error ...` or a mutex. `src/main.cpp:142` still has an
+### ISS-033 · web, system · low · open
+Portal hygiene. Fixed by ISS-002: toasts use `textContent`, `#error` guards under
+`ENABLE_ASYNC` next to the static buffers. Still open: the dashboard only logs a failed
+`/api/system` fetch to the console instead of showing a toast; `src/main.cpp:147` has an
 outdated comment "web_server_init does not check".
+
+### ISS-034 · web · high · open
+**PsychicHttp 3.1.2 receive loops can block the web server forever.** `httpd_req_recv`
+returning 0 (peer closed) or `HTTPD_SOCK_ERR_TIMEOUT` is not treated as an end in
+`MultipartProcessor.cpp:70-91` (spins forever), and TIMEOUT is retried forever in the raw
+upload loop (`PsychicUploadHandler.cpp:78`) and `PsychicRequest::loadBody`
+(`PsychicRequest.cpp:244-256`, which also accepts a partial body). The single httpd task then
+never returns: portal and all routes are dead until a reboot (no watchdog yet, ISS-005), and
+a multipart tag upload keeps the config upload lock. Mitigated by ISS-002: the portal uploads
+tags as a raw body, where a peer close ends in discard; a stalled client still blocks.
+Done when: our own bounded receive loop (or a patched/pinned library) treats 0 as closed and
+limits TIMEOUT retries for uploads and request bodies; tested with a fake recv.
+
+### ISS-035 · network · medium · open
+`src/http_client_service.cpp` tag download (dead code today, see ISS-023) still overwrites
+`/tag_config.json` in place and calls `vTaskDelay` + `esp_restart`. Before it is wired in it
+must use `config_begin_tags_upload` / `config_tags_upload_write` / `config_commit_tags_upload`
+and the web reboot scheduler (or an equivalent system-level one).
+
+### ISS-036 · web · low · open
+Web edge cases from the ISS-002 review: a 413 reply followed by closing the socket can be
+lost to a TCP reset while the client is still sending (`src/web_server.cpp`); when
+`PsychicRequest::loadBody` cannot allocate the body, the library answers its own text/html
+400 instead of the documented 503 JSON.
 
 ---
 

@@ -94,6 +94,7 @@ and portal credentials. `data/tag_config.json` is the tag list. Each tag looks l
 Supported values: `topicType` PUBLISH | SUBSCRIBE; `access` READ_ONLY | WRITE_ONLY | READ_WRITE;
 `dataType` TAG_BOOL | TAG_UINT16 | TAG_INT16 | TAG_UINT32 | TAG_INT32 | TAG_FLOAT32 | TAG_STRING;
 `wordOrder` WORD_ABCD | WORD_CDAB (BADC/DCBA are parsed but not yet decoded correctly).
+`modbus.serialConfig` in `system_config.json`: SERIAL_8N1 | SERIAL_8N2 | SERIAL_8E1 | SERIAL_8O1.
 
 ### Tag rules
 
@@ -107,17 +108,20 @@ defaults above and are reported.
 
 ### When configuration is missing or invalid
 
-The gateway always boots to the setup hotspot and portal. A missing, empty, corrupt or
-oversized `system_config.json` means built-in defaults are used (including the recovery
-portal login above); single invalid fields fall back to their default. A problem with
-`tag_config.json` means 0 tags or skipped tags. Field services (Modbus, MQTT, ...) that fail
-to start are recorded and do not stop the portal.
+The gateway always boots to the setup hotspot and portal. If `system_config.json` or
+`tag_config.json` is missing, empty, corrupt or oversized, the last good copy
+(`<file>.bak`, kept by every save) is loaded instead; without a usable backup, built-in
+defaults are used for the system file (including the recovery portal login above) and 0 tags
+for the tag file. Single invalid fields fall back to their default; single invalid tags are
+skipped. Field services (Modbus, MQTT, ...) that fail to start are recorded and do not stop
+the portal.
 
 Every such problem is listed in `GET /api/system` and shown as a banner on the portal
 dashboard:
 
 ```json
 "config": { "ok": false, "fsMounted": true, "system": "file", "tags": "file",
+            "systemFromBackup": false, "tagsFromBackup": false,
             "tagsLoaded": 11, "tagsSkipped": 1, "faultTotal": 1,
             "faults": ["tag[3]: unknown dataType, skipped"] },
 "boot":   { "complete": true, "degraded": false, "recoveryFailed": false,
@@ -126,7 +130,31 @@ dashboard:
 
 `boot.faults` entries are `{ "step", "status", "error", "skipped" }`. Known limit: if the
 LittleFS partition itself is corrupt it is reformatted at boot, which also erases the portal
-page (ISS-029).
+page and the backups (ISS-029).
+
+### Saving configuration
+
+`POST /api/config` (system settings, JSON body, max 16 KB) and `POST /api/upload-tags`
+(tag file, max 256 KB) save safely: the content is written to `<file>.tmp`, read back and
+validated, the current file is kept as `<file>.bak`, and only then is the new file swapped
+in. A power cut at any point leaves the old or the new complete file. Saves are strict: any
+problem rejects the whole save and nothing changes (boot loading stays tolerant). A system
+save must contain all six sections and a non-empty `wifi.ssid`, `mqtt.broker`,
+`portal.username` and `portal.password`, plus `mqtt.port`.
+
+| Reply | Meaning | Reboot |
+|---|---|---|
+| `200 {"status":"ok","rebooting":true}` | saved; applied after the reboot (~1.5 s) | yes |
+| `400 {"status":"error","faults":[...],"faultTotal":n}` | content rejected, with the reasons | no |
+| `409` | another save or upload is in progress, or the upload expired | no |
+| `413` | request too large | no |
+| `500` | storage failure, with the reason | no |
+| `503` | not enough memory (`Retry-After: 5`), or the device is already rebooting | no |
+
+`/api/upload-tags` takes the file as the raw request body (the portal sends it as
+`application/json`); `multipart/form-data` is still accepted for `curl -F`, but only the raw
+path recovers cleanly when the client disconnects mid-upload (ISS-034). `GET /api/config`
+returns the copy that was loaded, i.e. the `.bak` when the main file was unusable.
 
 ## Dependencies
 
