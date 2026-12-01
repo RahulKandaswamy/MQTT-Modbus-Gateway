@@ -39,7 +39,11 @@ only its part; list the other parts in its report so they can be done in the sam
 4. **configVersion**: once introduced, bump the integer for every schema change and add a
    migration step `vN → vN+1` that runs at load time. A config with a newer version than
    the firmware knows is loaded best-effort and flagged.
-5. **Write safely**: tmp file → validate → rename; keep `.bak`.
+5. **Write safely**: done by `src/config_store.cpp` (tmp → validate → `.bak` → rename;
+   boot falls back to `.bak`). Saves are STRICT (any fault rejects; `config_parse_system_for_save`
+   adds required sections/fields), boot is TOLERANT. A new field needs both: a boot default
+   and, if it has no safe default, a save-time "required" check. Every new fault text must
+   end in one of the outcome suffixes `strip_outcome` removes, and needs an exact-text test.
 6. **Secrets**: password fields are write-only through the API (GET returns them masked or
    empty; an empty value on POST means "unchanged").
 7. **Portal**: form field, client-side validation (`portal/src/utils/validation.js`),

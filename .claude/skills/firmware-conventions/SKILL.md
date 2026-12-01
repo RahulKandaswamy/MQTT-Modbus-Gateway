@@ -89,6 +89,11 @@ no waiting on queues with a timeout, no file system writes, no `esp_restart()` a
 delay (schedule it with a one-shot timer instead). Starting/stopping other services from
 the event loop is acceptable only if `stop()` is bounded by a timeout.
 
+Accepted exception (decided for ISS-002): the httpd handlers for `POST /api/config` and
+`/api/upload-tags` save synchronously through the config store API. The size is bounded
+(16 KB / 256 KB), the portal is the only client, and moving it to a task would add a
+second owner for the upload lock. Do not extend this to other callbacks.
+
 ## 4. Shared data
 
 - Tag values live in `tag_runtime`. Take `tag_runtime_lock()`, copy out what you need,
@@ -114,7 +119,9 @@ responses, DNS/HTTP downloads.
 ## 6. Configuration and flash
 
 - Writes to LittleFS are atomic: write `<file>.tmp`, `close`, re-open and validate,
-  `rename` over the original. Keep a `.bak` of the last good file.
+  `rename` over the original. Keep a `.bak` of the last good file. For the config files this
+  is implemented in `src/config_store.cpp` (`config_save_system`, `config_*_tags_upload`):
+  use that API, never open the config paths for writing yourself.
 - A missing or invalid config must never stop boot: fall back to defaults and still bring up
   the setup hotspot and portal so the device can be recovered without USB.
 - Never return secrets (passwords) from an API; never log them.

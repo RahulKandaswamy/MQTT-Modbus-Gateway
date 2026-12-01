@@ -37,6 +37,15 @@ typedef struct {
   config_source_t tagsSource;
   uint16_t tagsLoaded;
   uint16_t tagsSkipped;
+  /* true if the main file was unusable and <file>.bak was loaded instead
+   * (source stays CONFIG_SOURCE_FILE; a file-level "..., backup used" fault
+   * says why). Set by config_store_load_system/_tags. */
+  bool systemFromBackup;
+  bool tagsFromBackup;
+  /* true if a file could not be read or parsed for lack of memory (set by
+   * config_parse_* and config_store; the content itself may be fine). Saves
+   * use it to tell "out of memory" from "file corrupt". */
+  bool noMemory;
   uint8_t faultCount;   /* messages stored, <= CONFIG_MAX_FAULTS */
   uint16_t faultTotal;  /* all faults, including ones not stored */
   char faults[CONFIG_MAX_FAULTS][CONFIG_FAULT_MSG_LEN];
@@ -80,6 +89,9 @@ bool config_has_faults(const config_status_t* s);
  * contain configuration values, so no secrets reach it. */
 typedef void (*config_fault_hook_t)(const char* msg);
 void config_set_fault_hook(config_fault_hook_t hook);
+/* Current hook (NULL if none); lets config_store silence it while it parses
+ * candidate files and restore it afterwards. */
+config_fault_hook_t config_get_fault_hook(void);
 
 /* ------------------------------------------------------------- file checks */
 
@@ -95,7 +107,8 @@ config_file_size_t config_check_file_size(size_t size, size_t limit);
  * Exceeding it is reported like any other out-of-memory during parsing.
  * Intended for host tests of that path. The cap is a single global running
  * total, not per document and not thread-safe: use it for one parse at a
- * time. With 0, parsing uses ArduinoJson's default allocator (no overhead). */
+ * time. Every parse uses the same malloc-based allocator, which also records
+ * real allocation failures; with 0 it adds no per-block header. */
 void config_set_parse_memory_limit(size_t maxBytes);
 
 /* ------------------------------------------------------------ system config */
@@ -103,7 +116,8 @@ void config_set_parse_memory_limit(size_t maxBytes);
 typedef enum {
   CONFIG_SERIAL_8N1 = 0,
   CONFIG_SERIAL_8E1 = 1,
-  CONFIG_SERIAL_8O1 = 2
+  CONFIG_SERIAL_8O1 = 2,
+  CONFIG_SERIAL_8N2 = 3  /* appended: values are never renumbered */
 } config_serial_mode_t;
 
 /* Buffer sizes include the terminating NUL. Longer strings in the file are
@@ -159,13 +173,31 @@ void config_system_defaults(config_system_t* out);
 
 /* Parses system_config.json content. text NULL or len 0 = file missing or
  * empty. File-level problems (missing, empty, invalid JSON, root not an
- * object, not enough memory to parse) -> all defaults,
- * status->systemSource = CONFIG_SOURCE_DEFAULTS, one fault. Field-level
+ * object, not enough memory to parse, "string or document too big") -> all
+ * defaults, status->systemSource = CONFIG_SOURCE_DEFAULTS, one fault.
+ * ArduinoJson's NoMemory sets status->noMemory only if an allocation really
+ * failed; otherwise the content cannot be held at all (a string longer than
+ * 65535 chars, or on ESP32 more than 65535 values) and is reported as
+ * "string or document too big" without noMemory. The same applies to
+ * config_parse_tags. Field-level
  * problems (wrong type, out of range, too long, unknown enum) -> default for
  * that field, one fault each.
  * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* status);
+
+/* Like config_parse_system, plus one fault "system: missing section <name>"
+ * for each of wifi, mqtt, modbus, acquisition, publisher, portal that is
+ * absent from the root object, "system: missing <path>" for each of
+ * wifi.ssid, mqtt.broker, mqtt.port, portal.username, portal.password that
+ * is absent from a present section, and "system: <path> empty" for an empty
+ * wifi.ssid, mqtt.broker, portal.username or portal.password.
+ * Running out of memory sets status->noMemory (also in config_parse_system
+ * and config_parse_tags). Used to validate content before it is SAVED
+ * (a save must be complete); boot-time loading stays tolerant and uses
+ * config_parse_system. */
+sys_status_t config_parse_system_for_save(const char* text, size_t len,
+                                          config_system_t* out, config_status_t* status);
 
 /* File-level failure detected outside the parser (file too large, no
  * filesystem, read buffer not allocated): all defaults,

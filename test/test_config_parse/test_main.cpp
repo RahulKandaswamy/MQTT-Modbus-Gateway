@@ -148,6 +148,68 @@ void test_system_not_enough_memory_to_parse_uses_defaults(void) {
   TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
   TEST_ASSERT_EQUAL_STRING("system_config.json: not enough memory to parse, defaults used",
                            st.faults[0]);
+  TEST_ASSERT_TRUE(st.noMemory);  // a real allocation failure
+}
+
+// ArduinoJson reports NoMemory for a string longer than 65535 chars without
+// any allocation failing: that is content that can never be parsed, not a
+// memory shortage (review of aa4bfcd).
+static char* overlong_json(const char* head, const char* tail) {
+  size_t h = strlen(head), t = strlen(tail), n = 65536;
+  char* buf = (char*)malloc(h + n + t + 1);
+  TEST_ASSERT_NOT_NULL(buf);
+  memcpy(buf, head, h);
+  memset(buf + h, 'x', n);
+  memcpy(buf + h + n, tail, t + 1);
+  return buf;
+}
+
+void test_system_overlong_string_is_content_fault_not_memory(void) {
+  char* json = overlong_json("{\"wifi\":{\"ssid\":\"", "\"}}");
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys(json));
+  free(json);
+  assert_system_defaults();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_FALSE(st.noMemory);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: string or document too big, defaults used",
+                           st.faults[0]);
+}
+
+void test_system_overlong_string_with_memory_limit_is_still_content(void) {
+  char* json = overlong_json("{\"wifi\":{\"ssid\":\"", "\"}}");
+  config_set_parse_memory_limit(1024u * 1024u);  // plenty: the limit is not the cause
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system_for_save(json, strlen(json), &sys, &st));
+  free(json);
+  TEST_ASSERT_FALSE(st.noMemory);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+}
+
+void test_tags_overlong_string_is_content_fault_not_memory(void) {
+  char* json = overlong_json("[{\"tagId\":1,\"topic\":\"t\",\"name\":\"",
+                             "\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]");
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  free(json);
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_FALSE(st.noMemory);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: string or document too big, 0 tags", st.faults[0]);
+}
+
+// After a real failure, the next parse starts with a clean allocator flag.
+void test_memory_failure_flag_is_reset_per_parse(void) {
+  config_set_parse_memory_limit(1);
+  (void)parse_sys("{\"mqtt\":{\"broker\":\"b\"}}");
+  TEST_ASSERT_TRUE(st.noMemory);
+  config_set_parse_memory_limit(0);
+  config_status_reset(&st);
+  char* json = overlong_json("{\"wifi\":{\"ssid\":\"", "\"}}");
+  (void)parse_sys(json);
+  free(json);
+  TEST_ASSERT_FALSE(st.noMemory);
+  config_status_reset(&st);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"mqtt\":{\"broker\":\"b\"}}"));
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
 }
 
 void test_system_generous_memory_limit_still_parses(void) {
@@ -453,6 +515,7 @@ void test_tags_not_enough_memory_to_parse_gives_zero_tags(void) {
   TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
   TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
   TEST_ASSERT_EQUAL_STRING("tag_config.json: not enough memory to parse, 0 tags", st.faults[0]);
+  TEST_ASSERT_TRUE(st.noMemory);
 }
 
 void test_tags_fallback_frees_list_one_fault(void) {
@@ -983,6 +1046,10 @@ int main(int, char**) {
   RUN_TEST(test_system_root_array_uses_defaults);
   RUN_TEST(test_system_defaults_values);
   RUN_TEST(test_system_not_enough_memory_to_parse_uses_defaults);
+  RUN_TEST(test_system_overlong_string_is_content_fault_not_memory);
+  RUN_TEST(test_system_overlong_string_with_memory_limit_is_still_content);
+  RUN_TEST(test_tags_overlong_string_is_content_fault_not_memory);
+  RUN_TEST(test_memory_failure_flag_is_reset_per_parse);
   RUN_TEST(test_system_generous_memory_limit_still_parses);
   RUN_TEST(test_system_fallback_one_fault_with_reason);
   RUN_TEST(test_system_shipped_file_parses_without_faults);

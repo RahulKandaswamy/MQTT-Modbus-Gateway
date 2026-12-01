@@ -10,8 +10,12 @@
 #include "publisher.h"
 #include "web_server.h"
 #include "config_parse.h"  /* config_status_t, config_has_faults() */
+#include "config_store.h"  /* CONFIG_*_PATH, CONFIG_*_MAX_BYTES */
 
-/* Mounts LittleFS and loads both config files. Bad or missing file content
+/* Mounts LittleFS and loads both config files. A leftover <file>.tmp (an
+ * interrupted save) is removed; an unusable file falls back to <file>.bak
+ * (status *FromBackup, "..., backup used" fault), then to defaults / 0 tags.
+ * Bad or missing file content
  * never fails: defaults are used, invalid tags are skipped and the faults are
  * reported in config_get_status(). Each stored fault (at most
  * CONFIG_MAX_FAULTS) and every file-level fault is logged once with LOG_WARN;
@@ -33,5 +37,86 @@ const modbus_config_t* config_get_modbus(void);
 const acquisition_config_t* config_get_acq(void);
 const publisher_config_t* config_get_publisher(void);
 const portal_config_t* config_get_portal(void);
+
+/* ------------------------------------------------------------------ saving
+ * Atomic, validated saves (ISS-002; sequence in config_store.h): write .tmp,
+ * read back and validate strictly, keep the last usable file as .bak, rename
+ * .tmp over the file. A save never changes the running configuration or
+ * config_get_status(); reboot to apply it.
+ *
+ * *result (required) is reset and describes the outcome: on rejection the
+ * reasons (at most CONFIG_MAX_FAULTS stored, faultTotal counts all), on
+ * failure one file-level fault naming the step. Messages never contain
+ * configuration values. The outcome is logged once.
+ *
+ * Return codes of config_save_system and config_commit_tags_upload:
+ *   SYS_OK                 saved; reboot to apply
+ *   SYS_ERR_INVALID_PARAM  content rejected (reasons in *result), or result
+ *                          NULL (nothing recorded): nothing changed
+ *   SYS_ERR_NO_MEMORY      not enough memory to validate the new file or to
+ *                          check the current one; the content was NOT judged
+ *                          and nothing changed (retry later / after reboot)
+ *   SYS_ERR_FAIL           storage failure: the previous file (or its .bak)
+ *                          is still in place and loads at boot
+ *   SYS_ERR_BUSY           another save or a tag upload that is not abandoned
+ *                          is running (no waiting); config_save_system only
+ *   SYS_ERR_INVALID_STATE  config_init() has not run (save), or uploadId is
+ *                          not the current upload (commit)
+ *
+ * One save at a time: saves and tag uploads share one lock, taken without
+ * waiting. None of these functions blocks on another task. */
+
+/* Saves system_config.json from `text` (len bytes, need not be NUL-terminated,
+ * at most CONFIG_SYSTEM_MAX_BYTES), in one call (takes and releases the lock).
+ * The JSON must contain all sections (wifi, mqtt, modbus, acquisition,
+ * publisher, portal), a non-empty wifi.ssid, mqtt.broker, portal.username and
+ * portal.password, an mqtt.port, and no invalid field. */
+sys_status_t config_save_system(const char* text, size_t len, config_status_t* result);
+
+/* Tag upload, streamed into CONFIG_TAGS_TMP_PATH:
+ *   config_begin_tags_upload(&id) -> config_tags_upload_write(id, ...) per
+ *   chunk -> config_commit_tags_upload(id, ...) or config_discard_tags_upload(id).
+ * One task owns the upload from begin to commit/discard (the httpd task) and
+ * passes the id it got from begin to every call. The lock is held for the
+ * whole upload: config_save_system and a second begin return SYS_ERR_BUSY.
+ *
+ * Abandoned uploads: an upload with no begin/write/commit/discard activity
+ * for CONFIG_UPLOAD_STALE_MS (30 s, millis(), wrap-safe) is abandoned (e.g.
+ * the client disconnected and no discard came). The next config_save_system
+ * or config_begin_tags_upload discards it (removes the .tmp, logs "Abandoned
+ * tag upload discarded") and proceeds; before that they return SYS_ERR_BUSY.
+ * An upload is never reclaimed while one of its calls is running. After a
+ * reclaim, every call with the old id returns SYS_ERR_INVALID_STATE.
+ * Still call commit or discard when the upload ends; the timeout is only the
+ * safety net. */
+
+/* Takes the lock (reclaiming an abandoned upload), removes a stale .tmp,
+ * creates an empty .tmp and sets *uploadId (never 0; 0 on failure).
+ * SYS_OK; SYS_ERR_BUSY (a save, or an upload that is not abandoned);
+ * SYS_ERR_FAIL (no filesystem, cannot create .tmp; lock released);
+ * SYS_ERR_INVALID_STATE (no config_init); SYS_ERR_INVALID_PARAM (NULL). */
+sys_status_t config_begin_tags_upload(uint32_t* uploadId);
+
+/* Appends one chunk. SYS_OK; SYS_ERR_INVALID_STATE (uploadId is not the
+ * current upload: never begun, ended, or reclaimed); SYS_ERR_INVALID_PARAM
+ * (total would exceed CONFIG_TAGS_MAX_BYTES, or data NULL with len > 0);
+ * SYS_ERR_FAIL (short write). The size and write errors are sticky: stop
+ * sending and call commit (which then returns that error with a reason and
+ * removes the .tmp) or discard. */
+sys_status_t config_tags_upload_write(uint32_t uploadId, const uint8_t* data, size_t len);
+
+/* Ends the upload: closes the .tmp, validates it strictly and swaps it in as
+ * tag_config.json (return codes above). Any skipped or defaulted tag rejects
+ * the file; an empty upload is rejected; `[]` (no tags) is valid. A refused
+ * oversized chunk gives SYS_ERR_INVALID_PARAM ("larger than ..."), a write
+ * error SYS_ERR_FAIL. Releases the lock in every case except
+ * SYS_ERR_INVALID_STATE (uploadId not current; "upload not active" fault in
+ * *result) and result NULL (upload still open: call again or discard). */
+sys_status_t config_commit_tags_upload(uint32_t uploadId, config_status_t* result);
+
+/* Ends the upload without saving: closes and removes the .tmp, releases the
+ * lock. SYS_OK, or SYS_ERR_INVALID_STATE if uploadId is not the current
+ * upload. A leftover .tmp is also removed at boot. */
+sys_status_t config_discard_tags_upload(uint32_t uploadId);
 
 #endif

@@ -14,19 +14,64 @@
 
 namespace {
 
-// malloc-backed ArduinoJson allocator that caps the bytes a document uses
-// (config_set_parse_memory_limit). Each block carries its size in a header so
-// reallocate/deallocate can keep the running total.
-// The total is ONE global counter shared by every document using this
-// allocator and is not protected: not thread-safe, meant for one parse at a
-// time (host tests). It is only used while a limit is set; with limit 0
-// (production) documents use ArduinoJson's default allocator.
+// malloc-backed ArduinoJson allocator used by EVERY parse. It records whether
+// an allocation really failed: ArduinoJson 7 also returns NoMemory for
+// content it can never hold, without any allocation failing (a string longer
+// than 65535 chars; on ESP32, more than 65535 slots in one document). Only
+// NoMemory together with failed() is a memory shortage; NoMemory alone is a
+// content fault.
+//
+// It can also cap the bytes a document uses (config_set_parse_memory_limit,
+// host tests). Only then does each block carry a size header so
+// reallocate/deallocate can keep the running total; with limit 0
+// (production) blocks are plain malloc() blocks and the only overhead is the
+// NULL check. The header mode is chosen when no block is outstanding, so a
+// limit change never mixes the two kinds of block.
+// State is ONE global shared by every document and is not protected: not
+// thread-safe, one parse at a time (config_store / config_service serialize).
 class LimitedAllocator : public ArduinoJson::Allocator {
  public:
   void setLimit(size_t limit) { limit_ = limit; }
-  bool limited() const { return limit_ != 0; }
+  void resetFailed() { failed_ = false; }
+  bool failed() const { return failed_; }
 
   void* allocate(size_t size) override {
+    if (outstanding_ == 0) headers_ = (limit_ != 0);
+    void* p = headers_ ? allocate_counted(size) : malloc(size);
+    if (p == NULL) {
+      failed_ = true;
+      return NULL;
+    }
+    outstanding_++;
+    return p;
+  }
+
+  void deallocate(void* ptr) override {
+    if (ptr == NULL) return;
+    if (headers_) {
+      Header* h = (Header*)ptr - 1;
+      used_ -= h->size;
+      free(h);
+    } else {
+      free(ptr);
+    }
+    outstanding_--;
+  }
+
+  void* reallocate(void* ptr, size_t newSize) override {
+    if (ptr == NULL) return allocate(newSize);
+    void* p = headers_ ? reallocate_counted(ptr, newSize) : realloc(ptr, newSize);
+    if (p == NULL) failed_ = true;  // old block still valid
+    return p;
+  }
+
+ private:
+  union Header {
+    size_t size;
+    max_align_t align;  // keeps the payload suitably aligned
+  };
+
+  void* allocate_counted(size_t size) {
     if (limit_ != 0 && (size > limit_ || used_ > limit_ - size)) return NULL;
     Header* h = (Header*)malloc(sizeof(Header) + size);
     if (h == NULL) return NULL;
@@ -35,15 +80,7 @@ class LimitedAllocator : public ArduinoJson::Allocator {
     return h + 1;
   }
 
-  void deallocate(void* ptr) override {
-    if (ptr == NULL) return;
-    Header* h = (Header*)ptr - 1;
-    used_ -= h->size;
-    free(h);
-  }
-
-  void* reallocate(void* ptr, size_t newSize) override {
-    if (ptr == NULL) return allocate(newSize);
+  void* reallocate_counted(void* ptr, size_t newSize) {
     Header* h = (Header*)ptr - 1;
     size_t oldSize = h->size;
     if (limit_ != 0 && newSize > oldSize) {
@@ -51,19 +88,17 @@ class LimitedAllocator : public ArduinoJson::Allocator {
       if (grow > limit_ || used_ > limit_ - grow) return NULL;
     }
     Header* nh = (Header*)realloc(h, sizeof(Header) + newSize);
-    if (nh == NULL) return NULL;  // old block still valid
+    if (nh == NULL) return NULL;
     nh->size = newSize;
     used_ = used_ - oldSize + newSize;
     return nh + 1;
   }
 
- private:
-  union Header {
-    size_t size;
-    max_align_t align;  // keeps the payload suitably aligned
-  };
   size_t limit_ = 0;
   size_t used_ = 0;
+  size_t outstanding_ = 0;
+  bool headers_ = false;
+  bool failed_ = false;
 };
 
 LimitedAllocator gJsonAllocator;
@@ -71,6 +106,18 @@ LimitedAllocator gJsonAllocator;
 }  // namespace
 
 void config_set_parse_memory_limit(size_t maxBytes) { gJsonAllocator.setLimit(maxBytes); }
+
+// Reason for DeserializationError::NoMemory: a real allocation failure is a
+// memory shortage (status->noMemory); otherwise the content is too big for
+// ArduinoJson (string > 65535 chars, too many values) and can never parse.
+// Both short enough for the fallback messages (<= 28 chars).
+static const char* no_memory_reason(config_status_t* st) {
+  if (gJsonAllocator.failed()) {
+    st->noMemory = true;
+    return "not enough memory to parse";
+  }
+  return "string or document too big";
+}
 
 /* ================================================================== status */
 
@@ -83,6 +130,8 @@ config_file_size_t config_check_file_size(size_t size, size_t limit) {
 }
 
 void config_set_fault_hook(config_fault_hook_t hook) { gFaultHook = hook; }
+
+config_fault_hook_t config_get_fault_hook(void) { return gFaultHook; }
 
 void config_status_reset(config_status_t* s) {
   if (s == NULL) return;
@@ -286,6 +335,7 @@ static void read_serial(JsonObjectConst obj, const char* key, const char* path,
   if (s != NULL && strcmp(s, "SERIAL_8N1") == 0) { *dst = CONFIG_SERIAL_8N1; return; }
   if (s != NULL && strcmp(s, "SERIAL_8E1") == 0) { *dst = CONFIG_SERIAL_8E1; return; }
   if (s != NULL && strcmp(s, "SERIAL_8O1") == 0) { *dst = CONFIG_SERIAL_8O1; return; }
+  if (s != NULL && strcmp(s, "SERIAL_8N2") == 0) { *dst = CONFIG_SERIAL_8N2; return; }
   config_status_add_fault(st, "system: %s unknown value, default used", path);
 }
 
@@ -311,12 +361,36 @@ void config_system_fallback(config_system_t* out, config_status_t* st,
                                reason != NULL ? reason : "unusable");
 }
 
-// text/len non-empty, out/st non-NULL (checked by config_parse_system).
+// Sections a saved system_config.json must contain (config_parse_system_for_save).
+static const char* const kSystemSections[] = {"wifi",        "mqtt",      "modbus",
+                                              "acquisition", "publisher", "portal"};
+
+// Fields a saved file must set (config_parse_system_for_save). Their defaults
+// do not work on a real site; empty portal credentials would even disable
+// authentication (ISS-030).
+typedef struct {
+  const char* section;
+  const char* key;
+  const char* path;
+  bool nonEmptyString;  // also reject ""
+} save_required_t;
+
+static const save_required_t kSaveRequired[] = {
+    {"wifi", "ssid", "wifi.ssid", true},
+    {"mqtt", "broker", "mqtt.broker", true},
+    {"mqtt", "port", "mqtt.port", false},
+    {"portal", "username", "portal.username", true},
+    {"portal", "password", "portal.password", true},
+};
+
+// text/len non-empty, out/st non-NULL (checked by the callers).
 static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t len,
-                                     config_system_t* out, config_status_t* st) {
+                                     bool requireSections, config_system_t* out,
+                                     config_status_t* st) {
+  gJsonAllocator.resetFailed();
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
-    config_system_fallback(out, st, "not enough memory to parse");
+    config_system_fallback(out, st, no_memory_reason(st));
     return SYS_OK;
   }
   if (err) {
@@ -334,6 +408,28 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
 
   st->systemSource = CONFIG_SOURCE_FILE;
   JsonObjectConst root = doc.as<JsonObjectConst>();
+
+  if (requireSections) {
+    for (size_t i = 0; i < sizeof(kSystemSections) / sizeof(kSystemSections[0]); i++) {
+      if (root[kSystemSections[i]].isNull()) {
+        config_status_add_fault(st, "system: missing section %s", kSystemSections[i]);
+      }
+    }
+    // Fields whose default is unusable in the field. A missing section is
+    // already reported above; wrong types are reported by the readers below.
+    for (size_t i = 0; i < sizeof(kSaveRequired) / sizeof(kSaveRequired[0]); i++) {
+      const save_required_t* r = &kSaveRequired[i];
+      JsonVariantConst sec = root[r->section];
+      if (!sec.is<JsonObjectConst>()) continue;
+      JsonVariantConst v = sec[r->key];
+      if (v.isNull()) {
+        config_status_add_fault(st, "system: missing %s", r->path);
+      } else if (r->nonEmptyString && v.is<const char*>()) {
+        const char* s = v.as<const char*>();
+        if (s == NULL || s[0] == '\0') config_status_add_fault(st, "system: %s empty", r->path);
+      }
+    }
+  }
 
   JsonObjectConst wifi = section(root, "wifi", st);
   read_str(wifi, "ssid", "wifi.ssid", out->wifi.ssid, sizeof(out->wifi.ssid), st);
@@ -381,7 +477,7 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
   return SYS_OK;
 }
 
-sys_status_t config_parse_system(const char* text, size_t len,
+static sys_status_t parse_system(const char* text, size_t len, bool requireSections,
                                  config_system_t* out, config_status_t* st) {
   if (out == NULL || st == NULL) return SYS_ERR_INVALID_PARAM;
 
@@ -390,13 +486,19 @@ sys_status_t config_parse_system(const char* text, size_t len,
     return SYS_OK;
   }
 
-  // Production (no limit) uses ArduinoJson's default allocator.
-  if (gJsonAllocator.limited()) {
-    JsonDocument doc(&gJsonAllocator);
-    return parse_system_doc(doc, text, len, out, st);
-  }
-  JsonDocument doc;
-  return parse_system_doc(doc, text, len, out, st);
+  // Always through gJsonAllocator: it tells real allocation failures apart.
+  JsonDocument doc(&gJsonAllocator);
+  return parse_system_doc(doc, text, len, requireSections, out, st);
+}
+
+sys_status_t config_parse_system(const char* text, size_t len,
+                                 config_system_t* out, config_status_t* st) {
+  return parse_system(text, len, false, out, st);
+}
+
+sys_status_t config_parse_system_for_save(const char* text, size_t len,
+                                          config_system_t* out, config_status_t* st) {
+  return parse_system(text, len, true, out, st);
 }
 
 /* =============================================================== tag config */
@@ -646,12 +748,8 @@ sys_status_t config_parse_tags(const char* text, size_t len,
     return SYS_OK;
   }
 
-  // Production (no limit) uses ArduinoJson's default allocator.
-  if (gJsonAllocator.limited()) {
-    JsonDocument doc(&gJsonAllocator);
-    return parse_tags_doc(doc, text, len, out, st);
-  }
-  JsonDocument doc;
+  // Always through gJsonAllocator: it tells real allocation failures apart.
+  JsonDocument doc(&gJsonAllocator);
   return parse_tags_doc(doc, text, len, out, st);
 }
 
@@ -659,9 +757,10 @@ sys_status_t config_parse_tags(const char* text, size_t len,
 // The tag strings are copied while `doc` is alive.
 static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t len,
                                    config_tag_list_t* out, config_status_t* st) {
+  gJsonAllocator.resetFailed();
   DeserializationError err = deserializeJson(doc, text, len);
   if (err == DeserializationError::NoMemory) {
-    config_tags_fallback(out, st, "not enough memory to parse");
+    config_tags_fallback(out, st, no_memory_reason(st));
     return SYS_OK;
   }
   if (err) {
@@ -684,6 +783,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
   size_t cap = total > UINT16_MAX ? UINT16_MAX : total;
   tag_config_t* tags = (tag_config_t*)calloc(cap, sizeof(tag_config_t));
   if (tags == NULL) {
+    st->noMemory = true;
     config_tags_fallback(out, st, "not enough memory for tags");
     return SYS_OK;
   }
@@ -699,6 +799,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
       if (st->tagsSkipped < UINT16_MAX) st->tagsSkipped++;
     } else {
       st->tagsSkipped = 0;
+      st->noMemory = true;
       config_tags_fallback(out, st, "not enough memory for tags");
       return SYS_OK;
     }

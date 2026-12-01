@@ -9,7 +9,10 @@ import { showToast } from './components/toast.js';
 import { registerPage, navigate, setConfigData } from './utils/router.js';
 import { validateRequired } from './utils/validation.js';
 import { icons } from './utils/icons.js';
-import { apiGet, apiPost } from './api/client.js';
+import { apiGet, apiPost, describeFailure } from './api/client.js';
+
+// The device restarts about 1.5 s after replying; reload once it is back.
+const RELOAD_AFTER_REBOOT_MS = 5000;
 
 import * as dashboardPage from './pages/dashboard.js';
 import * as wifiPage from './pages/wifi.js';
@@ -109,12 +112,21 @@ async function handleSave() {
 
   try {
     const res = await apiPost('/api/config', config);
-    if (res.status === 'ok') {
-      showToast('Configuration saved \u2014 gateway rebooting', 'success');
-      btnSave.innerHTML = 'Rebooting...';
-      setTimeout(() => window.location.reload(), 4000);
+    if (res.status === 200) {
+      // Saved. The device reboots unless it says it could not schedule that.
+      if (res.body && res.body.rebooting === false) {
+        showToast(res.body.message || 'Saved. Reboot the device to apply.', 'warning');
+        resetSaveBtn();
+      } else {
+        showToast('Configuration saved \u2014 gateway rebooting', 'success');
+        btnSave.textContent = 'Rebooting...';
+        setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+      }
     } else {
-      showToast(res.message || 'Save failed', 'error');
+      // 400 rejected (with the reasons), 409 busy, 413 too large,
+      // 500 storage failure, 503 out of memory / not ready: nothing changed.
+      const { message, details } = describeFailure(res, 'Save failed');
+      showToast(message, 'error', details);
       resetSaveBtn();
     }
   } catch (e) {
@@ -128,6 +140,7 @@ function resetSaveBtn() {
   const btnReboot = document.getElementById('btn-reboot');
   btnSave.disabled = false; btnReboot.disabled = false;
   btnSave.innerHTML = `${icons.check} Save Configuration`;
+  btnReboot.innerHTML = `${icons.refresh} Reboot Gateway`;
 }
 
 async function handleReboot() {
@@ -136,9 +149,20 @@ async function handleReboot() {
   const btnReboot = document.getElementById('btn-reboot');
   btnSave.disabled = true; btnReboot.disabled = true;
   btnReboot.textContent = 'Rebooting...';
-  try { await apiPost('/api/reboot'); } catch (e) {}
-  showToast('Reboot command dispatched', 'success');
-  setTimeout(() => window.location.reload(), 4000);
+  try {
+    const res = await apiPost('/api/reboot');
+    if (res.ok) {
+      showToast('Reboot command dispatched', 'success');
+      setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+    } else {
+      const { message, details } = describeFailure(res, 'Reboot failed');
+      showToast(message, 'error', details);
+      resetSaveBtn();
+    }
+  } catch (e) {
+    showToast('Connection error', 'error');
+    resetSaveBtn();
+  }
 }
 
 document.addEventListener('DOMContentLoaded', init);

@@ -73,7 +73,7 @@ void test_all_ok_exact_shape(void) {
   build(true);
   TEST_ASSERT_EQUAL_STRING(
       "{\"config\":{\"ok\":true,\"fsMounted\":true,\"system\":\"file\",\"tags\":\"file\","
-      "\"tagsLoaded\":12,\"tagsSkipped\":0,\"faultTotal\":0,\"faults\":[]},"
+      "\"systemFromBackup\":false,\"tagsFromBackup\":false,\"tagsLoaded\":12,\"tagsSkipped\":0,\"faultTotal\":0,\"faults\":[]},"
       "\"boot\":{\"complete\":true,\"degraded\":false,\"recoveryFailed\":false,"
       "\"faultTotal\":0,\"faults\":[]}}",
       gOut);
@@ -127,6 +127,25 @@ void test_config_fs_not_mounted(void) {
   TEST_ASSERT_EQUAL(0, c["tagsLoaded"].as<int>());
   TEST_ASSERT_EQUAL(1, c["faults"].size());
   TEST_ASSERT_EQUAL_STRING("LittleFS mount failed", c["faults"][0].as<const char*>());
+}
+
+void test_config_loaded_from_backup_flags(void) {
+  gCfg.systemFromBackup = true;
+  cfg_add("system_config.json: InvalidInput, backup used");
+  build(true);
+  JsonObject c = gDoc["config"];
+  TEST_ASSERT_TRUE(c["systemFromBackup"].is<bool>());
+  TEST_ASSERT_TRUE(c["systemFromBackup"].as<bool>());
+  TEST_ASSERT_TRUE(c["tagsFromBackup"].is<bool>());
+  TEST_ASSERT_FALSE(c["tagsFromBackup"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("file", c["system"].as<const char*>());
+  TEST_ASSERT_FALSE(c["ok"].as<bool>());
+
+  gCfg.systemFromBackup = false;
+  gCfg.tagsFromBackup = true;
+  build(true);
+  TEST_ASSERT_FALSE(gDoc["config"]["systemFromBackup"].as<bool>());
+  TEST_ASSERT_TRUE(gDoc["config"]["tagsFromBackup"].as<bool>());
 }
 
 void test_config_defaults_without_messages_is_not_ok(void) {
@@ -324,6 +343,9 @@ void test_max_size_fits_budget_longest_error_name(void) {
   fill_worst_case(SYS_ERR_INVALID_PARAM);
   size_t len = build(false);
   TEST_ASSERT_LESS_OR_EQUAL(WEB_STATUS_JSON_MAX_LEN + 2, len);  // + enclosing braces
+  char m[48];
+  snprintf(m, sizeof(m), "worst case %u bytes", (unsigned)(len - 2));
+  TEST_MESSAGE(m);
   TEST_ASSERT_EQUAL(CONFIG_MAX_FAULTS, gDoc["config"]["faults"].size());
   TEST_ASSERT_EQUAL(SYSTEM_MAX_BOOT_FAULTS, gDoc["boot"]["faults"].size());
   TEST_ASSERT_EQUAL(CONFIG_FAULT_MSG_LEN - 1, strlen(gDoc["config"]["faults"][7].as<const char*>()));
@@ -346,6 +368,7 @@ int main(int, char**) {
   RUN_TEST(test_config_system_defaults_and_tag_faults);
   RUN_TEST(test_config_tag_fault_only_is_not_ok);
   RUN_TEST(test_config_fs_not_mounted);
+  RUN_TEST(test_config_loaded_from_backup_flags);
   RUN_TEST(test_config_defaults_without_messages_is_not_ok);
   RUN_TEST(test_config_eight_stored_faults_total_above_cap);
   RUN_TEST(test_config_fault_count_above_cap_is_clamped);

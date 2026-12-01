@@ -224,7 +224,9 @@ function updateFaultBanner(info) {
   if (!el) return;
   const cfg = info && info.config && typeof info.config === 'object' ? info.config : null;
   const boot = info && info.boot && typeof info.boot === 'object' ? info.boot : null;
-  const cfgBad = !!cfg && cfg.ok === false;
+  const sysBackup = !!cfg && cfg.systemFromBackup === true;
+  const tagsBackup = !!cfg && cfg.tagsFromBackup === true;
+  const cfgBad = !!cfg && (cfg.ok === false || sysBackup || tagsBackup);
   const bootBad = !!boot && boot.degraded === true;
 
   el.replaceChildren();
@@ -247,8 +249,12 @@ function updateFaultBanner(info) {
     add(el, 'strong', 'Configuration problems');
     const skipped = Number(cfg.tagsSkipped) || 0;
     const total = Number(cfg.faultTotal) || 0;
-    // Every fault that is not a skipped tag means a default replaced a value.
-    if (cfg.system === 'defaults' || cfg.tags === 'defaults' || total > skipped || skipped === 0) {
+    // One "..., backup used" fault per file loaded from its backup.
+    const backupFaults = (sysBackup ? 1 : 0) + (tagsBackup ? 1 : 0);
+    if (backupFaults > 0) add(el, 'p', 'Loaded from backup: the saved file was unusable');
+    // Every other fault that is not a skipped tag means a default replaced a value.
+    if (cfg.system === 'defaults' || cfg.tags === 'defaults' || total > skipped + backupFaults ||
+        (skipped === 0 && backupFaults === 0)) {
       add(el, 'p', 'Defaults are in use: check the configuration pages');
     }
     if (skipped > 0) add(el, 'p', 'Some tags were skipped: check the tag file');

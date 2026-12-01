@@ -28,10 +28,10 @@ Routes in `src/web_server.cpp` today:
 | Method | Path | Used by portal | Notes |
 |---|---|---|---|
 | GET | `/` | yes | serves `/index.html` |
-| GET | `/api/config` | `main.js`, `api/config.js` | returns system_config.json as-is (includes passwords: to fix) |
-| POST | `/api/config` | `main.js` | overwrites config, reboots after 2 s |
-| POST | `/api/upload-tags` | `pages/tags.js` | multipart upload of tag_config.json, reboots |
-| POST | `/api/reboot` | `main.js` | |
+| GET | `/api/config` | `main.js`, `api/config.js` | returns the loaded system config (`.bak` if that was used) as-is (includes passwords: ISS-017) |
+| POST | `/api/config` | `main.js` | strict validated atomic save (`config_save_system`); JSON reply 200/400/409/413/500/503 from `web_config_api`; reboot timer only on 200 |
+| POST | `/api/upload-tags` | `pages/tags.js` | raw body (portal) or multipart (curl) → `config_begin/write/commit_tags_upload` via `web_tag_upload`; same replies; only the raw path recovers from a disconnect (ISS-034) |
+| POST | `/api/reboot` | `main.js` | reboot timer; 503 if a reboot is already pending |
 | GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion`, plus `config` and `boot` fault objects (shape in README "When configuration is missing or invalid"; built by `src/web_status.cpp`) |
 | - | `/api/update` | `api/ota.js` | **missing in firmware**: portal OTA upload is broken |
 
@@ -43,8 +43,10 @@ call together. Removing/renaming an endpoint or response field is breaking
 
 - Never render values from the device with `innerHTML` unescaped (tag names come from
   uploaded files).
-- Every request handles failure (`apiGet` throws on non-2xx; `apiPost` does not check
-  `res.ok`: check it in new code) and shows a toast instead of failing silently.
+- Every request handles failure and shows a toast instead of failing silently. `apiGet`
+  throws on non-2xx; `apiPost` / `apiUpload` return `{ok, status, body}` and reject only on
+  network errors: check `ok` and use `describeFailure` for the message and fault list.
+- Never treat a save as done unless the reply is 200 and `rebooting` is not false.
 - Show the firmware version from `/api/system`, not a hardcoded string
   (`components/sidebar.js` still hardcodes one).
 - Keep the bundle small: no frameworks or large libraries; check the size of

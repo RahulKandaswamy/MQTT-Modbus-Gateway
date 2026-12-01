@@ -1,7 +1,12 @@
 import { icons } from '../utils/icons.js';
 import { sectionCard } from '../components/form.js';
 import { showToast } from '../components/toast.js';
-import { apiUpload } from '../api/client.js';
+import { apiUpload, describeFailure } from '../api/client.js';
+
+// Firmware limit for tag_config.json (CONFIG_TAGS_MAX_BYTES).
+const TAGS_MAX_BYTES = 256 * 1024;
+// The device restarts about 1.5 s after replying; reload once it is back.
+const RELOAD_AFTER_REBOOT_MS = 5000;
 
 export const id = 'tags';
 export const title = 'Tag Registry';
@@ -50,19 +55,42 @@ export function init() {
 
   document.getElementById('btn-upload-tags').addEventListener('click', async () => {
     if (!selectedFile) { showToast('Select a tag_config.json file first', 'warning'); return; }
+    if (selectedFile.size > TAGS_MAX_BYTES) {
+      showToast(`File too large (max ${TAGS_MAX_BYTES} bytes)`, 'error');
+      return;
+    }
+    if (!confirm('Upload this tag registry? The gateway checks it and reboots to apply it.')) return;
     const btn = document.getElementById('btn-upload-tags');
     btn.disabled = true; btn.textContent = 'Uploading...';
-    const fd = new FormData(); fd.append('file', selectedFile);
+    let rebooting = false;
     try {
-      const res = await apiUpload('/api/upload-tags', fd);
-      if (res.status === 'ok') {
-        showToast('Tag registry uploaded successfully', 'success');
+      // Raw body, not multipart: only the firmware's raw-body path recovers
+      // when the connection drops mid-upload (PsychicHttp multipart hangs).
+      const res = await apiUpload('/api/upload-tags', selectedFile, (pct) => {
+        btn.textContent = `Uploading... ${pct}%`;
+      }, 'application/json');
+      if (res.status === 200) {
         selectedFile = null; input.value = ''; nameEl.style.display = 'none';
-      } else { showToast(res.message || 'Upload failed', 'error'); }
+        if (res.body && res.body.rebooting === false) {
+          showToast(res.body.message || 'Saved. Reboot the device to apply.', 'warning');
+        } else {
+          rebooting = true;
+          showToast('Tag registry saved — gateway rebooting', 'success');
+          btn.textContent = 'Rebooting...';
+          setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+        }
+      } else {
+        // 400 rejected (with the reasons), 409 busy/expired, 413 too large,
+        // 500 storage failure, 503 out of memory / not ready: nothing changed.
+        const { message, details } = describeFailure(res, 'Upload failed');
+        showToast(message, 'error', details);
+      }
     } catch (e) { showToast('Upload connection error', 'error'); }
     finally {
-      btn.disabled = false;
-      btn.innerHTML = `${icons.upload} Upload Tag Registry`;
+      if (!rebooting) {
+        btn.disabled = false;
+        btn.innerHTML = `${icons.upload} Upload Tag Registry`;
+      }
     }
   });
 }
