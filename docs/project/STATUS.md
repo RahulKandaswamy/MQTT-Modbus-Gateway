@@ -20,8 +20,7 @@ remote exists there are no PRs and no CI: integrate finished branches into the l
 6. ISS-007 / ISS-008 Modbus decoding correctness (modbus).
 7. ISS-013 / ISS-012 MQTT command safety (mqtt).
 
-Waiting for hardware: ISS-001 and ISS-002 are fixed and host-tested but not yet run on a
-board (`hardware-test` checklist tests 2, 7 and 8; needs the owner's board and OK to flash).
+ISS-001 and ISS-002 are verified on hardware (owner, 2026-12-01).
 
 Blocked on owner: Q-001 (retained commands) before ISS-013; Q-002 (tag schema) before
 FEAT-002 block reads; Q-011 (remote) before any push, PR, CI run or release.
@@ -45,4 +44,5 @@ for PR history once Q-011 is answered (otherwise delete them with `git branch -d
   ISS-036 (web edge cases); ISS-019, ISS-030, ISS-033 partly fixed.
 - Pre-1.0 versioning: strict saves are a breaking API change, so the next release from
   `develop` is 0.2.0 (see CHANGELOG).
-- Next: ISS-029 with `/module config ISS-029`, or the ISS-001/ISS-002 hardware tests.
+- Owner ran the ISS-001/ISS-002 hardware test plan on the board: all tests pass.
+- Next: ISS-029.
