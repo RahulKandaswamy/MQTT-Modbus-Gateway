@@ -60,6 +60,8 @@ strings. Still open: duplicate `topic`; function code vs `access` (e.g. a write 
 READ_ONLY tag); missing system fields are filled with defaults without a fault, so a
 truncated file or `{}` reports `config.ok=true` (record at least wifi.ssid, mqtt.broker and
 portal credentials as faults); empty portal username/password is accepted (see ISS-030).
+Also: control characters (< 0x20) are accepted in config strings such as the SSID and
+passwords (`GET /api/config` escapes them since ISS-029, but rejecting them is cleaner).
 Done when: a host-tested validator rejects/skips each remaining case with a logged reason.
 
 ### ISS-004 · config · low · open
@@ -72,6 +74,8 @@ watchdog; `fault_handler` (`src/main.cpp:29`) only logs for most errors and leav
 half-initialised forever.
 Done when: long-running tasks are watched, the reset reason and a boot counter are stored
 and exposed in `/api/system`, repeated boot failures enter a safe mode with portal only.
+Note: the LittleFS format at boot calls `enableCore0WDT()`, which re-adds IDLE0 to the task
+watchdog unconditionally (`src/config_service.cpp`); account for it when configuring the TWDT.
 
 ### ISS-006 · mqtt, acquisition, network, system · high · open
 **Task stop/start race in every service.** `*_stop()` only sets a flag and returns. A stop
@@ -152,7 +156,7 @@ unchanged); first-boot credential change is enforced or credentials are per devi
 ### ISS-018 · web · medium · open
 Portal firmware upload calls `/api/update` (`portal/src/api/ota.js`), which the firmware does
 not implement: the request hits the captive-portal redirect. Depends on the OTA decision
-(Q-005).
+(Q-005). More important since ADR 0006: portal changes now ship with firmware updates.
 
 ### ISS-019 · web · low · open
 Unknown paths redirect to `http://192.168.4.1/` also for clients on the STA network.
@@ -197,14 +201,20 @@ module: done in the main session.
 `changed` flag in `tag_runtime` is set on every read and never used (no report-by-exception;
 see FEAT-004).
 
-### ISS-029 · config, web · high · open
+### ISS-029 · config, web · high · fixed (`fix/iss-029-fs-format-embedded-portal`)
 **Corrupt filesystem is silently reformatted and the portal page is lost.**
-`LittleFS.begin(true)` (`src/config_service.cpp`) formats the partition when mount fails. The
-device then reports "file missing" instead of a filesystem fault, and `GET /` returns 404
-because `index.html` was erased; only `/api/system` remains. Found in the ISS-001 review.
-Done when: mount without auto-format, format explicitly and record a file-level fault
-("LittleFS formatted"); the web server serves a minimal built-in page at `/` when
-`index.html` is missing (status link, plain config form).
+`LittleFS.begin(true)` formatted the partition on any mount failure; the device then reported
+"file missing" instead of a filesystem fault, and `GET /` returned 404 because `index.html`
+was erased. Found in the ISS-001 review.
+Done when (revised by ADR 0006): mount without auto-format; retry, then format only an
+unreadable or blank partition and report it ("LittleFS unreadable, formatted (config lost)" /
+"LittleFS empty, formatted (first boot)", `config.fsFormatted`); the portal is built into the
+firmware, so `/` and the settings form work after a format.
+Verified: host tests (`test_config_mount`, `test_config_json`, `test_web_portal`,
+`test_web_config_get`, `test_web_status`), firmware and reproducible portal builds, reviews.
+**Not verified on hardware** (`hardware-test` checklist tests 11-13). Known limit: esp_littlefs
+1.14.1 reports flash I/O errors, lfs cache allocation failures and on-disk version mismatches
+as ESP_FAIL too, so after two attempts they lead to a format like real corruption.
 
 ### ISS-030 · config, web · high · open
 **Empty portal credentials disable authentication.** `"portal":{"password":""}` is accepted,
@@ -254,7 +264,16 @@ and the web reboot scheduler (or an equivalent system-level one).
 Web edge cases from the ISS-002 review: a 413 reply followed by closing the socket can be
 lost to a TCP reset while the client is still sending (`src/web_server.cpp`); when
 `PsychicRequest::loadBody` cannot allocate the body, the library answers its own text/html
-400 instead of the documented 503 JSON.
+400 instead of the documented 503 JSON. From the ISS-029 review: `GET /` always sends gzip
+without checking `Accept-Encoding`; after a 200 save with `rebooting:false` (reboot timer
+could not be armed, almost unreachable) `GET /api/config` still returns the old running
+values until a reboot, so editing again can revert the unsaved-to-RAM fields.
+
+### ISS-037 · web · low · open
+Portal pages skip falsy values when filling the forms (`if (m.txPin)`, `if (m.keepAlive)` in
+`portal/src/pages/modbus.js:41`, `portal/src/pages/mqtt.js:43`): a valid 0 is not shown, the
+field keeps its HTML default, and that default is saved. Done when: forms test for
+`undefined`/`null` instead of falsiness.
 
 ---
 

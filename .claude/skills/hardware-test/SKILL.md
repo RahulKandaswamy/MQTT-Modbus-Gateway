@@ -18,11 +18,17 @@ pio run -e esp32-s3-relay-1ch -t uploadfs --upload-port COMx    # LittleFS image
 ```
 
 `uploadfs` **replaces the whole file system, including the device's configuration** with
-`data/`. Before it, save the live config, e.g.
+`data/` (configuration only; the portal is part of the firmware, ADR 0006). Before it, save
+the live config, e.g.
 `curl -u <user>:<pass> http://<device-ip>/api/config -o config-backup.json`
 (the tag list has no download endpoint yet; keep the uploaded file).
-Remember `data/tag_config.json` must be a valid JSON array, not empty, or the device will
-not boot past config loading (known bug until safe-boot lands).
+To flash a test set of config files without touching `data/`, set `PLATFORMIO_DATA_DIR` to
+a folder outside the repo before `uploadfs`, and unset it afterwards.
+
+LittleFS partition (default_16MB.csv): label `spiffs`, offset `0xC90000`, size `0x360000`.
+With esptool (`~/.platformio/packages/tool-esptoolpy/esptool.py`, chip esp32s3):
+- blank it (factory-new state): `erase_region 0xC90000 0x360000`
+- corrupt it: `write_flash 0xC90000 random-16k.bin` (16 KB of random bytes)
 
 On Windows `pio` may be at `~/.platformio/penv/Scripts/pio.exe`.
 
@@ -56,6 +62,9 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 8 | Config save from portal, power cut during save (×10) | Device always boots with old or new config, never a broken one |
 | 9 | 24 h soak | `minFreeHeap` stable, no resets (`/api/system` uptime keeps growing) |
 | 10 | OTA update and rollback (when implemented) | New version boots; a broken image rolls back |
+| 11 | LittleFS blank (erase_region) | Boots, portal loads, defaults; fault "LittleFS empty, formatted (first boot)", `fsFormatted: false` |
+| 12 | LittleFS corrupt (random bytes) | Boots, portal loads, settings form loads; `fsFormatted: true`, "formatted (config lost)" banner; a portal save works afterwards |
+| 13 | Upgrade from firmware that served the portal from LittleFS | Old config kept, portal loads, `/index.html` removed (INFO log) |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.

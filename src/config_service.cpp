@@ -185,7 +185,10 @@ static void set_err_name(char* errName, size_t errNameLen, const char* what, esp
 }
 
 // LittleFS.begin() returns a bool for every error, but only ESP_FAIL (lfs
-// could not mount what is on the partition) may be fixed by formatting;
+// could not mount what is on the partition) may be fixed by formatting.
+// Note: esp_littlefs 1.14.1 also reports every other lfs_mount error as
+// ESP_FAIL (flash I/O error, lfs cache allocation, on-disk version mismatch),
+// so those count as corrupt too (ISS-029 known limit; two attempts needed);
 // ESP_ERR_NO_MEM, ESP_ERR_NOT_FOUND (no partition), ESP_ERR_INVALID_STATE
 // (already mounted / encrypted) must never lead to a format. So the mount is
 // probed with esp_vfs_littlefs_register() directly (format_if_mount_failed =
@@ -234,8 +237,10 @@ static config_mount_io_t lfs_mount(char* errName, size_t errNameLen) {
 
 // esp_littlefs_format() with the label, not LittleFS.format(): that one uses
 // the label stored by begin(), which is never called when the probe fails.
-// The core 0 watchdog is paused as LittleFS.format() does (erasing the 3.4 MB
-// partition takes a while).
+// The core 0 watchdog is paused as LittleFS.format() does. (esp_littlefs 1.14.1
+// only writes a new filesystem into the first blocks, so this is short;
+// enableCore0WDT() re-adds IDLE0 to the task watchdog unconditionally: keep in
+// mind for ISS-005.)
 static bool lfs_format(void) {
   disableCore0WDT();
   esp_err_t err = esp_littlefs_format(LFS_PARTITION_LABEL);

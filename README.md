@@ -29,8 +29,8 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 | Path | Contents |
 |---|---|
 | `src/`, `include/` | Firmware modules (one `.cpp`/`.h` pair per service) |
-| `data/` | LittleFS image: `system_config.json`, `tag_config.json`, built `index.html` |
-| `portal/` | Web portal sources (Vite, vanilla JS). Builds into `data/index.html` |
+| `data/` | LittleFS image: `system_config.json`, `tag_config.json` (configuration only) |
+| `portal/` | Web portal sources (Vite, vanilla JS). Builds into `portal/build/index.html`, which the firmware build embeds (ADR 0006) |
 | `test/` | Host-side unit tests (`pio test -e native`) |
 | `.github/workflows/ci.yml` | CI: unit tests, firmware + LittleFS build, portal build check |
 
@@ -43,24 +43,37 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 ## Build and flash
 
 ```bash
-pio run                      # build firmware
+pio run                      # build firmware (includes the web portal)
 pio run -t upload            # flash firmware over USB
-pio run -t uploadfs          # flash LittleFS (config files + portal)
+pio run -t uploadfs          # flash LittleFS (configuration files only)
 pio device monitor           # serial log at 115200 baud
 ```
 
-Flashing LittleFS **overwrites the device configuration** with the files in `data/`.
+The web portal is part of the firmware, so `upload` alone gives a working portal; a new
+board formats its empty filesystem on first boot and starts with default settings.
+`uploadfs` is only needed to load a prepared configuration, and it **overwrites the device
+configuration** with the files in `data/`. Firmware older than the built-in portal served
+the page from LittleFS: do not combine an older firmware with a newer `littlefs.bin`.
 
 ## Web portal
 
 ```bash
 cd portal
 npm ci
-npm run dev       # local dev server (API calls need a device or a mock)
-npm run build     # writes ../data/index.html
+npm run dev       # local dev server; /api is proxied to GATEWAY_URL (default http://192.168.4.1)
+npm run build     # writes portal/build/index.html
 ```
 
-Commit the rebuilt `data/index.html` together with portal source changes; CI fails if it is stale.
+To develop pages against a real device without flashing, point the dev server at it
+(PowerShell):
+
+```powershell
+$env:GATEWAY_URL = "http://192.168.4.1"; npm run dev
+```
+
+Commit the rebuilt `portal/build/index.html` together with the portal source changes; CI fails
+if it is stale. The next `pio run` embeds it (compressed) into the firmware; Node.js is not
+needed to build the firmware.
 
 ## Unit tests
 
@@ -121,16 +134,23 @@ dashboard:
 
 ```json
 "config": { "ok": false, "fsMounted": true, "system": "file", "tags": "file",
-            "systemFromBackup": false, "tagsFromBackup": false,
+            "fsFormatted": false, "systemFromBackup": false, "tagsFromBackup": false,
             "tagsLoaded": 11, "tagsSkipped": 1, "faultTotal": 1,
             "faults": ["tag[3]: unknown dataType, skipped"] },
 "boot":   { "complete": true, "degraded": false, "recoveryFailed": false,
             "faultTotal": 0, "faults": [] }
 ```
 
-`boot.faults` entries are `{ "step", "status", "error", "skipped" }`. Known limit: if the
-LittleFS partition itself is corrupt it is reformatted at boot, which also erases the portal
-page and the backups (ISS-029).
+`boot.faults` entries are `{ "step", "status", "error", "skipped" }`.
+
+If the LittleFS partition cannot be mounted, the gateway retries once after 100 ms. It
+formats the partition only if it is unreadable (corrupt), never on other errors such as a
+missing partition or low memory. A formatted partition loses both config files and their
+backups; this is reported as `config.fsFormatted: true` and the fault "LittleFS unreadable,
+formatted (config lost)", and the dashboard says so. A blank partition (new board, firmware
+flashed without `uploadfs`) is formatted with the fault "LittleFS empty, formatted (first
+boot)" and `fsFormatted: false`, since nothing was lost. The portal itself is part of the
+firmware and is never affected.
 
 ### Saving configuration
 
@@ -154,7 +174,9 @@ save must contain all six sections and a non-empty `wifi.ssid`, `mqtt.broker`,
 `/api/upload-tags` takes the file as the raw request body (the portal sends it as
 `application/json`); `multipart/form-data` is still accepted for `curl -F`, but only the raw
 path recovers cleanly when the client disconnects mid-upload (ISS-034). `GET /api/config`
-returns the copy that was loaded, i.e. the `.bak` when the main file was unusable.
+returns the configuration the device is running, in the `system_config.json` layout (values
+that fell back to defaults show the default; it works even when no file exists). Passwords
+are included (ISS-017).
 
 ## Dependencies
 
