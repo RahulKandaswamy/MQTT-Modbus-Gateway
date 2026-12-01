@@ -33,6 +33,10 @@ typedef enum { CONFIG_SOURCE_FILE = 0, CONFIG_SOURCE_DEFAULTS = 1 } config_sourc
 
 typedef struct {
   bool fsMounted;
+  /* true if the filesystem could not be mounted and was formatted at this
+   * boot: every config file and backup on it was erased (ISS-029). Always
+   * comes with a "LittleFS ..." file-level fault. Set by config_mount_fs. */
+  bool fsFormatted;
   config_source_t systemSource;
   config_source_t tagsSource;
   uint16_t tagsLoaded;
@@ -51,7 +55,8 @@ typedef struct {
   char faults[CONFIG_MAX_FAULTS][CONFIG_FAULT_MSG_LEN];
 } config_status_t;
 
-/* Zeroes the status: fsMounted false, both sources FILE, no faults. */
+/* Zeroes the status: fsMounted and fsFormatted false, both sources FILE, no
+ * faults. */
 void config_status_reset(config_status_t* s);
 
 /* Records one fault (printf-style). Stores it (truncated to
@@ -81,7 +86,8 @@ void config_status_add_file_fault(config_status_t* s, const char* fmt, ...)
 /* True if msg follows the file-level prefix convention above. */
 bool config_fault_is_file_level(const char* msg);
 
-/* True if any fault was recorded or defaults were used for a file. */
+/* True if any fault was recorded, defaults were used for a file, or the
+ * filesystem was formatted (fsFormatted). */
 bool config_has_faults(const config_status_t* s);
 
 /* Optional sink called once per stored fault, at the moment it is recorded

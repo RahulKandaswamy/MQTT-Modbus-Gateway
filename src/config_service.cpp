@@ -3,6 +3,7 @@
 #include <freertos/FreeRTOS.h>
 #include <stdlib.h>
 #include <string.h>
+#include "config_mount.h"
 #include "config_parse.h"
 #include "config_store.h"
 #include "tag_registry.h"
@@ -168,6 +169,21 @@ static config_read_t fs_read_all(const char* path, size_t maxBytes, char** buf, 
 static const config_fs_ops_t kFsOps = {fs_exists, fs_remove, fs_rename, fs_write_all,
                                        fs_read_all};
 
+/* --------------------------------------------- LittleFS ops for config_mount */
+
+// begin(false): mount only, never format (begin(true) formats silently).
+// begin() returns false only when registering failed, so nothing is mounted
+// and it may be called again without end(); begin(true) itself does
+// register -> format() -> register the same way.
+static bool lfs_mount(void) { return LittleFS.begin(false); }
+
+// Uses the partition label stored by the previous begin() ("spiffs", the
+// default); config_mount_fs calls it only after two failed begin() calls, so
+// the label is set and the partition is not mounted.
+static bool lfs_format(void) { return LittleFS.format(); }
+
+static const config_mount_ops_t kMountOps = {lfs_mount, lfs_format};
+
 /* ------------------------------------------------------------------- loading */
 
 static void load_system_config(void) {
@@ -230,12 +246,23 @@ sys_status_t config_init(void) {
   config_status_reset(&gStatus);
   config_set_fault_hook(log_fault);
 
+  // Never format silently (ISS-029): retry the mount once, then format and
+  // report it (faults are logged by the hook).
   LOG_INFO(MODULE, "Mounting LittleFS filesystem...");
-  gStatus.fsMounted = LittleFS.begin(true);
-  if (gStatus.fsMounted) {
-    LOG_INFO(MODULE, "Mounted LittleFS filesystem successfully");
-  } else {
-    config_status_add_file_fault(&gStatus, "LittleFS mount failed");
+  switch (config_mount_fs(&kMountOps, &gStatus)) {
+    case CONFIG_MOUNT_OK:
+      LOG_INFO(MODULE, "Mounted LittleFS filesystem successfully");
+      break;
+    case CONFIG_MOUNT_OK_RETRIED:
+      LOG_WARN(MODULE, "Mounted LittleFS filesystem on the second attempt");
+      break;
+    case CONFIG_MOUNT_FORMATTED:
+      LOG_ERROR(MODULE, "LittleFS was formatted: configuration files and backups erased");
+      break;
+    case CONFIG_MOUNT_FORMAT_FAILED:
+    case CONFIG_MOUNT_FAILED:
+      LOG_ERROR(MODULE, "No filesystem: running on built-in defaults");
+      break;
   }
 
   load_system_config();

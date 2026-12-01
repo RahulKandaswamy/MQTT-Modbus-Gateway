@@ -12,7 +12,11 @@
 #include "config_parse.h"  /* config_status_t, config_has_faults() */
 #include "config_store.h"  /* CONFIG_*_PATH, CONFIG_*_MAX_BYTES */
 
-/* Mounts LittleFS and loads both config files. A leftover <file>.tmp (an
+/* Mounts LittleFS and loads both config files. The mount never formats
+ * silently (config_mount_fs, ISS-029): it is retried once, then the partition
+ * is formatted, status fsFormatted is set and a file-level fault
+ * "LittleFS unreadable, formatted (config lost)" is recorded (the files are
+ * then missing: defaults / 0 tags). A leftover <file>.tmp (an
  * interrupted save) is removed; an unusable file falls back to <file>.bak
  * (status *FromBackup, "..., backup used" fault), then to defaults / 0 tags.
  * Bad or missing file content
