@@ -29,8 +29,10 @@ Done when: missing, empty, corrupt or schema-invalid config files fall back to s
 visible in `/api/system`. Host tests cover each bad-file case. The shipped
 `data/tag_config.json` is a valid array.
 Verified: host tests (`test_config_parse`, `test_system_boot`, `test_system_boot_table`,
-`test_web_status`), firmware build, per-step and end-to-end reviews. **Not verified on
-hardware** yet (`hardware-test` checklist test 2). Known limits: a corrupt LittleFS partition
+`test_web_status`), firmware build, per-step and end-to-end reviews, and **on hardware**
+(owner, 2026-12-01: boot with missing/empty/corrupt/wrong-root tag file, invalid tags, corrupt
+system file, wrong-type field, `.bak` fallback, leftover `.tmp`; all as expected). Known
+limits: a corrupt LittleFS partition
 (ISS-029); recovery login is `admin`/`admin` when `system_config.json` is unreadable
 (documented in README; see Q-007).
 
@@ -43,8 +45,10 @@ Done when: write `.tmp` → validate → rename, keep `.bak` of the last good fi
 invalid content with 400 and do not reboot, report upload failures.
 Verified: host tests (`test_config_store` incl. a power cut after every FS operation of a
 save, `test_config_parse`, `test_web_config_api`, `test_web_tag_upload`), firmware and portal
-builds, per-step and end-to-end reviews. **Not verified on hardware** (LittleFS rename/remove
-atomicity on power loss, httpd behaviour, real disconnects). Remaining parts tracked
+builds, per-step and end-to-end reviews, and **on hardware** (owner, 2026-12-01: portal
+saves, rejected saves with reasons and no reboot, bad tag upload, SERIAL_8N2, power cuts
+during a tag upload and right after a save, closing the browser mid-upload; all as
+expected). Remaining parts tracked
 separately: the unused `http_client_service` tag download (ISS-035) and a client that
 disconnects mid multipart upload or stalls (ISS-034).
 
