@@ -34,6 +34,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   part of ISS-019).
 - `SERIAL_8N2`, offered by the portal, is now supported (it silently fell back to 8N1).
 - Portal messages are inserted as text, never as HTML (part of ISS-033).
+- An empty portal username or password in `system_config.json` no longer turns off the portal
+  login: at boot both fall back to the recovery login `admin` / `admin` and the fault
+  "portal.… empty, defaults used" is reported in `/api/system`; the web server also refuses
+  to set up the login with an empty credential (ISS-030).
 
 ### Added
 - `GET /api/system` reports configuration problems (`config`) and boot step failures

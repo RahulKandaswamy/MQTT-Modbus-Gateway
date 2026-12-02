@@ -22,7 +22,7 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 | MCU board | Waveshare ESP32-S3R8 (16 MB flash, 8 MB octal PSRAM) |
 | Modbus RS485 | `Serial1`, RX/TX pins from config (default RX 18, TX 17), DE/RE on GPIO 21 |
 | Setup hotspot | SSID `Xpredict_Gateway`, portal at http://192.168.4.1 |
-| Portal login | from `portal` in `system_config.json` (shipped: `admin` / `change-me`). If that file is missing or unreadable, the built-in recovery login `admin` / `admin` applies. Change both before deployment. |
+| Portal login | from `portal` in `system_config.json` (shipped: `admin` / `change-me`). If that file is missing or unreadable, or its portal username or password is empty, the built-in recovery login `admin` / `admin` applies. Change both before deployment. |
 
 ## Repository layout
 
