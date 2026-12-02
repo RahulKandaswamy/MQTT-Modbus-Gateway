@@ -33,7 +33,7 @@ Routes in `src/web_server.cpp` today:
 | GET | `/` | yes | the portal built into the firmware (gzip, `no-cache`) |
 | GET | `/api/config` | `main.js`, `api/config.js` | the running system config in the file layout (`web_config_api_get_reply`), 503 if not loaded / no memory; includes passwords (ISS-017) |
 | POST | `/api/config` | `main.js` | strict validated atomic save (`config_save_system`); JSON reply 200/400/409/413/500/503 from `web_config_api`; reboot timer only on 200 |
-| POST | `/api/upload-tags` | `pages/tags.js` | raw body (portal) or multipart (curl) → `config_begin/write/commit_tags_upload` via `web_tag_upload`; same replies; only the raw path recovers from a disconnect (ISS-034) |
+| POST | `/api/upload-tags` | `pages/tags.js` | raw body only (multipart → 415, ADR 0009) → `config_begin/write/commit_tags_upload` via `web_tag_upload`; same replies plus 408 when the body is not received in time |
 | POST | `/api/reboot` | `main.js` | reboot timer; 503 if a reboot is already pending |
 | GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion`, plus `config` and `boot` fault objects (shape in README "When configuration is missing or invalid"; built by `src/web_status.cpp`) |
 | - | `/api/update` | `api/ota.js` | **missing in firmware**: portal OTA upload is broken |

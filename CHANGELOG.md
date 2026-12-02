@@ -34,6 +34,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   part of ISS-019).
 - `SERIAL_8N2`, offered by the portal, is now supported (it silently fell back to 8N1).
 - Portal messages are inserted as text, never as HTML (part of ISS-033).
+- A client that closes the connection, stalls or sends very slowly during a request (browser
+  closed mid-save, phone out of hotspot range) can no longer freeze the portal and API until
+  a reboot; a login refusal (401) with a request body now closes the connection instead of
+  waiting for the body (ISS-034).
 - An empty portal username or password in `system_config.json` no longer turns off the portal
   login: at boot both fall back to the recovery login `admin` / `admin` and the fault
   "portal.… empty, defaults used" is reported in `/api/system`; the web server also refuses
@@ -67,7 +71,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   with 400. Before, any JSON was accepted (`{}` too) and any file was accepted as the tag
   list. Boot loading stays tolerant. Under the pre-1.0 rule this calls for a MINOR bump.
 - The portal uploads the tag file as the raw request body (`application/json`) instead of
-  `multipart/form-data`; the firmware still accepts multipart.
+  `multipart/form-data`.
+- **Multipart tag uploads are refused** (breaking for `curl -F` scripts): `POST
+  /api/upload-tags` with `multipart/form-data` answers 415 with a hint; send the file as the
+  raw body (`curl --data-binary @tag_config.json -H "Content-Type: application/json" ...`).
+  Size limits are unchanged for raw uploads (ADR 0009).
+- New web replies: 408 when a request body does not arrive in time (about 15 s of silence or
+  60 s in total), 503 JSON (`Retry-After: 5`) when a body buffer cannot be allocated (was a
+  text/html 400), 413 for a body over 1 KB on a route that takes none.
 - The web portal is built into the firmware and served compressed from flash; the LittleFS
   image (`littlefs.bin`, `data/`) holds configuration only, and the portal build output moved
   from `data/index.html` to `portal/build/index.html`. A portal change now ships as a firmware

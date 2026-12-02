@@ -15,3 +15,4 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0006](0006-portal-built-into-firmware.md) | Web portal built into the firmware | Accepted |
 | [0007](0007-fail-safe-boot.md) | Fail-safe boot: recovery path first, field services may fail | Accepted |
 | [0008](0008-configuration-persistence.md) | Configuration persistence: atomic saves, strict save, tolerant load | Accepted |
+| [0009](0009-bounded-request-body-receive.md) | Own bounded receive loop for request bodies, no multipart uploads | Accepted |
