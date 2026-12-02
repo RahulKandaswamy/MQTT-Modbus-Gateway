@@ -167,13 +167,17 @@ save must contain all six sections and a non-empty `wifi.ssid`, `mqtt.broker`,
 | `200 {"status":"ok","rebooting":true}` | saved; applied after the reboot (~1.5 s) | yes |
 | `400 {"status":"error","faults":[...],"faultTotal":n}` | content rejected, with the reasons | no |
 | `409` | another save or upload is in progress, or the upload expired | no |
+| `408` | the request body did not arrive in time (client stalled or too slow) | no |
 | `413` | request too large | no |
+| `415` | multipart upload (send the file as the raw body, see below) | no |
 | `500` | storage failure, with the reason | no |
 | `503` | not enough memory (`Retry-After: 5`), or the device is already rebooting | no |
 
-`/api/upload-tags` takes the file as the raw request body (the portal sends it as
-`application/json`); `multipart/form-data` is still accepted for `curl -F`, but only the raw
-path recovers cleanly when the client disconnects mid-upload (ISS-034). `GET /api/config`
+`/api/upload-tags` takes the file as the raw request body, as the portal sends it:
+`curl --data-binary @tag_config.json -H "Content-Type: application/json" http://<gateway>/api/upload-tags`.
+`multipart/form-data` (`curl -F`) is refused with `415` (ADR 0009). A client that closes the
+connection, stays silent for about 15 s, or takes more than 60 s to send a body is cut off,
+so the web server stays available (ISS-034). `GET /api/config`
 returns the configuration the device is running, in the `system_config.json` layout (values
 that fell back to defaults show the default; it works even when no file exists). Passwords
 are included (ISS-017).

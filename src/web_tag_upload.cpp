@@ -18,12 +18,71 @@ static void fail(web_tag_upload_t* u, web_tag_upload_err_t err, sys_status_t sta
   }
 }
 
-bool web_tag_upload_transport_ok(bool multipart, web_tag_upload_rx_t rx,
-                                 web_tag_upload_err_t recorded) {
-  if (rx == WEB_TAG_UPLOAD_RX_OK || rx == WEB_TAG_UPLOAD_RX_NO_BOUNDARY) return true;
-  if (multipart) return false;  // the callback cannot fail the multipart loop
-  return recorded == WEB_TAG_UPLOAD_ERR_BEGIN || recorded == WEB_TAG_UPLOAD_ERR_WRITE ||
-         recorded == WEB_TAG_UPLOAD_ERR_MULTIPLE;
+static char lower_ascii(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+bool web_tag_upload_is_multipart(const char* contentType) {
+  if (contentType == NULL) return false;
+  while (*contentType == ' ' || *contentType == '\t') contentType++;
+  static const char kPrefix[] = "multipart/";
+  for (size_t i = 0; i < sizeof(kPrefix) - 1; i++) {
+    if (lower_ascii(contentType[i]) != kPrefix[i]) return false;  // also stops at the NUL
+  }
+  return true;
+}
+
+int web_tag_upload_multipart_reply(char* out, size_t outSize) {
+  if (out == NULL || outSize == 0) return 415;
+  static const char kHead[] = "{\"status\":\"error\",\"message\":\"";
+  static const char kTail[] = "\"}";
+  static const char kMsg[] = WEB_TAG_UPLOAD_MSG_MULTIPART;
+  size_t n = 0;
+  bool fits = true;
+  // head + message with '"' and '\' escaped + tail + NUL
+  for (const char* p = kHead; *p != '\0' && fits; p++) {
+    if (n + 1 < outSize) out[n++] = *p; else fits = false;
+  }
+  for (const char* p = kMsg; *p != '\0' && fits; p++) {
+    if (*p == '"' || *p == '\\') {
+      if (n + 2 < outSize) { out[n++] = '\\'; out[n++] = *p; } else fits = false;
+    } else {
+      if (n + 1 < outSize) out[n++] = *p; else fits = false;
+    }
+  }
+  for (const char* p = kTail; *p != '\0' && fits; p++) {
+    if (n + 1 < outSize) out[n++] = *p; else fits = false;
+  }
+  out[fits ? n : 0] = '\0';
+  return 415;
+}
+
+typedef struct {
+  web_tag_upload_t* u;
+  size_t maxChunk;
+} sink_ctx_t;
+
+static bool upload_sink(void* ctx, uint64_t index, const uint8_t* data, size_t len, bool final) {
+  sink_ctx_t* s = (sink_ctx_t*)ctx;
+  return web_tag_upload_chunk(s->u, index, data, len, final, s->maxChunk);
+}
+
+web_recv_result_t web_tag_upload_receive(web_tag_upload_t* u, web_recv_t* r, size_t total,
+                                         uint8_t* buf, size_t bufSize, size_t* received) {
+  if (received != NULL) *received = 0;
+  if (u == NULL || buf == NULL || bufSize == 0) return WEB_RECV_FAIL;
+  sink_ctx_t ctx = {u, bufSize};
+  size_t got = 0;
+  web_recv_result_t res = web_recv_body(r, total, buf, bufSize, upload_sink, &ctx, &got);
+  if (res == WEB_RECV_SINK_ERROR) {
+    // The upload refused a chunk (its error is recorded in u). Read and drop
+    // the rest so the client is still reading when the reply comes.
+    size_t rest = 0;
+    res = web_recv_body(r, total - got, buf, bufSize, NULL, NULL, &rest);
+    got += rest;
+  }
+  if (received != NULL) *received = got;
+  return res;
 }
 
 void web_tag_upload_reset(web_tag_upload_t* u, const web_tag_upload_ops_t* ops) {

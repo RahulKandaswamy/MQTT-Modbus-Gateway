@@ -250,7 +250,7 @@ Portal hygiene. Fixed by ISS-002: toasts use `textContent`, `#error` guards unde
 `/api/system` fetch to the console instead of showing a toast; `src/main.cpp:147` has an
 outdated comment "web_server_init does not check".
 
-### ISS-034 · web · high · open
+### ISS-034 · web · high · fixed (`fix/iss-034-bounded-body-recv`)
 **PsychicHttp 3.1.2 receive loops can block the web server forever.** `httpd_req_recv`
 returning 0 (peer closed) or `HTTPD_SOCK_ERR_TIMEOUT` is not treated as an end in
 `MultipartProcessor.cpp:70-91` (spins forever), and TIMEOUT is retried forever in the raw
@@ -261,6 +261,15 @@ a multipart tag upload keeps the config upload lock. Mitigated by ISS-002: the p
 tags as a raw body, where a peer close ends in discard; a stalled client still blocks.
 Done when: our own bounded receive loop (or a patched/pinned library) treats 0 as closed and
 limits TIMEOUT retries for uploads and request bodies; tested with a fake recv.
+Fixed (ADR 0009): every route reads its body through `web_recv` (0 = closed, 3 consecutive
+5 s timeouts, 60 s overall deadline); no route uses the library loops (not-found included);
+multipart uploads get 415; a 401 with a body closes the connection so httpd does not drain
+it. Verified: host tests (`test_web_recv`, `test_web_body`, `test_web_tag_upload`), firmware
+build, two reviews. **Not verified on hardware**: a script that sends headers with
+`Content-Length: 1000` and 10 bytes, then (a) waits, (b) closes, against `POST /api/config`
+and `POST /api/upload-tags`, with and without credentials; the portal must answer again
+within about 15-20 s (at once for a close), and a tag upload afterwards must work (lock
+released); `curl -F` must show the 415 hint. Leftovers: ISS-039.
 
 ### ISS-035 · network · medium · open
 `src/http_client_service.cpp` tag download (dead code today, see ISS-023) still overwrites
@@ -270,9 +279,10 @@ and the web reboot scheduler (or an equivalent system-level one).
 
 ### ISS-036 · web · low · open
 Web edge cases from the ISS-002 review: a 413 reply followed by closing the socket can be
-lost to a TCP reset while the client is still sending (`src/web_server.cpp`); when
-`PsychicRequest::loadBody` cannot allocate the body, the library answers its own text/html
-400 instead of the documented 503 JSON. From the ISS-029 review: `GET /` always sends gzip
+lost to a TCP reset while the client is still sending (`src/web_server.cpp`; since ISS-034
+also the 408/400 after a failed transfer and the 415 for a multipart request over the size
+limit; draining 256 KB+ only to refuse it would defeat the limit). (The text/html 400 when a
+body cannot be allocated: fixed by ISS-034, now 503 JSON.) From the ISS-029 review: `GET /` always sends gzip
 without checking `Accept-Encoding`; after a 200 save with `rebooting:false` (reboot timer
 could not be armed, almost unreachable) `GET /api/config` still returns the old running
 values until a reboot, so editing again can revert the unsaved-to-RAM fields.
@@ -291,6 +301,15 @@ Leftovers from ISS-030. The recovery login `admin`/`admin` is defined twice:
 `CONFIG_DEFAULT_PORTAL_USERNAME` in a config header) used by both. Also: when `web_server_init`
 substitutes the recovery login it only logs an ERROR; it is not a fault in `/api/system`
 (unreachable today because config never hands over empty credentials).
+
+### ISS-039 · web, system · low · open
+Leftovers from ISS-034. httpd's own request-header parsing (inside the framework, up to
+`CONFIG_HTTPD_MAX_REQ_HDR_LEN` 1024 bytes at up to 5 s per receive) can still be stretched by
+a client trickling header bytes; only a task-watchdog subscription of the httpd task would
+catch it (a task blocked in `recv()` does not starve IDLE; consider in ISS-005).
+`web_server_init` registers its routes on every call: a second call would add duplicate
+endpoints (not done today). `ClosingAuthMiddleware::run` checks the credentials twice on a
+refused request (harmless for basic auth).
 
 ---
 
