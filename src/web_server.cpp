@@ -16,6 +16,8 @@
 #include "web_auth.h"
 #include "web_config_api.h"
 #include "web_tag_upload.h"
+#include "web_recv.h"
+#include "web_body.h"
 
 #define MODULE "WEB_SERVER"
 
@@ -23,14 +25,19 @@
 // reply reaches the client. Runs on a one-shot esp_timer, never in a handler.
 #define WEB_REBOOT_DELAY_MS 1500u
 
-// /api/upload-tags: largest request accepted before reading it. The file
-// limit is enforced by config_tags_upload_write; the slack covers the
-// multipart boundaries and part headers around the file.
-#define WEB_TAG_UPLOAD_MULTIPART_SLACK 2048u
-#define WEB_TAG_UPLOAD_MAX_REQUEST (CONFIG_TAGS_MAX_BYTES + WEB_TAG_UPLOAD_MULTIPART_SLACK)
+// /api/upload-tags: the file is the raw body, so the request limit is the
+// file limit (config_tags_upload_write enforces it again while writing).
+#define WEB_TAG_UPLOAD_MAX_REQUEST CONFIG_TAGS_MAX_BYTES
 
-// POST /api/config: the raw body went in, but strlen() of it differs from
-// Content-Length (connection broke while loading it, or a NUL byte).
+// /api/upload-tags: chunk buffer (heap, PSRAM) between the socket and the
+// temp file; 8 KB keeps the number of flash writes low.
+#define WEB_TAG_UPLOAD_CHUNK_BYTES 8192u
+
+// Scratch buffer (httpd task stack, 8 KB) for reading a body that is dropped.
+#define WEB_DRAIN_SCRATCH_BYTES 128u
+
+// POST /api/config: the body was received completely, but strlen() of it
+// differs from Content-Length (a NUL byte in it).
 #define WEB_CONFIG_MSG_BODY_INCOMPLETE "system_config.json: request body incomplete or contains NUL"
 
 // /api/system: budget for the fields other than "config"/"boot" (14 short
@@ -61,8 +68,23 @@ static bool gServerRunning = false;
 static portal_config_t gConfig;
 static esp_timer_handle_t gRebootTimer = NULL;
 
-// Declare the Authentication Middleware object globally
-static AuthenticationMiddleware basicAuth;
+// Basic auth that closes the connection after a 401 when the request has a
+// body (ISS-034). PsychicHttp 3.1.2's AuthenticationMiddleware::run sends the
+// 401 and returns ESP_OK, so httpd would drain the unread body 32 bytes per
+// recv() with no overall limit: an unauthenticated client announcing a large
+// Content-Length and trickling bytes would hold the httpd task. The 401 reply
+// itself is the library's, unchanged.
+class ClosingAuthMiddleware : public AuthenticationMiddleware {
+ public:
+  esp_err_t run(PsychicRequest* request, PsychicResponse* response,
+                PsychicMiddlewareNext next) override {
+    if (isAllowed(request)) return next();
+    esp_err_t sent = AuthenticationMiddleware::run(request, response, next);  // the 401
+    return web_body_close_after_reply(request->contentLength(), 0) ? ESP_FAIL : sent;
+  }
+};
+
+static ClosingAuthMiddleware basicAuth;
 
 // ------------------------------------------------------------------ reboot
 
@@ -147,35 +169,164 @@ static bool reboot_after_save(sys_status_t rc) {
   return rc == SYS_OK && web_schedule_reboot(WEB_REBOOT_DELAY_MS) == SYS_OK;
 }
 
+// ------------------------------------------------------- request bodies
+//
+// ISS-034: no route lets PsychicHttp 3.1.2 read a body. Its loops
+// (PsychicRequest::loadBody, called by PsychicWebHandler for every route
+// registered with a callback, PsychicUploadHandler, MultipartProcessor)
+// retry a recv() timeout forever and spin when the peer closed, holding the
+// single httpd task until a reboot. Every route here is a handler of our
+// own (BodyRouteHandler, TagUploadHandler, also the not-found handler) that
+// reads the body through the bounded loop in web_recv: peer close ends at
+// once, WEB_RECV_MAX_CONSECUTIVE_TIMEOUTS x WEB_RECV_SOCKET_TIMEOUT_S of
+// silence or WEB_RECV_BODY_DEADLINE_MS overall end the request.
+//
+// Middleware (basic auth) is attached per route with addMiddleware(): the
+// endpoint hands it to the handler, and PsychicHandler::process() runs the
+// chain before handleRequest(), so the body is only read for an
+// authenticated request (as before).
+//
+// After a handler returns ESP_OK, httpd itself reads and drops any unread
+// body (httpd_req_delete, ESP-IDF 4.4: 32-byte recv() calls until the body
+// is consumed, stopping at the first 0 / timeout / error, so one stall ends
+// it but a slow trickle does not). Our handlers therefore never leave a body
+// unread on ESP_OK: they read it (bounded), or reply and return ESP_FAIL,
+// which closes the connection and skips that drain.
+
+static int httpd_recv_adapter(void* ctx, char* buf, size_t len) {
+  int n = httpd_req_recv((httpd_req_t*)ctx, buf, len);
+  if (n == HTTPD_SOCK_ERR_TIMEOUT) return WEB_RECV_IO_TIMEOUT;
+  if (n < 0) return WEB_RECV_IO_FAIL;
+  return n;
+}
+
+static uint32_t recv_clock_ms(void* ctx) {
+  (void)ctx;
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+// Starts the receive budget of one request.
+static void recv_begin(web_recv_t* r, PsychicRequest* request) {
+  web_recv_init(r, httpd_recv_adapter, request->request(), recv_clock_ms, NULL,
+                WEB_RECV_BODY_DEADLINE_MS, WEB_RECV_MAX_CONSECUTIVE_TIMEOUTS);
+}
+
+// Ends a request whose body could not be received: logs, replies if the
+// client is still there (408 / 400 JSON), closes the connection.
+static esp_err_t body_failed(PsychicResponse* response, const char* what, web_recv_result_t res,
+                             size_t got, size_t total) {
+  LOG_WARN(MODULE, "%s: request body not received (%s after %lu of %lu bytes)", what,
+           web_recv_result_name(res), (unsigned long)got, (unsigned long)total);
+  int code = 0;
+  (void)web_body_recv_done(res, gApiJson, sizeof(gApiJson), &code);  // false: res is not OK
+  if (code != 0) send_json(response, code, gApiJson, 0);
+  return ESP_FAIL;  // the rest of the body is unread (or the peer is gone)
+}
+
+// Return value of a handler that replied after reading `got` of `total`
+// body bytes: close (ESP_FAIL) if any are unread, so httpd does not drain
+// them; otherwise the send result.
+static esp_err_t finish_reply(esp_err_t sent, size_t total, size_t got) {
+  return web_body_close_after_reply(total, got) ? ESP_FAIL : sent;
+}
+
+// Refuses a body larger than maxBytes: 413 JSON, then closes the connection
+// instead of reading it.
+static esp_err_t body_too_large(PsychicResponse* response, const char* what, size_t len,
+                                uint32_t maxBytes) {
+  LOG_WARN(MODULE, "%s refused: body of %lu bytes", what, (unsigned long)len);
+  int code = web_config_api_too_large(maxBytes, gApiJson, sizeof(gApiJson));
+  send_json(response, code, gApiJson, 0);
+  return ESP_FAIL;
+}
+
+// Reads and drops the whole body (bounded), then sends the reply. Used for
+// replies that do not need the body (503 rebooting / no memory, 415
+// multipart), so the client is still reading when the reply comes. The
+// caller has checked that the body is within the route's limit.
+static esp_err_t reply_after_drain(PsychicRequest* request, PsychicResponse* response,
+                                   const char* what, int code, const char* body,
+                                   uint32_t retryAfterS) {
+  size_t total = request->contentLength();
+  uint8_t scratch[WEB_DRAIN_SCRATCH_BYTES];
+  web_recv_t r;
+  recv_begin(&r, request);
+  size_t got = 0;
+  web_recv_result_t res = web_recv_body(&r, total, scratch, sizeof(scratch), NULL, NULL, &got);
+  if (!web_body_recv_done(res, NULL, 0, NULL)) return body_failed(response, what, res, got, total);
+  return finish_reply(send_json(response, code, body, retryAfterS), total, got);
+}
+
+// Route callback (modes: web_body.h): body is NULL (len 0) unless the mode is WEB_BODY_KEEP;
+// then it is the complete body, NUL-terminated at body[len].
+typedef esp_err_t (*web_body_route_fn_t)(PsychicRequest* request, PsychicResponse* response,
+                                         const char* body, size_t len);
+
+class BodyRouteHandler : public PsychicHandler {
+ public:
+  BodyRouteHandler(web_body_mode_t mode, size_t maxBytes, const char* what,
+                   web_body_route_fn_t fn)
+      : _mode(mode), _maxBytes(maxBytes), _what(what), _fn(fn) {}
+
+  esp_err_t handleRequest(PsychicRequest* request, PsychicResponse* response) override {
+    size_t len = request->contentLength();
+    switch (web_body_plan(_mode, len, _maxBytes)) {
+      case WEB_BODY_ACT_REPLY_NO_READ:
+        return finish_reply(_fn(request, response, NULL, 0), len, 0);
+      case WEB_BODY_ACT_TOO_LARGE:
+        return body_too_large(response, _what, len,
+                              (uint32_t)(_mode == WEB_BODY_KEEP ? _maxBytes : WEB_BODY_IGNORED_MAX));
+      case WEB_BODY_ACT_READ:
+        break;
+    }
+
+    web_recv_t r;
+    size_t got = 0;
+    if (_mode == WEB_BODY_IGNORE) {
+      uint8_t scratch[WEB_DRAIN_SCRATCH_BYTES];
+      recv_begin(&r, request);
+      web_recv_result_t res = web_recv_body(&r, len, scratch, sizeof(scratch), NULL, NULL, &got);
+      if (!web_body_recv_done(res, NULL, 0, NULL)) return body_failed(response, _what, res, got, len);
+      return finish_reply(_fn(request, response, NULL, 0), len, got);
+    }
+
+    // WEB_BODY_KEEP. Up to 16 KB: malloc takes it from PSRAM (blocks above
+    // CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL), falling back to internal RAM.
+    char* body = (char*)malloc(len + 1);
+    if (body == NULL) {
+      LOG_ERROR(MODULE, "%s: no memory for a body of %lu bytes", _what, (unsigned long)len);
+      uint32_t retryAfterS = 0;
+      int code = web_config_api_reply(WEB_CONFIG_OP_SAVE, SYS_ERR_NO_MEMORY, NULL, false, gApiJson,
+                                      sizeof(gApiJson), &retryAfterS);
+      return reply_after_drain(request, response, _what, code, gApiJson, retryAfterS);
+    }
+    recv_begin(&r, request);
+    web_recv_result_t res = web_recv_body(&r, len, (uint8_t*)body, len + 1, NULL, NULL, &got);
+    if (!web_body_recv_done(res, NULL, 0, NULL)) {
+      free(body);
+      return body_failed(response, _what, res, got, len);
+    }
+    body[len] = '\0';
+    esp_err_t sent = _fn(request, response, body, len);
+    free(body);
+    return finish_reply(sent, len, got);
+  }
+
+ private:
+  web_body_mode_t _mode;
+  size_t _maxBytes;
+  const char* _what;  // label for logs (string literal)
+  web_body_route_fn_t _fn;
+};
+
 // ------------------------------------------------------------- tag upload
 //
-// PsychicHttp 3.1.2 PsychicUploadHandler, as read from its source:
-//  - handleRequest() runs after the middleware (basic auth). It refuses a
-//    request larger than server.maxUploadSize, then calls the upload
-//    callback per chunk and, only if that returned ESP_OK, onRequest();
-//    on any error it sends its own text/html 500/400 and onRequest() is
-//    never called. A socket error is reported only as that ESP_FAIL.
-//  - Multipart: index = offset of the chunk in its file (0 starts a file,
-//    again for every file part), at most FILE_CHUNK_SIZE bytes, final =
-//    true at the closing boundary (possibly with len 0). An empty file part
-//    produces no callback. The callback's return value is ignored. A
-//    malformed body stops the parser silently and still returns ESP_OK
-//    (no final chunk).
-//  - Raw body (any Content-Type that does not contain
-//    "multipart/form-data", PsychicRequest::isMultipart()): index = bytes so
-//    far, final when Content-Length is reached; returning ESP_FAIL from the
-//    callback stops reading. recv() results other than timeout/fail (0 when
-//    the peer closed, other negatives) are passed to the callback unchecked
-//    as len; web_tag_upload_chunk treats them as a broken stream.
-// So this handler overrides handleRequest(): every request ends in exactly
-// one commit or discard (web_tag_upload_finish) and exactly one reply built
-// here, whatever the library reported.
-//
-// Disconnects: only the raw-body path recovers (the upload is discarded and
-// the config lock released at once). The library's multipart loop never
-// ends when recv() returns 0 after the peer closed: httpd hangs in it. The
-// portal therefore sends the file as the raw body (application/json);
-// multipart is still accepted for curl -F users.
+// The file is the raw request body (the portal sends it as
+// application/json). multipart/form-data is answered 415 without reading the
+// body (ISS-034: PsychicHttp's multipart parser cannot end on a closed or
+// stalled connection). Every request that begins an upload ends in exactly
+// one commit or discard (web_tag_upload_finish), so the config upload lock
+// is released at once, also when the client disappears.
 
 static const web_tag_upload_ops_t kTagUploadOps = {
     config_begin_tags_upload, config_tags_upload_write, config_commit_tags_upload,
@@ -187,53 +338,65 @@ static const web_tag_upload_ops_t kTagUploadOps = {
 #error "TagUploadHandler keeps per-request upload state in the handler object; PsychicHttp ENABLE_ASYNC runs requests concurrently"
 #endif
 
-class TagUploadHandler : public PsychicUploadHandler {
+class TagUploadHandler : public PsychicHandler {
  public:
-  TagUploadHandler() {
-    memset(&_upload, 0, sizeof(_upload));
-    onUpload([this](PsychicRequest* request, const String& filename, uint64_t index, uint8_t* data,
-                    size_t len, bool final) -> esp_err_t {
-      (void)request;
-      (void)filename;
-      return web_tag_upload_chunk(&_upload, index, data, len, final, FILE_CHUNK_SIZE) ? ESP_OK
-                                                                                      : ESP_FAIL;
-    });
-  }
+  TagUploadHandler() { memset(&_upload, 0, sizeof(_upload)); }
 
   esp_err_t handleRequest(PsychicRequest* request, PsychicResponse* response) override {
-    esp_err_t sent = ESP_OK;
-    if (refused_while_rebooting(response, "Tag upload", &sent)) {
-      return sent;  // nothing begun; httpd drains the body (the restart is ~1.5 s away)
-    }
     size_t contentLen = request->contentLength();
-    if (contentLen > WEB_TAG_UPLOAD_MAX_REQUEST) {
-      LOG_WARN(MODULE, "Tag upload refused: request of %lu bytes", (unsigned long)contentLen);
-      int code = web_config_api_too_large(CONFIG_TAGS_MAX_BYTES, gApiJson, sizeof(gApiJson));
-      send_json(response, code, gApiJson, 0);
-      return ESP_FAIL;  // close the connection instead of reading the body
+    web_body_action_t act = web_body_plan(WEB_BODY_KEEP, contentLen, WEB_TAG_UPLOAD_MAX_REQUEST);
+    if (web_tag_upload_is_multipart(request->header("Content-Type").c_str())) {
+      LOG_WARN(MODULE, "Tag upload refused: multipart/form-data");
+      int code = web_tag_upload_multipart_reply(gApiJson, sizeof(gApiJson));
+      if (act == WEB_BODY_ACT_READ) {
+        // Within the limit: drain (bounded) so curl reads the 415 and its hint.
+        return reply_after_drain(request, response, "Tag upload", code, gApiJson, 0);
+      }
+      return finish_reply(send_json(response, code, gApiJson, 0), contentLen, 0);  // closes
+    }
+    if (act == WEB_BODY_ACT_TOO_LARGE) {
+      return body_too_large(response, "Tag upload", contentLen, CONFIG_TAGS_MAX_BYTES);
+    }
+    int code = web_config_api_reboot_gate(reboot_pending(), gApiJson, sizeof(gApiJson));
+    if (code != 0) {
+      LOG_WARN(MODULE, "Tag upload refused: reboot pending");
+      return reply_after_drain(request, response, "Tag upload", code, gApiJson, 0);
+    }
+
+    // Up to 8 KB: malloc takes it from PSRAM, falling back to internal RAM.
+    uint8_t* chunk = (uint8_t*)malloc(WEB_TAG_UPLOAD_CHUNK_BYTES);
+    if (chunk == NULL) {
+      LOG_ERROR(MODULE, "Tag upload: no memory for the receive buffer");
+      uint32_t retryAfterS = 0;
+      code = web_config_api_reply(WEB_CONFIG_OP_UPLOAD_BEGIN, SYS_ERR_NO_MEMORY, NULL, false,
+                                  gApiJson, sizeof(gApiJson), &retryAfterS);
+      return reply_after_drain(request, response, "Tag upload", code, gApiJson, retryAfterS);
     }
 
     web_tag_upload_reset(&_upload, &kTagUploadOps);
-    bool multipart = request->isMultipart();
-    esp_err_t err = multipart ? _multipartUploadHandler(request) : _basicUploadHandler(request);
+    web_recv_t r;
+    recv_begin(&r, request);
+    size_t got = 0;
+    web_recv_result_t res =
+        web_tag_upload_receive(&_upload, &r, contentLen, chunk, WEB_TAG_UPLOAD_CHUNK_BYTES, &got);
+    free(chunk);
 
-    web_tag_upload_rx_t rx = (err == ESP_OK)                      ? WEB_TAG_UPLOAD_RX_OK
-                             : (err == ESP_ERR_HTTPD_INVALID_REQ) ? WEB_TAG_UPLOAD_RX_NO_BOUNDARY
-                                                                  : WEB_TAG_UPLOAD_RX_FAIL;
-    bool transportOk = web_tag_upload_transport_ok(multipart, rx, _upload.err);
-
+    bool transportOk = web_body_recv_done(res, NULL, 0, NULL);
     web_config_op_t op = WEB_CONFIG_OP_UPLOAD;
     sys_status_t rc = web_tag_upload_finish(&_upload, transportOk, &gSaveResult, &op);
+    if (!transportOk) {
+      // Discarded (or, after a failed write, committed to report the error:
+      // nothing is saved either way). The lock is released.
+      return body_failed(response, "Tag upload", res, got, contentLen);
+    }
     if (rc != SYS_OK && _upload.ended != WEB_TAG_UPLOAD_END_COMMIT) {
       // Refused before a commit (a commit's outcome is logged by config_service).
       LOG_WARN(MODULE, "Tag upload not saved (%s): %s", web_status_error_name(rc),
                gSaveResult.faultCount > 0 ? gSaveResult.faults[0] : "-");
     }
     bool rebooting = reboot_after_save(rc);
-    sent = send_save_reply(response, op, rc, &gSaveResult, rebooting);
-    // A broken transfer: close the connection. Otherwise httpd drains any
-    // unread rest of the body and keeps the connection.
-    return transportOk ? sent : ESP_FAIL;
+    return finish_reply(send_save_reply(response, op, rc, &gSaveResult, rebooting), contentLen,
+                        got);
   }
 
  private:
@@ -255,8 +418,13 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
   // Created once here; web_schedule_reboot retries if this failed.
   (void)reboot_timer_create();
 
-  // Bodies loaded into memory (POST /api/config) are limited to the largest
-  // system config; the upload route has its own limit.
+  // Socket receive timeout of one recv() (applied by httpd_start in
+  // web_server_start). Set here, not left to the library default, because
+  // the body budget in web_recv.h is counted in these timeouts.
+  server.config.recv_wait_timeout = WEB_RECV_SOCKET_TIMEOUT_S;
+
+  // Not used by our handlers (each route has its own limit, see
+  // BodyRouteHandler); kept as the limit of any library handler.
   server.maxRequestBodySize = CONFIG_SYSTEM_MAX_BYTES;
 
   // Configure the Basic Auth Middleware once at startup. PsychicHttp skips
@@ -282,8 +450,16 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
   } else {
     LOG_ERROR(MODULE, "Built-in portal page is invalid: GET / will answer 500");
   }
-  server.on("/", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
+  //
+  // Every route is a BodyRouteHandler or TagUploadHandler (bounded body
+  // reads, ISS-034), never server.on(uri, method, callback), which would
+  // create a PsychicWebHandler that reads the body with loadBody().
+  server.on("/", HTTP_GET, new BodyRouteHandler(WEB_BODY_IGNORE, 0, "GET /",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
     (void)request;
+    (void)body;
+    (void)len;
     web_portal_reply_t reply;
     web_portal_reply(web_portal_asset(), &reply);
     response->setCode(reply.code);
@@ -294,14 +470,18 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     response->addHeader("Cache-Control", reply.cacheControl);
     response->setContent(reply.body, reply.bodyLen);  // static storage: not copied
     return response->send();
-  })->addMiddleware(&basicAuth);
+  }))->addMiddleware(&basicAuth);
 
   // 2. GET API: the running system configuration (what the device uses,
   // including defaults that replaced bad fields), in the system_config.json
   // schema. Never read from LittleFS: after a format there is no file
   // (ISS-029). Passwords are included as before; masking them is ISS-017.
-  server.on("/api/config", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
+  server.on("/api/config", HTTP_GET, new BodyRouteHandler(WEB_BODY_IGNORE, 0, "GET /api/config",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
     (void)request;
+    (void)body;
+    (void)len;
     uint32_t retryAfterS = 0;
     sys_status_t rc = SYS_OK;
     int code = web_config_api_get_reply(config_get_system(), NULL, gGetJson, sizeof(gGetJson),
@@ -310,17 +490,21 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
       LOG_WARN(MODULE, "GET /api/config: %d (%s)", code, web_status_error_name(rc));
     }
     return send_json(response, code, gGetJson, retryAfterS);
-  })->addMiddleware(&basicAuth);
+  }))->addMiddleware(&basicAuth);
 
   // 3. POST API: save the system configuration. The raw body goes to
   // config_save_system (validated, atomic, with backup); reboot only after a
-  // successful save, from a timer. 503 while a reboot is pending.
-  server.on("/api/config", HTTP_POST, [](PsychicRequest *request, PsychicResponse *response) {
+  // successful save, from a timer. 503 while a reboot is pending. A body
+  // over CONFIG_SYSTEM_MAX_BYTES gets 413 JSON before it is read; 503 JSON
+  // if its buffer cannot be allocated (BodyRouteHandler).
+  server.on("/api/config", HTTP_POST,
+            new BodyRouteHandler(WEB_BODY_KEEP, CONFIG_SYSTEM_MAX_BYTES, "Config save",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
+    (void)request;
     esp_err_t sent = ESP_OK;
-    if (refused_while_rebooting(response, "Config save", &sent)) return sent;
-    const char* body = request->bodyCStr();
-    size_t len = strlen(body);
-    if (len != request->contentLength()) {
+    if (refused_while_rebooting(response, "Config save", &sent)) return sent;  // body was read
+    if (strlen(body) != len) {
       web_config_api_set_fault(&gSaveResult, WEB_CONFIG_MSG_BODY_INCOMPLETE);
       LOG_WARN(MODULE, "Config save refused: %s", WEB_CONFIG_MSG_BODY_INCOMPLETE);
       return send_save_reply(response, WEB_CONFIG_OP_SAVE, SYS_ERR_INVALID_PARAM, &gSaveResult,
@@ -329,28 +513,21 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     sys_status_t rc = config_save_system(body, len, &gSaveResult);  // logs the outcome
     bool rebooting = reboot_after_save(rc);
     return send_save_reply(response, WEB_CONFIG_OP_SAVE, rc, &gSaveResult, rebooting);
-  })->addMiddleware(&basicAuth)
-    ->addMiddleware([](PsychicRequest *request, PsychicResponse *response,
-                       PsychicMiddlewareNext next) -> esp_err_t {
-      // Runs before the body is loaded: 413 with a JSON reply instead of the
-      // library's text/html 400.
-      if (request->contentLength() > CONFIG_SYSTEM_MAX_BYTES) {
-        LOG_WARN(MODULE, "Config save refused: body of %lu bytes",
-                 (unsigned long)request->contentLength());
-        int code = web_config_api_too_large(CONFIG_SYSTEM_MAX_BYTES, gApiJson, sizeof(gApiJson));
-        send_json(response, code, gApiJson, 0);
-        return ESP_FAIL;  // close the connection instead of reading the body
-      }
-      return next();
-    });
+  }))->addMiddleware(&basicAuth);
 
-  // 4. POST API: upload tag_config.json (raw body, as the portal sends it,
-  // or multipart), streamed into the config service's temp file and
-  // committed only when complete. 503 while a reboot is pending.
+  // 4. POST API: upload tag_config.json (the raw body, as the portal sends
+  // it; multipart/form-data gets 415), streamed into the config service's
+  // temp file and committed only when complete. 503 while a reboot is
+  // pending.
   server.on("/api/upload-tags", HTTP_POST, new TagUploadHandler())->addMiddleware(&basicAuth);
 
   // 5. POST API: Reboot (503 if one is already pending)
-  server.on("/api/reboot", HTTP_POST, [](PsychicRequest *request, PsychicResponse *response) {
+  server.on("/api/reboot", HTTP_POST, new BodyRouteHandler(WEB_BODY_IGNORE, 0, "Reboot",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
+    (void)request;
+    (void)body;
+    (void)len;
     esp_err_t sent = ESP_OK;
     if (refused_while_rebooting(response, "Reboot", &sent)) return sent;
     if (web_schedule_reboot(WEB_REBOOT_DELAY_MS) != SYS_OK) {
@@ -358,10 +535,15 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
                        "{\"status\":\"error\",\"message\":\"Reboot could not be scheduled\"}", 0);
     }
     return send_json(response, 200, "{\"status\":\"ok\",\"message\":\"Rebooting...\"}", 0);
-  })->addMiddleware(&basicAuth);
+  }))->addMiddleware(&basicAuth);
 
   // 6. GET API: System Health Dashboard
-  server.on("/api/system", HTTP_GET, [](PsychicRequest *request, PsychicResponse *response) {
+  server.on("/api/system", HTTP_GET, new BodyRouteHandler(WEB_BODY_IGNORE, 0, "GET /api/system",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
+    (void)request;
+    (void)body;
+    (void)len;
     JsonDocument doc;
     // ── System Overview ──
     doc["uptime"] = esp_timer_get_time() / 1000000;
@@ -396,10 +578,10 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     bool bootComplete = system_boot_is_complete();  // read before the status
     web_status_add_boot(root, system_get_boot_status(), bootComplete);
 
-    size_t len = measureJson(doc);
-    if (doc.overflowed() || len >= sizeof(gGetJson) ||
-        serializeJson(doc, gGetJson, sizeof(gGetJson)) != len) {
-      LOG_ERROR(MODULE, "/api/system response too large (%lu bytes)", (unsigned long)len);
+    size_t jsonLen = measureJson(doc);
+    if (doc.overflowed() || jsonLen >= sizeof(gGetJson) ||
+        serializeJson(doc, gGetJson, sizeof(gGetJson)) != jsonLen) {
+      LOG_ERROR(MODULE, "/api/system response too large (%lu bytes)", (unsigned long)jsonLen);
       response->setCode(500);
       response->setContentType("application/json");
       response->setContent("{\"status\":\"error\",\"message\":\"System status too large\"}");
@@ -409,14 +591,22 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     response->setContentType("application/json");
     response->setContent(gGetJson);
     return response->send();
-  })->addMiddleware(&basicAuth);
+  }))->addMiddleware(&basicAuth);
 
-  // 7. Captive Portal Redirect rule
-  server.onNotFound([](PsychicRequest *request, PsychicResponse *response) {
+  // 7. Captive Portal Redirect rule: every unmatched path or method (no
+  // authentication). Not server.onNotFound(), which installs a
+  // PsychicWebHandler (loadBody). The body is never read: a request with one
+  // gets the redirect and the connection is closed.
+  server.defaultEndpoint->setHandler(new BodyRouteHandler(WEB_BODY_REFUSE, 0, "Not found",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
+    (void)request;
+    (void)body;
+    (void)len;
     response->setCode(302);
     response->addHeader("Location", "http://192.168.4.1/");
     return response->send();
-  });
+  }));
 
   return SYS_OK;
 }
