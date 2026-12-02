@@ -1085,17 +1085,29 @@ static const char* sys_new_with(const char* from, const char* to) {
   return buf;
 }
 
-static void assert_required_rejected(const char* from, const char* to, const char* reason) {
+// bootFault: the fault boot records for the same file (NULL = none).
+static void assert_required_rejected_boot(const char* from, const char* to, const char* reason,
+                                          const char* bootFault) {
   char text[1024];
   strcpy(text, sys_new_with(from, to));
   assert_system_rejected(text, reason);
   TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, result.faultTotal, reason);
-  // Boot stays tolerant: the same file loads without a fault.
+  // Boot stays tolerant: the same file loads (its own content is used).
   config_status_t s;
   config_status_reset(&s);
   config_system_t out;
   TEST_ASSERT_EQUAL(SYS_OK, config_parse_system(text, strlen(text), &out, &s));
-  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, s.faultTotal, reason);
+  TEST_ASSERT_EQUAL_MESSAGE(CONFIG_SOURCE_FILE, s.systemSource, reason);
+  if (bootFault == NULL) {
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, s.faultTotal, reason);
+  } else {
+    TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, s.faultTotal, reason);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(bootFault, s.faults[0], reason);
+  }
+}
+
+static void assert_required_rejected(const char* from, const char* to, const char* reason) {
+  assert_required_rejected_boot(from, to, reason, NULL);
 }
 
 void test_save_system_rejects_missing_wifi_ssid(void) {
@@ -1117,16 +1129,69 @@ void test_save_system_rejects_missing_mqtt_port(void) {
 void test_save_system_rejects_missing_portal_username(void) {
   assert_required_rejected("\"username\":\"admin\",", "", "system: missing portal.username");
 }
+// Boot does not keep empty portal credentials (ISS-030): defaults + a fault.
 void test_save_system_rejects_empty_portal_username(void) {
-  assert_required_rejected("\"username\":\"admin\"", "\"username\":\"\"",
-                           "system: portal.username empty");
+  assert_required_rejected_boot("\"username\":\"admin\"", "\"username\":\"\"",
+                                "system: portal.username empty",
+                                "system: portal.username empty, defaults used");
 }
 void test_save_system_rejects_missing_portal_password(void) {
   assert_required_rejected(",\"password\":\"secret\"", "", "system: missing portal.password");
 }
 void test_save_system_rejects_empty_portal_password(void) {
-  assert_required_rejected("\"password\":\"secret\"", "\"password\":\"\"",
-                           "system: portal.password empty");
+  assert_required_rejected_boot("\"password\":\"secret\"", "\"password\":\"\"",
+                                "system: portal.password empty",
+                                "system: portal.password empty, defaults used");
+}
+
+// ISS-030: a stored file with an empty portal password (old file, uploadfs)
+// still boots from the main file, with admin/admin and a field fault; the
+// backup is not used for a field fault.
+void test_boot_system_empty_portal_password_uses_default_credentials(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, sys_new_with("\"password\":\"secret\"", "\"password\":\"\""));
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("new-net", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty, defaults used", st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+}
+
+// Main unusable, backup has an empty portal password: the backup is used,
+// its credentials are reset and its field fault is reported after the
+// "backup used" file fault.
+void test_boot_system_backup_with_empty_portal_password_uses_default_credentials(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, "{\"wifi\":{");
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH,
+              sys_new_with("\"password\":\"secret\"", "\"password\":\"\""));
+  boot_system();
+  TEST_ASSERT_TRUE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("new-net", sys.wifi.ssid);  // backup content used
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: bad JSON (IncompleteInput), backup used",
+                           st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty, defaults used", st.faults[1]);
+}
+
+// Both portal fields empty in the stored file: one credentials fault.
+void test_boot_system_both_portal_fields_empty_one_fault(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH,
+              sys_new_with("\"portal\":{\"username\":\"admin\",\"password\":\"secret\"}",
+                           "\"portal\":{\"username\":\"\",\"password\":\"\"}"));
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal credentials empty, defaults used", st.faults[0]);
 }
 
 /* --------------------------------- exact rejection text, one per format */
@@ -1829,6 +1894,9 @@ int main(int, char**) {
   RUN_TEST(test_save_system_rejects_empty_portal_username);
   RUN_TEST(test_save_system_rejects_missing_portal_password);
   RUN_TEST(test_save_system_rejects_empty_portal_password);
+  RUN_TEST(test_boot_system_empty_portal_password_uses_default_credentials);
+  RUN_TEST(test_boot_system_backup_with_empty_portal_password_uses_default_credentials);
+  RUN_TEST(test_boot_system_both_portal_fields_empty_one_fault);
   RUN_TEST(test_reject_text_system_wrong_type);
   RUN_TEST(test_reject_text_system_wrong_type_string);
   RUN_TEST(test_reject_text_system_wrong_type_bool);

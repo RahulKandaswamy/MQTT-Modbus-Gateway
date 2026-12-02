@@ -222,6 +222,11 @@ static void copy_str(char* dst, size_t cap, const char* src) {
   dst[cap - 1] = '\0';
 }
 
+// Default portal login: the documented recovery login (README). Also used
+// when a file has empty credentials (reset_empty_portal_credentials).
+static const char kDefaultPortalUsername[] = "admin";
+static const char kDefaultPortalPassword[] = "admin";
+
 void config_system_defaults(config_system_t* out) {
   if (out == NULL) return;
   memset(out, 0, sizeof(*out));
@@ -250,8 +255,33 @@ void config_system_defaults(config_system_t* out) {
   out->scanIntervalMs = 10000;
   out->publishIntervalMs = 20000;
 
-  copy_str(out->portalUsername, sizeof(out->portalUsername), "admin");
-  copy_str(out->portalPassword, sizeof(out->portalPassword), "admin");
+  copy_str(out->portalUsername, sizeof(out->portalUsername), kDefaultPortalUsername);
+  copy_str(out->portalPassword, sizeof(out->portalPassword), kDefaultPortalPassword);
+}
+
+// ISS-030: PsychicHttp's AuthenticationMiddleware skips authentication when
+// the username or the password is "", which would open the whole portal. Such
+// a pair is never handed out: BOTH fall back to the defaults (a mixed pair,
+// the user's name with the default password, is a login nobody knows).
+// Only "" counts; whitespace is a weak but working credential.
+// reportFault false on the save path: kSaveRequired already rejected each
+// empty field there, with its own fault.
+static void reset_empty_portal_credentials(config_system_t* out, bool reportFault,
+                                           config_status_t* st) {
+  bool userEmpty = out->portalUsername[0] == '\0';
+  bool passEmpty = out->portalPassword[0] == '\0';
+  if (!userEmpty && !passEmpty) return;
+
+  copy_str(out->portalUsername, sizeof(out->portalUsername), kDefaultPortalUsername);
+  copy_str(out->portalPassword, sizeof(out->portalPassword), kDefaultPortalPassword);
+  if (!reportFault) return;
+  // Field names only, never values.
+  if (userEmpty && passEmpty) {
+    config_status_add_fault(st, "system: portal credentials empty, defaults used");
+  } else {
+    config_status_add_fault(st, "system: %s empty, defaults used",
+                            userEmpty ? "portal.username" : "portal.password");
+  }
 }
 
 // Field readers: a missing (null) field keeps the default silently; a present
@@ -380,6 +410,10 @@ static const save_required_t kSaveRequired[] = {
     {"wifi", "ssid", "wifi.ssid", true},
     {"mqtt", "broker", "mqtt.broker", true},
     {"mqtt", "port", "mqtt.port", false},
+    // The portal entries MUST stay nonEmptyString = true: on the save path
+    // reset_empty_portal_credentials (reportFault = false) replaces "" with
+    // admin/admin without a fault and relies on these entries to reject the
+    // save. Without them an empty credential would be saved as admin/admin.
     {"portal", "username", "portal.username", true},
     {"portal", "password", "portal.password", true},
 };
@@ -474,6 +508,7 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
            sizeof(out->portalUsername), st);
   read_str(portal, "password", "portal.password", out->portalPassword,
            sizeof(out->portalPassword), st);
+  reset_empty_portal_credentials(out, !requireSections, st);
 
   return SYS_OK;
 }

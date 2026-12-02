@@ -189,6 +189,12 @@ void config_system_defaults(config_system_t* out);
  * config_parse_tags. Field-level
  * problems (wrong type, out of range, too long, unknown enum) -> default for
  * that field, one fault each.
+ * Empty portal credentials (ISS-030: they would disable authentication):
+ * if portal.username or portal.password is "", BOTH get the defaults and one
+ * fault "system: portal.username empty, defaults used" /
+ * "system: portal.password empty, defaults used" /
+ * "system: portal credentials empty, defaults used" (both). The result never
+ * holds an empty portal username or password.
  * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* status);
@@ -198,7 +204,9 @@ sys_status_t config_parse_system(const char* text, size_t len,
  * absent from the root object, "system: missing <path>" for each of
  * wifi.ssid, mqtt.broker, mqtt.port, portal.username, portal.password that
  * is absent from a present section, and "system: <path> empty" for an empty
- * wifi.ssid, mqtt.broker, portal.username or portal.password.
+ * wifi.ssid, mqtt.broker, portal.username or portal.password (empty portal
+ * credentials are reset in *out as in config_parse_system, without a second
+ * fault).
  * Running out of memory sets status->noMemory (also in config_parse_system
  * and config_parse_tags). Used to validate content before it is SAVED
  * (a save must be complete); boot-time loading stays tolerant and uses

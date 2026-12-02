@@ -290,6 +290,136 @@ void test_system_empty_object_uses_defaults_without_faults(void) {
   assert_system_defaults();
 }
 
+// ------------------------------------------- system: portal credentials (ISS-030)
+// Empty credentials disable PsychicHttp's authentication, so the parser never
+// hands them out: both fall back to admin/admin (the documented recovery
+// login; a mixed pair would be a login nobody knows) with one fault.
+
+static sys_status_t parse_portal(const char* portalObject) {
+  static char buf[256];
+  snprintf(buf, sizeof(buf), "{\"wifi\":{\"ssid\":\"plant\"},\"portal\":%s}", portalObject);
+  return parse_sys(buf);
+}
+
+static void assert_portal_reset(const char* fault) {
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_STRING("plant", sys.wifi.ssid);  // rest of the file still used
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT8(1, st.faultCount);
+  TEST_ASSERT_EQUAL_STRING(fault, st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+}
+
+void test_system_portal_empty_password_resets_credentials(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"op\",\"password\":\"\"}"));
+  assert_portal_reset("system: portal.password empty, defaults used");
+}
+
+void test_system_portal_empty_username_resets_credentials(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"\",\"password\":\"secret\"}"));
+  assert_portal_reset("system: portal.username empty, defaults used");
+}
+
+void test_system_portal_both_empty_one_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"\",\"password\":\"\"}"));
+  assert_portal_reset("system: portal credentials empty, defaults used");
+}
+
+void test_system_portal_empty_password_only_field_keeps_default_username(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"password\":\"\"}"));
+  assert_portal_reset("system: portal.password empty, defaults used");
+}
+
+void test_system_portal_fault_reaches_hook_without_values(void) {
+  config_set_fault_hook(count_hook);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"opsecret\",\"password\":\"\"}"));
+  TEST_ASSERT_EQUAL(1, hookCalls);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty, defaults used", lastHookMsg);
+  TEST_ASSERT_NULL(strstr(lastHookMsg, "opsecret"));
+}
+
+void test_system_portal_valid_credentials_kept_without_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"op\",\"password\":\"secret\"}"));
+  TEST_ASSERT_EQUAL_STRING("op", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("secret", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_FALSE(config_has_faults(&st));
+}
+
+void test_system_portal_missing_fields_keep_defaults_silently(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{}"));
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+// Only "" disables the library's authentication; whitespace is a (weak) but
+// working credential and is kept as configured.
+void test_system_portal_whitespace_password_is_kept(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"op\",\"password\":\" \"}"));
+  TEST_ASSERT_EQUAL_STRING("op", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING(" ", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+// A wrong type or an over-long value already keeps the default with its own
+// fault; the default is non-empty, so no second (credentials) fault.
+void test_system_portal_wrong_type_password_single_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal("{\"username\":\"op\",\"password\":5}"));
+  TEST_ASSERT_EQUAL_STRING("op", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password wrong type, default used", st.faults[0]);
+}
+
+// Too-long username (default kept, own fault) plus empty password: the pair
+// is reset and each problem is reported once.
+void test_system_portal_too_long_username_and_empty_password_two_faults(void) {
+  char portal[128];
+  char user[CONFIG_PORTAL_USER_LEN + 1];
+  memset(user, 'u', CONFIG_PORTAL_USER_LEN);  // strlen == cap: one too long
+  user[CONFIG_PORTAL_USER_LEN] = '\0';
+  snprintf(portal, sizeof(portal), "{\"username\":\"%s\",\"password\":\"\"}", user);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_portal(portal));
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal.username too long, default used", st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty, defaults used", st.faults[1]);
+}
+
+// Save path: the required-field check already rejects "" with its own fault;
+// the credential reset must not add a second fault for the same field.
+static const char* const kSaveFullEmptyPassword =
+    "{\"wifi\":{\"ssid\":\"plant\"},\"mqtt\":{\"broker\":\"b\",\"port\":1883},"
+    "\"modbus\":{},\"acquisition\":{},\"publisher\":{},"
+    "\"portal\":{\"username\":\"op\",\"password\":\"\"}}";
+
+void test_system_for_save_empty_password_rejected_with_one_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system_for_save(kSaveFullEmptyPassword,
+                                                         strlen(kSaveFullEmptyPassword), &sys,
+                                                         &st));
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty", st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+  // The parsed result never carries empty credentials either.
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+}
+
+void test_system_for_save_both_empty_rejected_per_field(void) {
+  const char* text =
+      "{\"wifi\":{\"ssid\":\"plant\"},\"mqtt\":{\"broker\":\"b\",\"port\":1883},"
+      "\"modbus\":{},\"acquisition\":{},\"publisher\":{},"
+      "\"portal\":{\"username\":\"\",\"password\":\"\"}}";
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_system_for_save(text, strlen(text), &sys, &st));
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: portal.username empty", st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("system: portal.password empty", st.faults[1]);
+}
+
 void test_system_field_wrong_type_defaults_that_field(void) {
   TEST_ASSERT_EQUAL(SYS_OK,
                     parse_sys("{\"mqtt\":{\"port\":\"8883\",\"broker\":\"b\"},"
@@ -1055,6 +1185,18 @@ int main(int, char**) {
   RUN_TEST(test_system_shipped_file_parses_without_faults);
   RUN_TEST(test_system_valid_full_file);
   RUN_TEST(test_system_empty_object_uses_defaults_without_faults);
+  RUN_TEST(test_system_portal_empty_password_resets_credentials);
+  RUN_TEST(test_system_portal_empty_username_resets_credentials);
+  RUN_TEST(test_system_portal_both_empty_one_fault);
+  RUN_TEST(test_system_portal_empty_password_only_field_keeps_default_username);
+  RUN_TEST(test_system_portal_fault_reaches_hook_without_values);
+  RUN_TEST(test_system_portal_valid_credentials_kept_without_fault);
+  RUN_TEST(test_system_portal_missing_fields_keep_defaults_silently);
+  RUN_TEST(test_system_portal_whitespace_password_is_kept);
+  RUN_TEST(test_system_portal_wrong_type_password_single_fault);
+  RUN_TEST(test_system_portal_too_long_username_and_empty_password_two_faults);
+  RUN_TEST(test_system_for_save_empty_password_rejected_with_one_fault);
+  RUN_TEST(test_system_for_save_both_empty_rejected_per_field);
   RUN_TEST(test_system_field_wrong_type_defaults_that_field);
   RUN_TEST(test_system_bool_wrong_type);
   RUN_TEST(test_system_port_zero_out_of_range);
