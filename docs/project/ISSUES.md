@@ -59,7 +59,7 @@ outside 1..247, invalid address/functionCode, empty topic, out-of-range numbers,
 strings. Still open: duplicate `topic`; function code vs `access` (e.g. a write FC on a
 READ_ONLY tag); missing system fields are filled with defaults without a fault, so a
 truncated file or `{}` reports `config.ok=true` (record at least wifi.ssid, mqtt.broker and
-portal credentials as faults); empty portal username/password is accepted (see ISS-030).
+portal credentials as faults). (Empty portal username/password: fixed by ISS-030.)
 Also: control characters (< 0x20) are accepted in config strings such as the SSID and
 passwords (`GET /api/config` escapes them since ISS-029, but rejecting them is cleaner).
 Done when: a host-tested validator rejects/skips each remaining case with a logged reason.
@@ -218,14 +218,20 @@ Verified: host tests (`test_config_mount`, `test_config_json`, `test_web_portal`
 1.14.1 reports flash I/O errors, lfs cache allocation failures and on-disk version mismatches
 as ESP_FAIL too, so after two attempts they lead to a format like real corruption.
 
-### ISS-030 · config, web · high · open
+### ISS-030 · config, web · high · fixed (`fix/iss-030-empty-portal-credentials`)
 **Empty portal credentials disable authentication.** `"portal":{"password":""}` is accepted,
 and PsychicHttp's AuthenticationMiddleware skips auth when username or password is empty:
 the whole portal, including `GET /api/config` with Wi-Fi/MQTT passwords, is open on the
 hotspot. Saves through the portal/API already reject empty credentials (ISS-002); still open:
 a file with empty credentials loaded at boot (old file, `uploadfs`). Done when: empty
 credentials are rejected at boot (default + fault) in config parsing and `web_server_init`
-refuses them.
+never sets up the login with them (owner's decision: it substitutes the recovery login
+`admin`/`admin` and logs an ERROR instead of failing, since web init is a recovery boot step).
+Verified: host tests (`test_config_parse`, `test_config_store` incl. `.bak` and combined
+faults, new `test_web_auth`), firmware build, per-step reviews. **Not verified on hardware**:
+`uploadfs` a `system_config.json` with an empty portal password, then the portal must ask for
+a login, accept `admin`/`admin`, show the fault, and `GET /api/config` without a login must
+return 401. Leftovers: ISS-038.
 
 ### ISS-031 · modbus, acquisition · low · open
 If `modbus init` fails at boot, acquisition still runs and every scan logs 2–3 ERROR lines per
@@ -276,6 +282,15 @@ Portal pages skip falsy values when filling the forms (`if (m.txPin)`, `if (m.ke
 `portal/src/pages/modbus.js:41`, `portal/src/pages/mqtt.js:43`): a valid 0 is not shown, the
 field keeps its HTML default, and that default is saved. Done when: forms test for
 `undefined`/`null` instead of falsiness.
+
+### ISS-038 · config, web · low · open
+Leftovers from ISS-030. The recovery login `admin`/`admin` is defined twice:
+`kDefaultPortalUsername/Password` (file-static, `src/config_parse.cpp`) and
+`WEB_AUTH_RECOVERY_*` (`include/web_auth.h`), tied only by a comment; a changed config default
+(e.g. per-device credentials, Q-007) would drift. Done when: one config-owned definition (e.g.
+`CONFIG_DEFAULT_PORTAL_USERNAME` in a config header) used by both. Also: when `web_server_init`
+substitutes the recovery login it only logs an ERROR; it is not a fault in `/api/system`
+(unreachable today because config never hands over empty credentials).
 
 ---
 

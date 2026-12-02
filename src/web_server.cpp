@@ -13,6 +13,7 @@
 #include "system_boot.h"
 #include "web_status.h"
 #include "web_portal.h"
+#include "web_auth.h"
 #include "web_config_api.h"
 #include "web_tag_upload.h"
 
@@ -242,7 +243,9 @@ class TagUploadHandler : public PsychicUploadHandler {
 // ------------------------------------------------------------------- init
 
 sys_status_t web_server_init(const portal_config_t* cfg) {
-  if (cfg == NULL || cfg->username == NULL || cfg->password == NULL) {
+  // NULL or empty credentials do not fail init (recovery boot step, ADR
+  // 0007): web_auth_select substitutes the recovery login below.
+  if (cfg == NULL) {
     LOG_ERROR(MODULE, "Invalid portal config");
     return SYS_ERR_INVALID_PARAM;
   }
@@ -256,9 +259,17 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
   // system config; the upload route has its own limit.
   server.maxRequestBodySize = CONFIG_SYSTEM_MAX_BYTES;
 
-  // Configure the Basic Auth Middleware once at startup
-  basicAuth.setUsername(gConfig.username);
-  basicAuth.setPassword(gConfig.password);
+  // Configure the Basic Auth Middleware once at startup. PsychicHttp skips
+  // authentication if either credential is "" (ISS-030): never hand it one.
+  // Not an init failure: this is a recovery boot step (ADR 0007), so the
+  // portal stays up behind the recovery login instead.
+  const char* authUser = NULL;
+  const char* authPass = NULL;
+  if (web_auth_select(gConfig.username, gConfig.password, &authUser, &authPass)) {
+    LOG_ERROR(MODULE, "Missing or empty portal username or password: using the recovery login");
+  }
+  basicAuth.setUsername(authUser);  // copied by the middleware (std::string)
+  basicAuth.setPassword(authPass);
   basicAuth.setRealm("Secure Setup Portal");
   basicAuth.setAuthMethod(BASIC_AUTH);
 
