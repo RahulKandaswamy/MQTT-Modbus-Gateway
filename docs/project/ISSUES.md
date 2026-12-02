@@ -152,6 +152,8 @@ is FEAT-001).
 clear text; basic auth over plain HTTP; default portal credentials.
 Done when: passwords are write-only through the API (masked on GET, empty on POST =
 unchanged); first-boot credential change is enforced or credentials are per device (Q-007).
+Note (ADR 0008): saves currently reject an empty password and `GET /api/config` returns the
+running config incl. passwords; masking and "empty = unchanged" must change both together.
 
 ### ISS-018 · web · medium · open
 Portal firmware upload calls `/api/update` (`portal/src/api/ota.js`), which the firmware does

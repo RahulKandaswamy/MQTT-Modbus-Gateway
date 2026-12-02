@@ -13,3 +13,5 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0004](0004-json-config-on-littlefs.md) | Configuration as JSON files on LittleFS | Accepted (pre-existing) |
 | [0005](0005-module-scoped-agents-and-repo-state.md) | Module-scoped agents, project state in the repo | Accepted |
 | [0006](0006-portal-built-into-firmware.md) | Web portal built into the firmware | Accepted |
+| [0007](0007-fail-safe-boot.md) | Fail-safe boot: recovery path first, field services may fail | Accepted |
+| [0008](0008-configuration-persistence.md) | Configuration persistence: atomic saves, strict save, tolerant load | Accepted |
