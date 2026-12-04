@@ -3,6 +3,7 @@
 #include "event_service.h"
 #include "system_events.h"
 #include "mqtt_service.h"
+#include "system_task.h"
 #include <ArduinoJson.h>
 #include <string.h>
 
@@ -21,10 +22,14 @@ typedef struct {
   uint32_t timestamp;
 } alert_msg_t;
 
+#define ALERT_QUEUE_WAIT_MS 500    // queue wait per loop: bounds how long stop() waits
+#define ALERT_STOP_TIMEOUT_MS 2000 // > queue wait + one MQTT enqueue
+
 static QueueHandle_t gAlertQueue = NULL;
-static TaskHandle_t gAlertTaskHandle = NULL;
+static system_task_t gAlertTask;
 static bool gInitialized = false;
-static bool gRunning = false;
+// Written by the controller task, read by the event loop handler.
+static volatile bool gRunning = false;
 
 // Helper to convert severity enum to string
 static const char* severity_to_str(alert_severity_t severity) {
@@ -75,9 +80,9 @@ static void alertTask(void* pvParameters) {
   alert_msg_t alert;
   mqtt_msg_t msg;
 
-  while (true) {
-    // Wait indefinitely for an alert to be queued
-    if (xQueueReceive(gAlertQueue, &alert, portMAX_DELAY) == pdPASS) {
+  while (system_task_should_run(&gAlertTask)) {
+    // Short timeout so a stop request is seen within ALERT_QUEUE_WAIT_MS
+    if (xQueueReceive(gAlertQueue, &alert, pdMS_TO_TICKS(ALERT_QUEUE_WAIT_MS)) == pdPASS) {
       const char* sevStr = severity_to_str(alert.severity);
 
       // 1. Log to local Serial Monitor with appropriate severity colors
@@ -113,11 +118,21 @@ static void alertTask(void* pvParameters) {
       }
     }
   }
+
+  LOG_INFO(MODULE, "Alert task exiting");
+  // Returning ends the task (system_task entry calls system_task_exit).
 }
 
 sys_status_t alert_init(void) {
   if (gInitialized) return SYS_ERR_INVALID_STATE;
   LOG_INFO(MODULE, "Initializing...");
+
+  // INVALID_STATE: already initialised by an earlier alert_init that failed later.
+  sys_status_t st = system_task_init(&gAlertTask);
+  if (st != SYS_OK && st != SYS_ERR_INVALID_STATE) {
+    LOG_ERROR(MODULE, "Failed to init task lifecycle (%d)", (int)st);
+    return st;
+  }
 
   gAlertQueue = xQueueCreate(15, sizeof(alert_msg_t));
   if (gAlertQueue == NULL) {
@@ -139,12 +154,14 @@ sys_status_t alert_init(void) {
 }
 
 sys_status_t alert_start(void) {
-  if (!gInitialized || gRunning) return SYS_ERR_INVALID_STATE;
+  if (!gInitialized) return SYS_ERR_INVALID_STATE;
   LOG_INFO(MODULE, "Starting...");
 
-  if (xTaskCreatePinnedToCore(alertTask, "AlertTask", 4096, NULL, 5, &gAlertTaskHandle, 1) != pdPASS) {
-    LOG_ERROR(MODULE, "Failed to create task");
-    return SYS_ERR_NO_MEMORY;
+  // Refused (INVALID_STATE) while an earlier task is running or still stopping.
+  sys_status_t st = system_task_start(&gAlertTask, alertTask, "AlertTask", 4096, 5, 1, NULL);
+  if (st != SYS_OK) {
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
   }
 
   gRunning = true;
@@ -152,16 +169,24 @@ sys_status_t alert_start(void) {
   return SYS_OK;
 }
 
+// Waits up to ALERT_STOP_TIMEOUT_MS for the task to exit. Stopping a stopped
+// service is a no-op (SYS_OK). SYS_ERR_TIMEOUT: the task is still alive;
+// alert_start() refuses until a later alert_stop() succeeds.
 sys_status_t alert_stop(void) {
-  if (!gRunning) return SYS_ERR_INVALID_STATE;
+  if (!gInitialized) return SYS_ERR_INVALID_STATE;
+  if (system_task_phase(&gAlertTask) == SYSTEM_TASK_PHASE_IDLE) {
+    gRunning = false;
+    return SYS_OK;
+  }
   LOG_INFO(MODULE, "Stopping...");
 
-  if (gAlertTaskHandle != NULL) {
-    vTaskDelete(gAlertTaskHandle);
-    gAlertTaskHandle = NULL;
+  gRunning = false;  // stop queueing new alerts
+  sys_status_t st = system_task_stop(&gAlertTask, ALERT_STOP_TIMEOUT_MS);
+  if (st != SYS_OK) {
+    LOG_ERROR(MODULE, "Stop failed (%d)", (int)st);
+    return st;
   }
-  
-  gRunning = false;
+
   LOG_INFO(MODULE, "Stopped");
   return SYS_OK;
 }
