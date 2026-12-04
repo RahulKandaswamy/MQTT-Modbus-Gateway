@@ -1,13 +1,48 @@
+/**
+ * @file acquisition.cpp
+ * @brief Cyclic Sensor Data Acquisition Engine.
+ *
+ * Spawns a background task that periodically scans the tag registry, dispatches
+ * read commands through the protocol dispatcher, and waits for driver responses
+ * to update the shared Tag Runtime data store.
+ */
 #include "acquisition.h"
 #include "logger.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
+#include "system_task.h"
 
 #define MODULE "ACQUISITION"
 
-static TaskHandle_t gAcqTaskHandle = NULL;
+/* Response queue receive timeout of the task loop. Between two scans the task
+ * waits here, so this is how long a stop request can go unnoticed when no
+ * response arrives (stop() cannot wake a queue receive). */
+#define ACQ_RESPONSE_WAIT_MS 500u
+
+/* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
+ * is full (literal 500 ticks in protocol_dispatcher.cpp; 1 tick = 1 ms on this
+ * target). */
+#define ACQ_DISPATCH_WAIT_MS 500u
+
+/* Bound for acquisition_stop(). The run flag is checked before every tag of a
+ * scan and before every response wait, so after a stop request the task blocks
+ * for at most one of:
+ *  - one protocol_dispatcher_post(): ACQ_DISPATCH_WAIT_MS = 500 ms, or
+ *  - one response wait (ACQ_RESPONSE_WAIT_MS = 500 ms) plus handling that one
+ *    response (tag_runtime lock, held for microseconds by its users).
+ * 500 ms + 4x margin for logging and scheduling on a busy core 1 = 2 s. Not
+ * covered: a log line blocked on a full USB-CDC buffer (ISS-024); stop() then
+ * returns SYS_ERR_TIMEOUT and can be called again. */
+#define ACQ_STOP_TIMEOUT_MS 2000u
+
+static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_DISPATCH_WAIT_MS,
+              "acquisition stop timeout must cover one blocked dispatcher post");
+static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_RESPONSE_WAIT_MS,
+              "acquisition stop timeout must cover one response wait");
+
 static QueueHandle_t gAcqResponseQueue = NULL;
 static acquisition_config_t gConfig;
+static system_task_t gTask;
 
 static uint32_t gAcqScanInterval = 1000;
 static acq_state_t gAcqState = ACQ_STATE_DEINITIALIZED;
@@ -15,7 +50,10 @@ static acq_state_t gAcqState = ACQ_STATE_DEINITIALIZED;
 // Called by Modbus (or other protocols) to deliver the raw result
 sys_status_t acquisition_post_response(const protocol_response_t* response){
   if(response == NULL) return SYS_ERR_INVALID_PARAM;
-  if(gAcqState != ACQ_STATE_RUNNING) return SYS_ERR_INVALID_STATE;
+  // The task's run flag, not gAcqState: gAcqState becomes RUNNING only after the
+  // task was created (its first scan may already be answered) and stays RUNNING
+  // during a stop, when nobody drains the queue. False before init.
+  if(!system_task_should_run(&gTask)) return SYS_ERR_INVALID_STATE;
   if(gAcqResponseQueue == NULL) return SYS_ERR_INVALID_STATE;
 
   // Push to queue immediately (0 wait time) so the protocol callback is never blocked
@@ -27,23 +65,20 @@ sys_status_t acquisition_post_response(const protocol_response_t* response){
 }
 
 /**
- * @file acquisition.cpp
- * @brief Cyclic Sensor Data Acquisition Engine.
- * 
- * Spawns a background task that periodically scans the tag registry, dispatches
- * read commands through the protocol dispatcher, and waits for driver responses
- * to update the shared Tag Runtime data store.
- */
-/**
- * @brief Cyclic execution loop that schedules reads for all active registry tags.
- * 
- * Sweeps the entire tag table, constructs protocol read requests for tags 
+ * @brief Schedules reads for all active registry tags.
+ *
+ * Sweeps the entire tag table, constructs protocol read requests for tags
  * matching the TAG_ACCESS_READ_ONLY or TAG_ACCESS_READ_WRITE masks, and dispatches
  * them to the dispatcher's queue.
+ *
+ * @return false if a stop was requested during the pass (the rest is skipped).
  */
-
-static void acquisition_scan(void){
+static bool acquisition_scan(void){
   for(uint16_t i = 0; i < tag_count(); i++){
+    // Each post can block ACQ_DISPATCH_WAIT_MS when the dispatcher queue is
+    // full, so a pass can take tag_count() x 500 ms: check before every tag.
+    if(!system_task_should_run(&gTask)) return false;
+
     const tag_config_t* tag = tag_get_at(i);
 
     if(tag == NULL) continue;
@@ -59,25 +94,29 @@ static void acquisition_scan(void){
       LOG_ERROR(MODULE, "Failed to dispatch read request for tag %s", tag->name);
     }
   }
+  return true;
 }
 
+// Runs under system_task (ISS-006): tests the task's run flag, never gAcqState,
+// which a quick stop->start sets back to RUNNING.
 static void acquisition_task(void* pvParameters){
   LOG_INFO(MODULE, "Task started");
   uint32_t lastScanTime = 0;
   protocol_response_t response;
 
-  while(gAcqState == ACQ_STATE_RUNNING){
+  while(system_task_should_run(&gTask)){
     uint32_t now = millis();
     // Trigger periodic Modbus scan
     if(now - lastScanTime >= gAcqScanInterval){
-      acquisition_scan();
+      if(!acquisition_scan()) break;
       lastScanTime = now;
     }
 
-    // Wait on the queue for up to 500ms for incoming responses
-    if(xQueueReceive(gAcqResponseQueue, &response, pdMS_TO_TICKS(500)) == pdPASS){
+    // Between scans the task waits for responses here. The wait is short
+    // (ACQ_RESPONSE_WAIT_MS) because stop() cannot wake a queue receive.
+    if(xQueueReceive(gAcqResponseQueue, &response, pdMS_TO_TICKS(ACQ_RESPONSE_WAIT_MS)) == pdPASS){
       tag_runtime_t* runtime_tag = tag_runtime_get(response.tagId);
-      
+
       if(runtime_tag != NULL){
         if(tag_runtime_lock() == SYS_OK){
           if(response.status == SYS_OK){
@@ -85,7 +124,7 @@ static void acquisition_task(void* pvParameters){
             runtime_tag->valid = true;
             runtime_tag->timestamp = millis();
             runtime_tag->changed = true;
-          } 
+          }
           else {
             runtime_tag->valid = false;
             LOG_ERROR(MODULE, "Protocol read error for tag %s", runtime_tag->config->name);
@@ -97,8 +136,7 @@ static void acquisition_task(void* pvParameters){
   }
 
   LOG_INFO(MODULE, "Task stopped");
-  gAcqTaskHandle = NULL;
-  vTaskDelete(NULL);
+  // Returning ends the task (system_task_exit), which releases acquisition_stop().
 }
 
 sys_status_t acquisition_init(const acquisition_config_t* cfg){
@@ -112,11 +150,18 @@ sys_status_t acquisition_init(const acquisition_config_t* cfg){
   }
 
   LOG_INFO(MODULE, "Initializing...");
+
+  // INVALID_STATE = already initialised by an earlier init attempt that failed later on.
+  sys_status_t st = system_task_init(&gTask);
+  if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
   memcpy(&gConfig, cfg, sizeof(acquisition_config_t));
   gAcqScanInterval = gConfig.scanIntervalMs;
 
-
-  gAcqResponseQueue = xQueueCreate(30, sizeof(protocol_response_t));
+  if(gAcqResponseQueue == NULL) gAcqResponseQueue = xQueueCreate(30, sizeof(protocol_response_t));
   if(gAcqResponseQueue == NULL){
     LOG_ERROR(MODULE, "Failed to create response queue");
     return SYS_ERR_NO_MEMORY;
@@ -133,12 +178,24 @@ sys_status_t acquisition_start(void){
     return SYS_ERR_INVALID_STATE;
   }
 
+  // Only with no task alive (phase IDLE) may the queue be reset; start/stop have
+  // one caller at a time, so the phase cannot change before system_task_start().
+  if(system_task_phase(&gTask) != SYSTEM_TASK_PHASE_IDLE){
+    LOG_WARN(MODULE, "Previous task still stopping, start refused");
+    return SYS_ERR_INVALID_STATE;
+  }
+
   LOG_INFO(MODULE, "Starting...");
-  gAcqState = ACQ_STATE_RUNNING;
-  if(xTaskCreatePinnedToCore(acquisition_task, "Acquisition", 4096, NULL, 5, &gAcqTaskHandle, 1) != pdPASS) {
-    LOG_ERROR(MODULE, "Failed to create task");
-    gAcqState = ACQ_STATE_STOPPED;
-    return SYS_ERR_NO_MEMORY;
+  // Drop responses left from before the last stop: the new task would store them
+  // as valid with a fresh timestamp, possibly long after they were read.
+  // No producer posts now (acquisition_post_response refuses while the run flag is false).
+  xQueueReset(gAcqResponseQueue);
+
+  // Refused (INVALID_STATE) while a previous task is still alive or stopping.
+  sys_status_t st = system_task_start(&gTask, acquisition_task, "Acquisition", 4096, 5, 1, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
   }
 
   gAcqState = ACQ_STATE_RUNNING;
@@ -146,13 +203,24 @@ sys_status_t acquisition_start(void){
 }
 
 sys_status_t acquisition_stop(void){
+  if(gAcqState == ACQ_STATE_INITIALIZED || gAcqState == ACQ_STATE_STOPPED){
+    return SYS_OK;  // nothing running: stop is idempotent
+  }
   if(gAcqState != ACQ_STATE_RUNNING){
     LOG_ERROR(MODULE, "Invalid State");
     return SYS_ERR_INVALID_STATE;
   }
 
   LOG_INFO(MODULE, "Stopping...");
+  sys_status_t st = system_task_stop(&gTask, ACQ_STOP_TIMEOUT_MS);
+  if(st != SYS_OK){
+    // State stays RUNNING (task still stopping, start refused): call stop() again.
+    LOG_ERROR(MODULE, "Stop failed (%d), retry stop", (int)st);
+    return st;
+  }
+
   gAcqState = ACQ_STATE_STOPPED;
+  LOG_INFO(MODULE, "Stopped");
   return SYS_OK;
 }
 
