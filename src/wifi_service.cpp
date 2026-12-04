@@ -7,15 +7,46 @@
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 
+#include "system_task.h"
+
 #define MODULE "WIFI"
 
+/* Event queue receive timeout of the task loop: how long a stop request can go
+ * unnoticed while no event arrives (stop() cannot wake a queue receive). A
+ * wake-up message posted by stop() was not used: it can be lost when the event
+ * handler has filled the queue, so the timeout would be needed anyway. */
+#define WIFI_RX_TIMEOUT_MS 1000u
+
+/* event_post() blocks up to this long when the default event loop queue is full
+ * (eventPostTicksPeriod in event_service.cpp). */
+#define WIFI_EVENT_POST_WAIT_MS 500u
+
+/* xTimerStop() block time in the task's cleanup (timer command queue full). */
+#define WIFI_TIMER_CMD_WAIT_MS 100u
+
+#define WIFI_STOP_MARGIN_MS 3000u
+
+/* Bound for wifi_stop(). The task notices a stop within one loop iteration:
+ * WIFI_RX_TIMEOUT_MS + one event (WiFi.begin() returns at once, the connect runs
+ * in the Wi-Fi driver; event_post() up to WIFI_EVENT_POST_WAIT_MS), then cleans
+ * up: event_post(NETWORK_DOWN) + xTimerStop() + WiFi.disconnect(true) (driver
+ * calls, milliseconds). 1 + 0.5 + 0.5 + 0.1 s = 2.1 s; 3 s margin for logging
+ * (USB-CDC) and the driver. stop() returns SYS_ERR_TIMEOUT beyond that and can be
+ * called again. */
+#define WIFI_STOP_TIMEOUT_MS (WIFI_RX_TIMEOUT_MS + 2u * WIFI_EVENT_POST_WAIT_MS + \
+                              WIFI_TIMER_CMD_WAIT_MS + WIFI_STOP_MARGIN_MS)
+
+static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
+              "system_task_stop clamps longer timeouts");
+
+// Internal queue message ids. 170..175 (network range); were 100..105 (logger range).
 typedef enum {
-  WIFI_EVT_START = 100,
-  WIFI_EVT_STA_CONNECTED = 101,
-  WIFI_EVT_GOT_IP = 102,
-  WIFI_EVT_LOST_IP = 103,
-  WIFI_EVT_DISCONNECTED = 104,
-  WIFI_EVT_RETRY_TIMEOUT = 105
+  WIFI_EVT_START = 170,
+  WIFI_EVT_STA_CONNECTED = 171,
+  WIFI_EVT_GOT_IP = 172,
+  WIFI_EVT_LOST_IP = 173,
+  WIFI_EVT_DISCONNECTED = 174,
+  WIFI_EVT_RETRY_TIMEOUT = 175
 } connection_event_t;
 
 typedef struct {
@@ -30,7 +61,7 @@ static const char* apPass = "ChangeMe123";
 static app_wifi_config_t gConfig;
 
 static QueueHandle_t xWifiQueueHandle = NULL;
-static TaskHandle_t xWifiTaskHandle = NULL;
+static system_task_t gTask;
 static TimerHandle_t xStaReconnectTimer = NULL;
 
 static connection_state_t wConnectionState = WIFI_CONNECTION_STATE_IDLE;
@@ -56,6 +87,11 @@ static void wifi_set_connection_state(connection_state_t newState){
 
 
 void vStaReconnectTimerCB(TimerHandle_t pxTimer){
+  // Timer daemon task. A timeout that fires after a stop (the task stops the timer
+  // on exit, but a callback may already be running) is dropped: nobody drains the
+  // queue then. One that slips in during the stop is cleared by wifi_start().
+  if(!system_task_should_run(&gTask)) return;
+
   wifi_msg_t wifi_reconnect_msg = {};
   wifi_reconnect_msg.event = WIFI_EVT_RETRY_TIMEOUT;
 
@@ -80,7 +116,8 @@ bool wifi_is_connected(){
 /**
  * @brief Wi-Fi Connection Finite State Machine (FSM) Task.
  * 
- * Blocks on an event message queue (xWifiQueueHandle). When an event occurs,
+ * Waits on an event message queue (xWifiQueueHandle, WIFI_RX_TIMEOUT_MS at a time so
+ * that wifi_stop() is noticed). When an event occurs,
  * it performs state-specific transition logic:
  * - IDLE: Connects using WiFi.begin() on WIFI_EVT_START.
  * - CONNECTING: Transitions to CONNECTED on STA_CONNECTED. Starts retry timer on disconnect.
@@ -90,14 +127,9 @@ bool wifi_is_connected(){
  *   connection or re-triggering WiFi.begin() and returning to CONNECTING.
  */
 
-void wifiFSTMTask(void *pv){
-  wifi_msg_t rx_wifi_msg_buff;
-  while(true){
-    if(xQueueReceive(xWifiQueueHandle, &rx_wifi_msg_buff, portMAX_DELAY) != pdPASS ){
-      LOG_ERROR(MODULE, "queue message receive fail");
-      continue;
-    }
-    
+// One FSM step for one queued event. Runs on the wifi task only (the only caller
+// of WiFi.begin() and the only writer of the connection state while it runs).
+static void wifi_handle_msg(const wifi_msg_t& rx_wifi_msg_buff){
     switch(wifi_get_connection_state()){ // Thread-safe read
       case(WIFI_CONNECTION_STATE_IDLE):
         if(rx_wifi_msg_buff.event == WIFI_EVT_START){
@@ -212,7 +244,52 @@ void wifiFSTMTask(void *pv){
         break;
       default: LOG_ERROR(MODULE, "Unhandled state");
     }
+}
+
+// Cleanup when the task leaves its loop (stop requested). Done here, not in
+// wifi_stop(): this task is the only one that calls WiFi.begin() and restarts the
+// reconnect timer, so after its last loop iteration nothing can undo the cleanup,
+// and it also happens when wifi_stop() timed out and the task finishes later.
+static void wifi_task_cleanup(void){
+  if(wifi_get_connection_state() == WIFI_CONNECTION_STATE_GOT_IP){
+    // The STA_DISCONNECTED/LOST_IP that WiFi.disconnect() raises is no longer
+    // handled (the event handler drops events while stopping): pair the earlier
+    // NETWORK_UP here so MQTT is stopped like on any other link loss.
+    if(event_post(APP_EVENTS, APP_EVENT_NETWORK_DOWN, NULL, 0) != SYS_OK){
+      LOG_WARN(MODULE, "NETWORK_DOWN post fail");
+    }
   }
+
+  // A callback already in flight is dropped by its run-flag check.
+  if(xTimerStop(xStaReconnectTimer, pdMS_TO_TICKS(WIFI_TIMER_CMD_WAIT_MS)) != pdPASS){
+    LOG_WARN(MODULE, "STA reconnect timer stop fail");
+  }
+
+  // Switches the STA off; the soft-AP (setup portal) stays up. WiFi.begin() on the
+  // next start enables the STA again.
+  if(!WiFi.disconnect(true)){
+    LOG_WARN(MODULE, "STA disconnect fail");
+  }
+
+  wifi_set_connection_state(WIFI_CONNECTION_STATE_IDLE);
+}
+
+// Runs under system_task (ISS-006): tests the task's run flag, never gWifiState,
+// which is RUNNING again after a quick stop->start.
+static void wifiFSTMTask(void *pv){
+  wifi_msg_t rx_wifi_msg_buff;
+  while(system_task_should_run(&gTask)){
+    // Short timeout: wifi_stop() cannot wake a queue receive (WIFI_RX_TIMEOUT_MS).
+    if(xQueueReceive(xWifiQueueHandle, &rx_wifi_msg_buff, pdMS_TO_TICKS(WIFI_RX_TIMEOUT_MS)) != pdPASS){
+      continue;  // no event; re-check the run flag
+    }
+    // A stop requested while blocked: do not act (WiFi.begin) on a late event.
+    if(!system_task_should_run(&gTask)) break;
+    wifi_handle_msg(rx_wifi_msg_buff);
+  }
+
+  wifi_task_cleanup();
+  // Returning ends the task (system_task_exit), which releases wifi_stop().
 }
 
 void wifiEventHandler(WiFiEvent_t event, WiFiEventInfo_t info){
@@ -258,6 +335,12 @@ void wifiEventHandler(WiFiEvent_t event, WiFiEventInfo_t info){
         return;
   }
 
+  // Arduino event task; keeps running after the wifi task has exited. STA events
+  // while stopped (e.g. raised by WiFi.disconnect() in the task's cleanup) are
+  // dropped: nobody drains the queue then. Any that slip in during a stop are
+  // cleared by wifi_start().
+  if(!system_task_should_run(&gTask)) return;
+
   if(xQueueSend(xWifiQueueHandle, &tx_wifi_msg_buff, 0) != pdPASS ){
     LOG_ERROR(MODULE, "message post into queue fail");
     return;
@@ -275,6 +358,15 @@ sys_status_t wifi_init(const app_wifi_config_t* cfg){
   }
 
   LOG_INFO(MODULE ,"Initializing...");
+
+  // Before WiFi.onEvent(): the handlers test the task's run flag (false until start).
+  // INVALID_STATE = already initialised by an earlier init attempt that failed later on.
+  sys_status_t st = system_task_init(&gTask);
+  if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
   memcpy(&gConfig, cfg, sizeof(app_wifi_config_t));
 
   xStaReconnectTimer = xTimerCreate("STA_RECONNECT_TIMER", pdMS_TO_TICKS(gConfig.reconnectTimeoutMs), pdFALSE, NULL, vStaReconnectTimerCB);
@@ -313,44 +405,66 @@ sys_status_t wifi_init(const app_wifi_config_t* cfg){
 
 sys_status_t wifi_start(){
   if(gWifiState != WIFI_STATE_INITIALIZED && gWifiState != WIFI_STATE_STOPPED){
+    LOG_ERROR(MODULE, "Invalid state");
     return SYS_ERR_INVALID_STATE;
   }
-  LOG_INFO(MODULE ,"Starting...");
-  
-  if(xTaskCreatePinnedToCore(wifiFSTMTask, "wifi", 4096, NULL, 5, &xWifiTaskHandle, 1) != pdPASS){
-    LOG_ERROR(MODULE, "Error create app wifi task");
-    return SYS_ERR_NO_MEMORY;
+
+  // Only with no task alive (phase IDLE) may the queue and the connection state be
+  // reset; start/stop have one caller at a time, so the phase cannot change before
+  // system_task_start().
+  if(system_task_phase(&gTask) != SYSTEM_TASK_PHASE_IDLE){
+    LOG_WARN(MODULE, "Previous task still stopping, start refused");
+    return SYS_ERR_INVALID_STATE;
   }
 
+  LOG_INFO(MODULE ,"Starting...");
+  // Drop events from before the last stop (a stale DISCONNECTED or RETRY_TIMEOUT
+  // would be applied to the new session). The handlers post nothing now (run flag
+  // false), so the queue stays empty until the START below.
+  xQueueReset(xWifiQueueHandle);
+  wifi_set_connection_state(WIFI_CONNECTION_STATE_IDLE);
+
+  // START before the task exists: if either step fails nothing is running, the
+  // state stays INITIALIZED/STOPPED and start can be retried (the queue is reset
+  // again then).
   wifi_msg_t wifi_start_msg = {};
   wifi_start_msg.event = WIFI_EVT_START;
-
   if(xQueueSend(xWifiQueueHandle, &wifi_start_msg, 0) != pdPASS ){
     LOG_ERROR(MODULE, "message post into queue fail");
     return SYS_ERR_FAIL;
   }
-  
+
+  // Refused (INVALID_STATE) while a previous task is still alive or stopping.
+  sys_status_t st = system_task_start(&gTask, wifiFSTMTask, "wifi", 4096, 5, 1, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
+  }
+
   gWifiState = WIFI_STATE_RUNNING;
   return SYS_OK;
 }
 
 sys_status_t wifi_stop(void){
+  if(gWifiState == WIFI_STATE_INITIALIZED || gWifiState == WIFI_STATE_STOPPED){
+    return SYS_OK;  // nothing running: stop is idempotent
+  }
   if(gWifiState != WIFI_STATE_RUNNING){
+    LOG_ERROR(MODULE, "Invalid state");
     return SYS_ERR_INVALID_STATE;
   }
 
-  if(xWifiTaskHandle != NULL){
-    vTaskDelete(xWifiTaskHandle);
-    xWifiTaskHandle = NULL;
+  LOG_INFO(MODULE, "Stopping...");
+  // The task disconnects the STA, stops the reconnect timer and sets the
+  // connection state IDLE before it exits (wifi_task_cleanup).
+  sys_status_t st = system_task_stop(&gTask, WIFI_STOP_TIMEOUT_MS);
+  if(st != SYS_OK){
+    // State stays RUNNING (task still stopping, start refused): call stop() again.
+    LOG_ERROR(MODULE, "Stop failed (%d), retry stop", (int)st);
+    return st;
   }
 
-  if(xTimerStop(xStaReconnectTimer, 0) != pdPASS){
-    LOG_ERROR(MODULE ,"STA reconnect stop fail");
-    return SYS_ERR_FAIL;
-  }
-  
-  WiFi.disconnect(true);
-  wifi_set_connection_state(WIFI_CONNECTION_STATE_IDLE);
   gWifiState = WIFI_STATE_STOPPED;
+  LOG_INFO(MODULE, "Stopped");
   return SYS_OK;
 }
