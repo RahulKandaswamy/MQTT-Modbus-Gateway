@@ -77,7 +77,7 @@ and exposed in `/api/system`, repeated boot failures enter a safe mode with port
 Note: the LittleFS format at boot calls `enableCore0WDT()`, which re-adds IDLE0 to the task
 watchdog unconditionally (`src/config_service.cpp`); account for it when configuring the TWDT.
 
-### ISS-006 · mqtt, acquisition, network, system · high · open
+### ISS-006 · mqtt, acquisition, network, system · high · fixed (`fix/iss-006-task-lifecycle`)
 **Task stop/start race in every service.** `*_stop()` only sets a flag and returns. A stop
 followed quickly by start creates a second task while the first still runs:
 duplicate publishes (publisher sleeps up to 20 s), and the old MQTT task calls
@@ -87,6 +87,17 @@ http_client_service, alert_service.
 Done when: `stop()` waits (bounded) for the task to exit, `start()` refuses while a task is
 alive, long sleeps are interruptible (pattern in the `firmware-conventions` skill). Tested
 with a host-level lifecycle test where possible, and checklist test 4 in `hardware-test`.
+Fixed (ADR 0010, 0011): shared helper `system_task` used by mqtt_service, publisher,
+subscriber, acquisition, wifi and alert_service; a supervisor task is the only runtime caller
+of start/stop; MQTT stops with `forceStop()` (bounded) and posts CONNECTED/DISCONNECTED in
+pairs. Verified: host tests (`test_system_task`, `test_system_supervisor`,
+`test_system_boot_table`), firmware build, a review per step. **Not verified on hardware**:
+the on-target stress test (`pio test -e esp32-s3-relay-1ch -f test_system_task_target`),
+checklist tests 3 and 4 (log lines to look for: supervisor "Starting/Stopping <svc>", one
+"[MQTT-CLIENT] Task started" per "Starting mqtt", no duplicate telemetry, a command works after
+the last reconnect), and that portal clients stay connected while the STA is switched off.
+Not converted, both unused at runtime: `http_client_service` (waits for Q-005, ISS-023) and
+`protocol_dispatcher_stop` (`vTaskDelete` of its task); tracked in ISS-041.
 
 ### ISS-007 · modbus · high · open
 **FLOAT32 read ignores word order; BADC/DCBA not decoded.** `on_modbus_data` reads floats
@@ -173,7 +184,7 @@ Setup hotspot SSID `Xpredict_Gateway` and password are the same for every unit
 While STA keeps retrying a missing AP, the soft-AP follows the scan across channels and
 portal clients drop.
 
-### ISS-022 · network · low · open
+### ISS-022 · network · low · fixed (`fix/iss-006-task-lifecycle`)
 Wi-Fi state enum (200..203) overlaps the dispatcher state enum (200..203): ambiguous logs.
 
 ### ISS-023 · network · medium · open
@@ -310,6 +321,34 @@ catch it (a task blocked in `recv()` does not starve IDLE; consider in ISS-005).
 `web_server_init` registers its routes on every call: a second call would add duplicate
 endpoints (not done today). `ClosingAuthMiddleware::run` checks the credentials twice on a
 refused request (harmless for basic auth).
+
+### ISS-040 · mqtt, network, system · medium · open
+**A lost connection event is never corrected.** The supervisor (ADR 0011) learns "network
+up" and "broker connected" only from events. `event_post` gives up after 500 ms when the
+default loop queue is full (`src/event_service.cpp`); the mqtt module flips its "announced"
+flag before posting (`src/mqtt_service.cpp` announce_*), and wifi ignores post results
+(`src/wifi_service.cpp`). A lost MQTT_CONNECTED leaves publisher/subscriber down for the whole
+session; a lost NETWORK_UP leaves MQTT down until the next Wi-Fi flap. Not a regression.
+Done when: mqtt and network expose level + generation getters (connect counter set with
+CONNECTED; GOT_IP counter, state set before posting, GOT_IP always left on DISCONNECTED), and
+the supervisor builds its facts from them each pass (events only wake it); host-tested.
+
+### ISS-041 · network, modbus, mqtt, acquisition · low · open
+Leftovers from ISS-006.
+- `http_client_service` still has its own task (`portMAX_DELAY` receive, flag-only stop,
+  2 s `vTaskDelay` retries); convert to `system_task` when it is wired in (Q-005, ISS-023).
+- `protocol_dispatcher_stop` calls `vTaskDelete` on a task that may hold the Modbus mutex
+  (`src/protocol_dispatcher.cpp`); not called at runtime.
+- Wi-Fi state machine (`src/wifi_service.cpp`): with `autoReconnect=false` a DISCONNECTED in
+  CONNECTING/CONNECTED does nothing and in GOT_IP posts DOWN but stays GOT_IP; a failed
+  `xTimerReset` leaves the state unchanged with no retry; GOT_IP in RETRY_WAIT is dropped and
+  RETRY_TIMEOUT with a live link goes to CONNECTED without NETWORK_UP.
+- MQTT: `forceStop()` hides its result, so the client is stopped twice (1.1 s, one console
+  error line); `mqtt_msg_t` (~650 B) on task stacks; INFO log per publish;
+  `tag_get_at()` not NULL-checked in the subscriber; the 23 s stop budget does not cover a slow
+  TCP connect plus a full CONNACK wait (retryable timeout).
+- Acquisition: the stop-bound comment overstates the margin (two 500 ms waits can add up);
+  first scan waits a full interval after boot; `scanIntervalMs` < 500 ms is not honoured.
 
 ---
 

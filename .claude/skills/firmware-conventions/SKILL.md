@@ -23,7 +23,7 @@ sys_status_t <mod>_stop(void);                        // from RUNNING, returns w
 - State enum `<MOD>_STATE_DEINITIALIZED / INITIALIZED / RUNNING / STOPPED`. Give each module
   its own numeric range (taken: logger 100, wifi conn 150, wifi 160, wifi internal msgs 170,
   dispatcher 200, acquisition 300, events 400, publisher 500, subscriber 600, mqtt 610/620,
-  alert 800, system_task phases 900). Unique values make logs unambiguous.
+  alert 800, system_task phases 900, supervisor 910). Unique values make logs unambiguous.
 - Copy the config struct in `init` (`memcpy`). Pointers inside it (`const char*`) must point
   at memory that lives forever (config_service `strdup`s them).
 - All internal state is `static` in the .cpp. No globals shared across modules; expose getters.
@@ -68,7 +68,8 @@ sys_status_t mod_stop(void) {    // stopping a stopped service is SYS_OK (no-op)
 - `STOP_TIMEOUT_MS` > the longest single loop iteration (queue timeout + one unit of work).
   A task blocked in its own queue receive is not woken by stop(); keep that timeout short.
 - Only the supervisor task calls start/stop at runtime (never event handlers, callbacks,
-  ISRs or the task itself): stop() blocks up to its timeout.
+  ISRs or the task itself): stop() blocks up to its timeout. Event handlers only call
+  `system_supervisor_notify()` (ADR 0011).
 - Never `vTaskDelete(otherTask)` on a task that may hold a mutex, a client, or a file.
 - Long sleeps (`vTaskDelay(publishIntervalMs)`) must be interruptible: use
   `system_task_wait()` with that timeout.

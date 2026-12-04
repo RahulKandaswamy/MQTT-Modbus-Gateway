@@ -38,6 +38,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   closed mid-save, phone out of hotspot range) can no longer freeze the portal and API until
   a reboot; a login refusal (401) with a request body now closes the connection instead of
   waiting for the body (ISS-034).
+- A Wi-Fi or broker flap no longer leaves duplicate service tasks running (duplicate
+  telemetry, or an old MQTT task disconnecting the new session): every service stop now waits,
+  bounded, until its task has exited, and a start is refused while an old task is alive
+  (ISS-006, ADR 0010).
+- Starting and stopping services no longer blocks the system event loop: a supervisor task
+  does it, retries a stop that timed out, and renews MQTT subscriptions after a broker
+  reconnect (ISS-006, ADR 0011).
+- Stopping MQTT can no longer hang forever waiting for a disconnect event; MQTT commands
+  queued before a disconnect are no longer written to actuators after a reconnect (ISS-006).
+- Wi-Fi state values no longer clash with the dispatcher's in logs (ISS-022).
 - An empty portal username or password in `system_config.json` no longer turns off the portal
   login: at boot both fall back to the recovery login `admin` / `admin` and the fault
   "portal.… empty, defaults used" is reported in `/api/system`; the web server also refuses
