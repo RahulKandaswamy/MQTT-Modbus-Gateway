@@ -4,12 +4,32 @@
 #include "tag_runtime.h"
 #include "mqtt_service.h"
 #include "logger.h"
+#include "system_task.h"
 
 #define MODULE "PUBLISHER"
 
+/* Bound for publisher_stop(). The interval sleep is interruptible
+ * (system_task_wait) and the run flag is checked before every tag, so a stop
+ * waits for at most one tag: tag_runtime lock (held for microseconds), one
+ * JSON build, and one mqtt_publish(), which blocks up to
+ * MQTT_PUBLISH_QUEUE_TIMEOUT_MS (500 ms) when the MQTT TX queue is full.
+ * 500 ms + 4x margin for scheduling on a busy core 1. */
+#define PUBLISHER_STOP_TIMEOUT_MS 2000u
+
+static_assert(PUBLISHER_STOP_TIMEOUT_MS >= 2 * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
+              "publisher stop timeout must cover one blocked mqtt_publish()");
+
 static publisher_config_t gConfig;
 static publisher_state_t gState = PUBLISHER_STATE_DEINITIALIZED;
-static TaskHandle_t gTaskHandle = NULL;
+static system_task_t gTask;
+
+/* Interval in ticks without overflow (publishIntervalMs may be up to UINT32_MAX;
+ * pdMS_TO_TICKS multiplies in 32 bits). Capped below portMAX_DELAY. */
+static TickType_t interval_ticks(uint32_t ms){
+  uint64_t ticks = ((uint64_t)ms * (uint64_t)configTICK_RATE_HZ) / 1000u;
+  if(ticks >= (uint64_t)portMAX_DELAY) ticks = (uint64_t)portMAX_DELAY - 1u;
+  return (TickType_t)ticks;
+}
 
 sys_status_t build_message(const tag_runtime_t* tag, mqtt_msg_t* msg){
   if(tag == NULL || msg == NULL){
@@ -74,13 +94,19 @@ sys_status_t build_message(const tag_runtime_t* tag, mqtt_msg_t* msg){
   return SYS_OK;
 }
 
+// Runs under system_task (ISS-006): tests the task's run flag, never gState,
+// which a quick stop->start sets back to RUNNING.
 static void publisherTask(void *pv){
   LOG_INFO(MODULE, "Task started");
   tag_runtime_t localTag;
   mqtt_msg_t msg;
 
-  while (gState == PUBLISHER_STATE_RUNNING){
+  while (system_task_should_run(&gTask)){
     for (uint16_t i = 0; i < tag_count(); i++){
+      // One pass can take up to tag_count() x 500 ms when the MQTT queue is
+      // full: check before every tag so a stop waits for one tag at most.
+      if (!system_task_should_run(&gTask)) break;
+
       tag_runtime_t* runtimeTag = tag_runtime_get_at(i);
       if (runtimeTag == NULL) continue;
       if (runtimeTag->config->topicType != TAG_TOPIC_TYPE_PUBLISH) continue;
@@ -101,16 +127,22 @@ static void publisherTask(void *pv){
         continue;
       }
 
-      if(mqtt_publish(&msg) != SYS_OK){
+      sys_status_t st = mqtt_publish(&msg);
+      if(st == SYS_ERR_INVALID_STATE){
+        // MQTT not running or stopping: the rest of this pass would fail the same way.
+        LOG_WARN(MODULE, "MQTT not accepting messages, pass skipped");
+        break;
+      }
+      if(st != SYS_OK){
         LOG_ERROR(MODULE, "Failed to post mqtt message");
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(gConfig.publishIntervalMs));
+    // Interruptible sleep: publisher_stop() wakes it at once.
+    if (!system_task_wait(&gTask, interval_ticks(gConfig.publishIntervalMs))) break;
   }
 
   LOG_INFO(MODULE, "Task stopped");
-  gTaskHandle = NULL;
-  vTaskDelete(NULL);
+  // Returning ends the task (system_task_exit), which releases publisher_stop().
 }
 
 publisher_state_t publisher_get_state(void){
@@ -128,6 +160,13 @@ sys_status_t publisher_init(const publisher_config_t *cfg){
     return SYS_ERR_INVALID_PARAM;
   }
 
+  // INVALID_STATE = already initialised by an earlier init attempt that failed later on.
+  sys_status_t st = system_task_init(&gTask);
+  if (st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
   memcpy(&gConfig, cfg, sizeof(gConfig));
 
   gState = PUBLISHER_STATE_INITIALIZED;
@@ -142,24 +181,36 @@ sys_status_t publisher_start(void){
   }
 
   LOG_INFO(MODULE, "Starting...");
-  gState = PUBLISHER_STATE_RUNNING;
 
-  if(xTaskCreatePinnedToCore(publisherTask, "publisher", 4096, NULL, 5, &gTaskHandle, 1) != pdPASS){
-    LOG_ERROR(MODULE, "Task creation failed");
-    gState = PUBLISHER_STATE_STOPPED;
-    return SYS_ERR_NO_MEMORY;
+  // Refused (INVALID_STATE) while a previous task is still alive or stopping.
+  sys_status_t st = system_task_start(&gTask, publisherTask, "publisher", 4096, 5, 1, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
   }
 
+  gState = PUBLISHER_STATE_RUNNING;
   return SYS_OK;
 }
 
 sys_status_t publisher_stop(void){
+  if(gState == PUBLISHER_STATE_INITIALIZED || gState == PUBLISHER_STATE_STOPPED){
+    return SYS_OK;  // nothing running: stop is idempotent
+  }
   if(gState != PUBLISHER_STATE_RUNNING){
     LOG_ERROR(MODULE, "Invalid state");
     return SYS_ERR_INVALID_STATE;
   }
 
   LOG_INFO(MODULE, "Stopping...");
+  sys_status_t st = system_task_stop(&gTask, PUBLISHER_STOP_TIMEOUT_MS);
+  if(st != SYS_OK){
+    // State stays RUNNING (task still stopping, start refused): call stop() again.
+    LOG_ERROR(MODULE, "Stop failed (%d), retry stop", (int)st);
+    return st;
+  }
+
   gState = PUBLISHER_STATE_STOPPED;
+  LOG_INFO(MODULE, "Stopped");
   return SYS_OK;
 }

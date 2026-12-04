@@ -3,10 +3,36 @@
 #include "logger.h"
 #include "protocol_dispatcher.h"
 
+#include "system_task.h"
+
 #define MODULE "SUBSCRIBER"
 
+/* Command queue receive timeout of the task loop: how long a stop request can go
+ * unnoticed while no command arrives (stop() cannot wake a queue receive). */
+#define SUBSCRIBER_RX_TIMEOUT_MS 1000u
+
+/* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
+ * is full (literal 500 ticks in protocol_dispatcher.cpp). */
+#define SUBSCRIBER_DISPATCH_WAIT_MS 500u
+
+#define SUBSCRIBER_STOP_MARGIN_MS 2000u
+
+/* Bound for subscriber_stop(). The task notices a stop within the longer of:
+ *  - one command-loop iteration: SUBSCRIBER_RX_TIMEOUT_MS + JSON parse (us) +
+ *    SUBSCRIBER_DISPATCH_WAIT_MS = 1.5 s;
+ *  - one subscribe in the initial loop (the run flag is checked before every
+ *    topic): esp_mqtt_client_subscribe() writes synchronously under the esp-mqtt
+ *    API lock, up to MQTT_NETWORK_TIMEOUT_MS = 10 s.
+ * 10 s + 2 s margin = 12 s. Not covered: a subscribe that first waits for the
+ * esp-mqtt lock behind another network operation (up to 2x the network timeout);
+ * stop() then returns SYS_ERR_TIMEOUT and can be called again. */
+#define SUBSCRIBER_STOP_TIMEOUT_MS (MQTT_NETWORK_TIMEOUT_MS + SUBSCRIBER_STOP_MARGIN_MS)
+
+static_assert(SUBSCRIBER_STOP_TIMEOUT_MS > SUBSCRIBER_RX_TIMEOUT_MS + SUBSCRIBER_DISPATCH_WAIT_MS,
+              "subscriber stop timeout must cover one loop iteration");
+
 static QueueHandle_t gQueue = NULL;
-static TaskHandle_t gTaskHandle = NULL;
+static system_task_t gTask;
 
 static subscriber_state_t gState = SUBSCRIBER_STATE_DEINITIALIZED;
 
@@ -20,24 +46,33 @@ sys_status_t subscriber_post(const mqtt_msg_t *msg){
     return SYS_ERR_INVALID_PARAM;
   }
 
-  if(gState != SUBSCRIBER_STATE_RUNNING){
+  // The task's run flag, not gState: gState becomes RUNNING only after the task
+  // was created and stays RUNNING during a stop, when nobody drains the queue.
+  // False before init (gTask not initialised).
+  if(!system_task_should_run(&gTask)){
     LOG_WARN(MODULE, "Subscriber not running");
     return SYS_ERR_INVALID_STATE;
   }
 
-  if(xQueueSend(gQueue, msg, 500) != pdPASS){
-    LOG_WARN(MODULE, "Failed to post the message");
+  // Called from the MQTT onMessage callback (esp-mqtt task): never block.
+  if(xQueueSend(gQueue, msg, 0) != pdPASS){
+    LOG_WARN(MODULE, "Command queue full, message dropped: %s", msg->topic);
     return SYS_ERR_FAIL;
   }
 
   return SYS_OK;
 }
 
+// Runs under system_task (ISS-006): tests the task's run flag, never gState,
+// which a quick stop->start sets back to RUNNING.
 static void subscriberTask(void *pv){
   mqtt_msg_t msg;
 
   LOG_INFO(MODULE, "Task started");
+  // Each mqtt_subscribe() is synchronous under the esp-mqtt lock (up to the
+  // network timeout, see SUBSCRIBER_STOP_TIMEOUT_MS): check the run flag per topic.
   for(uint16_t i=0; i<tag_count(); i++){
+    if(!system_task_should_run(&gTask)) break;
     const tag_config_t *tag = tag_get_at(i);
     if(tag->topicType == TAG_TOPIC_TYPE_SUBSCRIBE){
       sys_status_t status = mqtt_subscribe(tag->topic, 1);
@@ -45,8 +80,8 @@ static void subscriberTask(void *pv){
     }
   }
 
-  while(gState == SUBSCRIBER_STATE_RUNNING){
-    if(xQueueReceive(gQueue, &msg, pdMS_TO_TICKS(1000)) != pdPASS){
+  while(system_task_should_run(&gTask)){
+    if(xQueueReceive(gQueue, &msg, pdMS_TO_TICKS(SUBSCRIBER_RX_TIMEOUT_MS)) != pdPASS){
       // LOG_ERROR(MODULE, "Failed to receive the message");
       continue;
     }
@@ -117,8 +152,7 @@ static void subscriberTask(void *pv){
   }
 
   LOG_INFO(MODULE, "Task stopped");
-  gTaskHandle = NULL;
-  vTaskDelete(NULL); 
+  // Returning ends the task (system_task_exit), which releases subscriber_stop().
 }
 
 sys_status_t subscriber_init(){
@@ -129,7 +163,14 @@ sys_status_t subscriber_init(){
 
   LOG_INFO(MODULE, "Initializing...");
 
-  gQueue = xQueueCreate(30, sizeof(mqtt_msg_t));
+  // INVALID_STATE = already initialised by an earlier init attempt that failed later on.
+  sys_status_t st = system_task_init(&gTask);
+  if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
+  if(gQueue == NULL) gQueue = xQueueCreate(30, sizeof(mqtt_msg_t));
   if(gQueue == NULL){
     LOG_ERROR(MODULE, "Queue creation failed");
     return SYS_ERR_NO_MEMORY;
@@ -146,26 +187,47 @@ sys_status_t subscriber_start(){
     return SYS_ERR_INVALID_STATE;
   }
 
-  LOG_INFO(MODULE, "Starting...");
-  gState = SUBSCRIBER_STATE_RUNNING;
-
-  // Hardcoded 4096 / 5 instead of STACK_LARGE / PRIORITY_NORMAL if you prefer
-  if(xTaskCreatePinnedToCore(subscriberTask, "subscriber", 4096, NULL, 5, &gTaskHandle, 1) != pdPASS){
-    LOG_ERROR(MODULE, "Failed to create task");
-    gState = SUBSCRIBER_STATE_STOPPED;
-    return SYS_ERR_NO_MEMORY;
+  // Only with no task alive (phase IDLE) may the queue be reset; start/stop have
+  // one caller at a time, so the phase cannot change before system_task_start().
+  if(system_task_phase(&gTask) != SYSTEM_TASK_PHASE_IDLE){
+    LOG_WARN(MODULE, "Previous task still stopping, start refused");
+    return SYS_ERR_INVALID_STATE;
   }
 
+  LOG_INFO(MODULE, "Starting...");
+  // Drop commands queued before the last stop: they must not reach the actuators
+  // after a reconnect, possibly hours later. No producer runs now (subscriber_post
+  // refuses while the run flag is false).
+  xQueueReset(gQueue);
+
+  sys_status_t st = system_task_start(&gTask, subscriberTask, "subscriber", 4096, 5, 1, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
+  }
+
+  gState = SUBSCRIBER_STATE_RUNNING;
   return SYS_OK;
 }
 
 sys_status_t subscriber_stop(){
+  if(gState == SUBSCRIBER_STATE_INITIALIZED || gState == SUBSCRIBER_STATE_STOPPED){
+    return SYS_OK;  // nothing running: stop is idempotent
+  }
   if(gState != SUBSCRIBER_STATE_RUNNING){
     LOG_ERROR(MODULE, "Invalid state");
     return SYS_ERR_INVALID_STATE;
   }
 
   LOG_INFO(MODULE, "Stopping...");
+  sys_status_t st = system_task_stop(&gTask, SUBSCRIBER_STOP_TIMEOUT_MS);
+  if(st != SYS_OK){
+    // State stays RUNNING (task still stopping, start refused): call stop() again.
+    LOG_ERROR(MODULE, "Stop failed (%d), retry stop", (int)st);
+    return st;
+  }
+
   gState = SUBSCRIBER_STATE_STOPPED;
+  LOG_INFO(MODULE, "Stopped");
   return SYS_OK;
 }

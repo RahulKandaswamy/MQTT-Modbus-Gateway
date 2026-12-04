@@ -6,12 +6,57 @@
 #include "logger.h"
 #include "system_events.h"
 #include "event_service.h"
+#include "system_task.h"
 
 #define MODULE "MQTT-CLIENT"
 #define MAX_URI_LENGTH 64
 
+/* TX queue receive timeout of the task loop: how long a stop request can go
+ * unnoticed while the queue is empty (stop() cannot wake a queue receive). */
+#define MQTT_TX_RECEIVE_TIMEOUT_MS 1000u
+
+/* Pause before the second forceStop() in the task cleanup (see stop_client()):
+ * longer than the esp-mqtt read poll (1 s) so its task has seen the broken
+ * connection and left the CONNECTED state. */
+#define MQTT_FORCE_STOP_RETRY_DELAY_MS 1100u
+
+/* DNS lookup inside an esp-mqtt connect is not bounded by the network timeout
+ * (lwIP retries a few seconds per server). Allowance, not measured. */
+#define MQTT_DNS_ALLOWANCE_MS 5000u
+
+#define MQTT_STOP_MARGIN_MS 2000u
+
+/* Bound for mqtt_stop(). The task notices the stop within one loop iteration
+ * (<= MQTT_TX_RECEIVE_TIMEOUT_MS, plus one async publish, which only takes the
+ * esp-mqtt lock) and then runs stop_client(). gClient.forceStop() =
+ * esp_mqtt_client_stop(): it takes the esp-mqtt API lock, which the esp-mqtt task
+ * holds during a connect attempt (DNS + network timeout), sends DISCONNECT if
+ * connected, then waits until the esp-mqtt task has exited: <= 1 s read poll when
+ * connected, <= MQTT_RECONNECT_TIMEOUT_MS / 2 in the reconnect wait.
+ *   A, stop during a connect:  1 s + 5 s DNS + 10 s connect + 5 s reconnect wait = 21 s
+ *   B, DISCONNECT write fails: 1 s + 10 s write + 1.1 s retry delay + 5 s         = 17.1 s
+ * Bound = A + 2 s margin = 23 s (esp-mqtt code of IDF 4.4, not measured;
+ * mqtt_stop() logs the real duration). Normal stops take ~1-3 s. Not covered: a
+ * TLS connect where handshake and CONNACK each use most of the network timeout;
+ * stop() then returns SYS_ERR_TIMEOUT and can be called again. */
+#define MQTT_STOP_TIMEOUT_MS (MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_DNS_ALLOWANCE_MS + \
+                              MQTT_NETWORK_TIMEOUT_MS + MQTT_RECONNECT_TIMEOUT_MS / 2u + \
+                              MQTT_STOP_MARGIN_MS)
+
+static_assert(MQTT_STOP_TIMEOUT_MS > MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_NETWORK_TIMEOUT_MS +
+                                     MQTT_FORCE_STOP_RETRY_DELAY_MS + MQTT_RECONNECT_TIMEOUT_MS / 2u,
+              "mqtt stop timeout must cover the failed-DISCONNECT path (B)");
+static_assert(MQTT_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
+              "system_task_stop clamps longer timeouts");
+
 static QueueHandle_t gTxQueue = NULL;
-static TaskHandle_t gTaskHandle = NULL;
+static system_task_t gTask;
+
+/* true after onConnect posted APP_EVENT_MQTT_CONNECTED and until someone posted
+ * the matching APP_EVENT_MQTT_DISCONNECTED (onDisconnect or the task cleanup).
+ * Written from the esp-mqtt task and from mqttTask: only under gAnnounceMux. */
+static bool gConnectedAnnounced = false;
+static portMUX_TYPE gAnnounceMux = portMUX_INITIALIZER_UNLOCKED;
 
 static mqtt_config_t gConfig;
 static mqtt_state_t gState = MQTT_STATE_DEINITIALIZED;
@@ -61,8 +106,54 @@ static void mqtt_set_connection_state(mqtt_connection_state_t newState){
 //   return gTxQueue;
 // }
 
+// True from system_task_start() until a stop is requested. Not the module state:
+// that becomes RUNNING only after the task was created (callbacks can run in
+// between) and stays RUNNING during a stop, when nobody drains the TX queue any
+// more. False before init (gTask not initialised).
+static bool mqtt_accepting(void){
+  return system_task_should_run(&gTask);
+}
+
+// Post APP_EVENT_MQTT_CONNECTED once per connection (esp-mqtt task).
+static void announce_connected(void){
+  portENTER_CRITICAL(&gAnnounceMux);
+  bool already = gConnectedAnnounced;
+  gConnectedAnnounced = true;
+  portEXIT_CRITICAL(&gAnnounceMux);
+  if(!already) event_post(APP_EVENTS, APP_EVENT_MQTT_CONNECTED, NULL, 0);
+}
+
+// Post APP_EVENT_MQTT_DISCONNECTED if a CONNECTED was announced and not yet
+// matched, so the two always come in pairs (esp-mqtt task or mqttTask).
+static void announce_disconnected(void){
+  portENTER_CRITICAL(&gAnnounceMux);
+  bool announced = gConnectedAnnounced;
+  gConnectedAnnounced = false;
+  portEXIT_CRITICAL(&gAnnounceMux);
+  if(announced) event_post(APP_EVENTS, APP_EVENT_MQTT_DISCONNECTED, NULL, 0);
+}
+
+static sys_status_t mqtt_enqueue(const mqtt_msg_t *msg, TickType_t wait){
+  if(!mqtt_accepting()){
+    LOG_ERROR(MODULE, "Invalid state");
+    return SYS_ERR_INVALID_STATE;
+  }
+
+  if(msg == NULL){
+    LOG_ERROR(MODULE, "Invalid params");
+    return SYS_ERR_INVALID_PARAM;
+  }
+
+  if(xQueueSend(gTxQueue, msg, wait) != pdPASS){
+    if(wait == 0) LOG_WARN(MODULE, "TX queue full, message dropped: %s", msg->topic);
+    else LOG_ERROR(MODULE, "Failed to post message");
+    return SYS_ERR_FAIL;
+  }
+  return SYS_OK;
+}
+
 sys_status_t mqtt_subscribe(const char *topic, uint8_t qos){
-  if(mqtt_get_state() != MQTT_STATE_RUNNING){
+  if(!mqtt_accepting()){
     LOG_ERROR(MODULE, "Invalid state");
     return SYS_ERR_INVALID_STATE;
   }
@@ -83,32 +174,39 @@ sys_status_t mqtt_subscribe(const char *topic, uint8_t qos){
 }
 
 sys_status_t mqtt_publish(const mqtt_msg_t *msg){
-  if(mqtt_get_state() != MQTT_STATE_RUNNING){
-    LOG_ERROR(MODULE, "Invalid state");
-    return SYS_ERR_INVALID_STATE;
-  } 
-
-  if(msg == NULL){
-    LOG_ERROR(MODULE, "Invalid params");
-    return SYS_ERR_INVALID_PARAM;
-  }
-  
-  if(xQueueSend(gTxQueue, msg, 500) != pdPASS){
-    LOG_ERROR(MODULE, "Failed to post message");
-    return SYS_ERR_FAIL;
-  } 
-  return SYS_OK;
+  return mqtt_enqueue(msg, pdMS_TO_TICKS(MQTT_PUBLISH_QUEUE_TIMEOUT_MS));
 }
 
+/* Stop the esp-mqtt client; bounded (see MQTT_STOP_TIMEOUT_MS). Not
+ * gClient.disconnect(): that waits without a bound for a disconnect event, and
+ * after a stop during a connect its stale _connected flag makes it wait forever.
+ * forceStop() = esp_mqtt_client_stop(); it raises no DISCONNECTED event, clears
+ * _connected and esp-mqtt frees its outbox. Rare failure: while CONNECTED,
+ * the DISCONNECT write fails -> ESP_FAIL and the client keeps running. forceStop()
+ * returns no status, so if it was connected, wait until the esp-mqtt task has
+ * seen the broken link (left CONNECTED) and stop again. When the first stop
+ * worked, the second one only logs "Client asked to stop, but was not started"
+ * plus an ESP_ERROR_CHECK line: harmless. */
+static void stop_client(void){
+  bool wasConnected = gClient.connected();
+  gClient.forceStop();
+  if(wasConnected){
+    vTaskDelay(pdMS_TO_TICKS(MQTT_FORCE_STOP_RETRY_DELAY_MS));
+    gClient.forceStop();
+  }
+}
+
+// Runs under system_task (ISS-006): the loop tests the task's run flag, never
+// the module state, which a quick stop->start sets back to RUNNING.
 static void mqttTask(void *pv){
   mqtt_msg_t msg;
   LOG_INFO(MODULE, "Task started");
-  
-  gClient.connect();
+
   mqtt_set_connection_state(MQTT_CONN_CONNECTING);
-  
-  while (mqtt_get_state() == MQTT_STATE_RUNNING){
-    if(xQueueReceive(gTxQueue, &msg, pdMS_TO_TICKS(1000)) != pdPASS) continue;
+  gClient.connect();
+
+  while (system_task_should_run(&gTask)){
+    if(xQueueReceive(gTxQueue, &msg, pdMS_TO_TICKS(MQTT_TX_RECEIVE_TIMEOUT_MS)) != pdPASS) continue;
     
     if(mqtt_get_connection_state() != MQTT_CONN_CONNECTED){
       LOG_WARN(MODULE, "Not connected to the broker, dropping message");
@@ -123,12 +221,17 @@ static void mqttTask(void *pv){
     LOG_INFO(MODULE, "Publishing at QoS %d, packetId: %d, topic: %s, payload: %s", msg.qos, msgId, msg.topic, msg.payload);
   }
 
-  gClient.disconnect();
+  // Cleanup owned by this task. start() refuses until this task has exited, so
+  // this can no longer hit a session opened by a newer task.
+  stop_client();
   mqtt_set_connection_state(MQTT_CONN_DISCONNECTED);
+  // forceStop() raises no DISCONNECTED event: match an announced CONNECTED here so
+  // publisher and subscriber are always stopped after an MQTT stop. The esp-mqtt
+  // task is gone (or stopping), and onConnect announces nothing during a stop.
+  announce_disconnected();
 
-  gTaskHandle = NULL;
-  LOG_INFO(MODULE, "Stopped");
-  vTaskDelete(NULL);
+  LOG_INFO(MODULE, "Task stopped");
+  // Returning ends the task (system_task_exit), which releases mqtt_stop().
 }
 
 sys_status_t mqtt_init(const mqtt_config_t* cfg){
@@ -143,15 +246,34 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   }
 
   LOG_INFO(MODULE, "Initializing...");
+
+  // INVALID_STATE = already initialised by an earlier init attempt that failed later on.
+  sys_status_t st = system_task_init(&gTask);
+  if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
   memcpy(&gConfig, cfg, sizeof(mqtt_config_t));
   snprintf(gURI, sizeof(gURI), "%s://%s:%u", gConfig.secure ? "mqtts" : "mqtt", gConfig.broker, gConfig.port);
   snprintf(gStatusTopic, sizeof(gStatusTopic), "%s/MQTT-YT-300", gConfig.clientId);
 
-  gTxQueue = xQueueCreate(30, sizeof(mqtt_msg_t));
+  if(gTxQueue == NULL) gTxQueue = xQueueCreate(30, sizeof(mqtt_msg_t));
   if(gTxQueue == NULL){
     LOG_ERROR(MODULE, "Failed to create queue");
     return SYS_ERR_NO_MEMORY;
   }
+
+  // Explicit esp-mqtt timeouts (the library has no setters); MQTT_STOP_TIMEOUT_MS
+  // is derived from them. Read by gClient.connect() at every start.
+  esp_mqtt_client_config_t* espCfg = gClient.getMqttConfig();
+#if ESP_IDF_VERSION_MAJOR >= 5
+  espCfg->network.timeout_ms = MQTT_NETWORK_TIMEOUT_MS;
+  espCfg->network.reconnect_timeout_ms = MQTT_RECONNECT_TIMEOUT_MS;
+#else
+  espCfg->network_timeout_ms = MQTT_NETWORK_TIMEOUT_MS;
+  espCfg->reconnect_timeout_ms = MQTT_RECONNECT_TIMEOUT_MS;
+#endif
 
   gClient
   .setServer(gURI)
@@ -163,9 +285,16 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   .setCACert(gConfig.caCert)
   .setWill(gStatusTopic, 1, true, "{\"value\":0}")
   .onConnect([](bool sp){
+    // Runs on the esp-mqtt task. A connect can complete while mqttTask is already
+    // stopping: announce nothing then (the cleanup would not see a DISCONNECTED
+    // event from forceStop(), and publisher/subscriber must not start).
+    if(!mqtt_accepting()){
+      LOG_INFO(MODULE, "Connected while stopping, ignored");
+      return;
+    }
     LOG_INFO(MODULE, "Connected to the broker");
-    event_post(APP_EVENTS, APP_EVENT_MQTT_CONNECTED, NULL, 0);
     mqtt_set_connection_state(MQTT_CONN_CONNECTED);
+    announce_connected();
     mqtt_msg_t statusMsg = {};
 
     strncpy(statusMsg.topic, gStatusTopic, sizeof(statusMsg.topic)-1);
@@ -177,12 +306,12 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
     statusMsg.len = strnlen(statusMsg.payload, sizeof(statusMsg.payload)-1);
     statusMsg.qos = 1;
     statusMsg.retain = true;
-    mqtt_publish(&statusMsg);
+    mqtt_enqueue(&statusMsg, 0);  // callback must not block: drop with a WARN if full
   })
   .onDisconnect([](bool sp){
     LOG_INFO(MODULE, "Disconnected from broker");
-    event_post(APP_EVENTS, APP_EVENT_MQTT_DISCONNECTED, NULL, 0);
-    if(mqtt_get_state() == MQTT_STATE_RUNNING){
+    announce_disconnected();
+    if(mqtt_accepting()){
         LOG_INFO(MODULE, "Auto-reconnecting...");
         mqtt_set_connection_state(MQTT_CONN_CONNECTING);
     } else {
@@ -221,27 +350,48 @@ sys_status_t mqtt_start(void){
     return SYS_ERR_INVALID_STATE;
   }
   
-  LOG_INFO(MODULE, "Starting...");
-
-  xQueueReset(gTxQueue);
-  mqtt_set_state(MQTT_STATE_RUNNING);
-  
-  if(xTaskCreatePinnedToCore(mqttTask, "mqtt_task", 4096, NULL, 5, &gTaskHandle, 1) != pdPASS){
-    LOG_ERROR(MODULE, "Failed to create task");
-    mqtt_set_state(MQTT_STATE_STOPPED);
-    return SYS_ERR_NO_MEMORY;
+  // Only reset the TX queue when no task of ours is alive (phase IDLE): the old
+  // task may otherwise still be receiving from it. start/stop have one caller at a
+  // time, so the phase cannot change between this check and system_task_start().
+  if(system_task_phase(&gTask) != SYSTEM_TASK_PHASE_IDLE){
+    LOG_WARN(MODULE, "Previous task still stopping, start refused");
+    return SYS_ERR_INVALID_STATE;
   }
 
+  LOG_INFO(MODULE, "Starting...");
+  xQueueReset(gTxQueue);
+
+  sys_status_t st = system_task_start(&gTask, mqttTask, "mqtt_task", 4096, 5, 1, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
+  }
+
+  mqtt_set_state(MQTT_STATE_RUNNING);
   return SYS_OK;
 }
 
 sys_status_t mqtt_stop(void){
-  if(mqtt_get_state() != MQTT_STATE_RUNNING){
+  mqtt_state_t current = mqtt_get_state();
+  if(current == MQTT_STATE_INITIALIZED || current == MQTT_STATE_STOPPED){
+    return SYS_OK;  // nothing running: stop is idempotent
+  }
+  if(current != MQTT_STATE_RUNNING){
     LOG_ERROR(MODULE, "invalid state");
     return SYS_ERR_INVALID_STATE;
   }
-  
+
   LOG_INFO(MODULE, "Stopping...");
+  TickType_t t0 = xTaskGetTickCount();
+  sys_status_t st = system_task_stop(&gTask, MQTT_STOP_TIMEOUT_MS);
+  uint32_t elapsedMs = (uint32_t)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS);
+  if(st != SYS_OK){
+    // State stays RUNNING (task still stopping, start refused): call stop() again.
+    LOG_ERROR(MODULE, "Stop failed after %lu ms (%d), retry stop", (unsigned long)elapsedMs, (int)st);
+    return st;
+  }
+
   mqtt_set_state(MQTT_STATE_STOPPED);
+  LOG_INFO(MODULE, "Stopped in %lu ms", (unsigned long)elapsedMs);
   return SYS_OK;
 }
