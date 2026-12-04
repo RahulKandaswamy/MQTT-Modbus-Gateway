@@ -21,9 +21,9 @@ sys_status_t <mod>_stop(void);                        // from RUNNING, returns w
 ```
 
 - State enum `<MOD>_STATE_DEINITIALIZED / INITIALIZED / RUNNING / STOPPED`. Give each module
-  its own numeric range (taken: logger 100, wifi conn 150, dispatcher 200, wifi 200 (clash,
-  fix when touching wifi), acquisition 300, events 400, publisher 500, subscriber 600, mqtt 610/620,
-  alert 800). Unique values make logs unambiguous.
+  its own numeric range (taken: logger 100, wifi conn 150, wifi 160, wifi internal msgs 170,
+  dispatcher 200, acquisition 300, events 400, publisher 500, subscriber 600, mqtt 610/620,
+  alert 800, system_task phases 900). Unique values make logs unambiguous.
 - Copy the config struct in `init` (`memcpy`). Pointers inside it (`const char*`) must point
   at memory that lives forever (config_service `strdup`s them).
 - All internal state is `static` in the .cpp. No globals shared across modules; expose getters.
