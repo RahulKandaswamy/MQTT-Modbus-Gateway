@@ -17,7 +17,7 @@ static const char* const kExpectedSteps[] = {
     "wifi init",        "web server init", "web server start", "wifi start",
     "tag runtime init", "modbus init",     "dispatcher init",  "acquisition init",
     "publisher init",   "subscriber init", "mqtt init",        "dispatcher start",
-    "acquisition start",
+    "acquisition start", "supervisor start",
 };
 static const size_t kExpectedCount = sizeof(kExpectedSteps) / sizeof(kExpectedSteps[0]);
 
@@ -159,6 +159,26 @@ void test_groups(void) {
   }
   TEST_ASSERT_EQUAL(BOOT_GROUP_FIELD, gTable[index_of("dispatcher start")].group);
   TEST_ASSERT_EQUAL(BOOT_GROUP_FIELD, gTable[index_of("acquisition start")].group);
+  TEST_ASSERT_EQUAL(BOOT_GROUP_FIELD, gTable[index_of("supervisor start")].group);
+}
+
+// ------------------------------------------------------------ supervisor (ISS-006)
+
+void test_supervisor_after_supervised_inits_and_before_wifi_start(void) {
+  ASSERT_BEFORE("publisher init", "supervisor start");
+  ASSERT_BEFORE("subscriber init", "supervisor start");
+  ASSERT_BEFORE("mqtt init", "supervisor start");
+  ASSERT_BEFORE("event handler register", "supervisor start");
+  ASSERT_BEFORE("supervisor start", "wifi start");
+}
+
+void test_supervisor_depends_only_on_the_event_handler(void) {
+  TEST_ASSERT_TRUE(depends_on("supervisor start", "event handler register"));
+  int i = index_of("supervisor start");
+  TEST_ASSERT_TRUE(i >= 0);
+  TEST_ASSERT_FALSE(reaches_field(i, 0));  // no FIELD init can skip it
+  // Nothing may depend on the supervisor: its failure must not skip other steps.
+  for (size_t s = 0; s < gCount; s++) TEST_ASSERT_FALSE_MESSAGE(depends_on(gTable[s].name, "supervisor start"), gTable[s].name);
 }
 
 // ------------------------------------------------------------ dependencies
@@ -240,6 +260,24 @@ void test_real_table_every_field_step_failing_still_brings_up_recovery(void) {
   // Start steps whose init failed are skipped, not called.
   TEST_ASSERT_TRUE(gHookSkipped[index_of("dispatcher start")]);
   TEST_ASSERT_TRUE(gHookSkipped[index_of("acquisition start")]);
+  // The supervisor depends on no FIELD step: it is run (and fails here), not skipped.
+  TEST_ASSERT_FALSE(gHookSkipped[index_of("supervisor start")]);
+}
+
+void test_real_table_supervisor_failing_skips_nothing(void) {
+  boot_step_t steps[BOOT_STEP_COUNT];
+  bind(steps, fake_ok, fake_ok);
+  int sup = index_of("supervisor start");
+  TEST_ASSERT_TRUE(sup >= 0);
+  steps[sup].fn = fake_fail;
+
+  TEST_ASSERT_FALSE(system_boot_run(steps, gCount, NULL));
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_TRUE(s->degraded);
+  TEST_ASSERT_FALSE(s->recoveryFailed);
+  TEST_ASSERT_EQUAL(1, s->faultTotal);  // only the supervisor itself, nothing skipped
+  TEST_ASSERT_EQUAL_STRING("supervisor start", s->faults[0].step);
+  TEST_ASSERT_FALSE(s->faults[0].skipped);
 }
 
 int main(int, char**) {
@@ -255,9 +293,12 @@ int main(int, char**) {
   RUN_TEST(test_wifi_init_before_web_server_start);
   RUN_TEST(test_every_field_init_before_wifi_start);
   RUN_TEST(test_groups);
+  RUN_TEST(test_supervisor_after_supervised_inits_and_before_wifi_start);
+  RUN_TEST(test_supervisor_depends_only_on_the_event_handler);
   RUN_TEST(test_start_steps_depend_on_their_inits);
   RUN_TEST(test_no_recovery_step_depends_on_a_field_step);
   RUN_TEST(test_real_table_all_ok_runs_every_step_in_order);
   RUN_TEST(test_real_table_every_field_step_failing_still_brings_up_recovery);
+  RUN_TEST(test_real_table_supervisor_failing_skips_nothing);
   return UNITY_END();
 }

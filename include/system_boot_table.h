@@ -14,10 +14,18 @@
  *  - "wifi init" brings up the setup hotspot (SoftAP); "web server start"
  *    follows, so the portal is reachable before any field service runs.
  *  - "wifi start" (STA connection FSM) comes after every FIELD init, in
- *    particular "mqtt init": APP_EVENT_NETWORK_UP is posted once per
- *    connection and its handler calls mqtt_start(), which fails if MQTT is
- *    not initialised yet. It stays in the RECOVERY group and depends on
- *    nothing in the FIELD group, so no field failure can stop it.
+ *    particular "mqtt init", so the supervisor never sees an uninitialised
+ *    service while the network is already up. (It re-reads every module state
+ *    on each pass, so a late init would still be picked up; only a misleading
+ *    "not initialised" warning would remain.) It stays in the RECOVERY group
+ *    and depends on nothing in the FIELD group, so no field failure can stop it.
+ *  - "supervisor start" (FIELD) comes after the publisher/subscriber/mqtt
+ *    inits and before "wifi start". The supervisor task is the only runtime
+ *    caller of their start/stop (ADR 0010). It reads facts that the event
+ *    handler records from "event handler register" on (level-triggered), so
+ *    no NETWORK_UP can be missed whatever the order; running it first only
+ *    avoids a tick of delay and "not initialised" reports during boot. Its
+ *    failure leaves MQTT down but never touches the hotspot or portal.
  */
 
 #include <stddef.h>
@@ -44,6 +52,7 @@ typedef enum {
   BOOT_STEP_PUBLISHER_INIT,
   BOOT_STEP_SUBSCRIBER_INIT,
   BOOT_STEP_MQTT_INIT,
+  BOOT_STEP_SUPERVISOR_START,
   BOOT_STEP_WIFI_START,
   BOOT_STEP_DISPATCHER_START,
   BOOT_STEP_ACQUISITION_START,

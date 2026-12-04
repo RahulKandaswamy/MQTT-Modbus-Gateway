@@ -22,6 +22,9 @@ static const boot_step_desc_t kBootTable[] = {
   {BOOT_STEP_SUBSCRIBER_INIT,   "subscriber init",        BOOT_GROUP_FIELD,    {NULL, NULL}},
   {BOOT_STEP_MQTT_INIT,         "mqtt init",              BOOT_GROUP_FIELD,    {NULL, NULL}},
 
+  // Supervisor: the only runtime caller of mqtt/publisher/subscriber start/stop.
+  {BOOT_STEP_SUPERVISOR_START,  "supervisor start",       BOOT_GROUP_FIELD,    {"event handler register", NULL}},
+
   // STA connection after mqtt init, so NETWORK_UP finds MQTT initialised.
   {BOOT_STEP_WIFI_START,        "wifi start",             BOOT_GROUP_RECOVERY, {"wifi init", NULL}},
 

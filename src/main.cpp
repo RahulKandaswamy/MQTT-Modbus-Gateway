@@ -9,13 +9,14 @@
  *    portal, then "wifi start" (STA) after all FIELD inits. A FIELD failure
  *    never stops a RECOVERY step.
  *  - FIELD group: tag runtime, Modbus, dispatcher, acquisition, publisher,
- *    subscriber, MQTT. Failures are recorded and logged, never fatal; a start
- *    step is skipped if the init it depends on failed.
+ *    subscriber, MQTT, then the supervisor. Failures are recorded and logged,
+ *    never fatal; a start step is skipped if the init it depends on failed.
  * Faults are readable via system_get_boot_status() (system_boot.h);
  * system_boot_is_complete() turns true once the list is final.
  *
- * After boot, app_event_handler starts/stops MQTT and the publisher/subscriber
- * on network and broker state changes.
+ * After boot, the supervisor task (system_supervisor.h, ADR 0010) is the only
+ * caller of MQTT/publisher/subscriber start/stop; app_event_handler only
+ * forwards network and broker state changes to it.
  */
 #include <Arduino.h>
 #include <stdarg.h>
@@ -38,6 +39,7 @@
 #include "system_service.h"
 #include "system_boot.h"
 #include "system_boot_table.h"
+#include "system_supervisor.h"
 
 #define MODULE "APP"
 
@@ -67,49 +69,22 @@ static void boot_log(log_level_t level, const char* fmt, ...){
 }
 
 /**
- * @brief Event handler coordinating network and MQTT state changes.
+ * @brief Forwards application events; starts and stops nothing itself.
  *
- * Runs on the default event loop task: must not block. The start/stop calls
- * below return quickly (they only change state / create a task). A service
- * that failed to initialise at boot answers SYS_ERR_INVALID_STATE; that is
- * logged and otherwise ignored.
+ * Runs on the default event loop task (small stack, shared with Wi-Fi and
+ * every other event): must not block. Network and broker changes go to
+ * system_supervisor_notify(), which only records the latest state under a
+ * spinlock and wakes the supervisor task (no logging, no waiting, works before
+ * the supervisor is started). The supervisor logs the changes and does the
+ * blocking start/stop calls (ADR 0010). Modbus link changes are log-only.
  */
 static void app_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data){
-  sys_status_t status;
-
   switch(id){
     case APP_EVENT_NETWORK_UP:
-      LOG_INFO(MODULE, "Network Up, starting mqtt");
-      status = mqtt_start();
-      if(status != SYS_OK) LOG_WARN(MODULE, "MQTT not started (%d)", (int)status);
-      break;
-
     case APP_EVENT_NETWORK_DOWN:
-      LOG_INFO(MODULE, "Network Down, stopping mqtt");
-      if(mqtt_get_state() == MQTT_STATE_RUNNING){
-        status = mqtt_stop();
-        if(status != SYS_OK) LOG_WARN(MODULE, "MQTT stop failed (%d)", (int)status);
-      }
-      break;
-
     case APP_EVENT_MQTT_CONNECTED:
-      LOG_INFO(MODULE, "Connected to mqtt broker, starting publisher and subscriber");
-      status = publisher_start();
-      if(status != SYS_OK) LOG_WARN(MODULE, "Publisher not started (%d)", (int)status);
-      status = subscriber_start();
-      if(status != SYS_OK) LOG_WARN(MODULE, "Subscriber not started (%d)", (int)status);
-      break;
-
     case APP_EVENT_MQTT_DISCONNECTED:
-      LOG_WARN(MODULE, "Disconnected from mqtt broker, stopping publisher and subscriber");
-      if(publisher_get_state() == PUBLISHER_STATE_RUNNING){
-        status = publisher_stop();
-        if(status != SYS_OK) LOG_WARN(MODULE, "Publisher stop failed (%d)", (int)status);
-      }
-      if(subscriber_get_state() == SUBSCRIBER_STATE_RUNNING){
-        status = subscriber_stop();
-        if(status != SYS_OK) LOG_WARN(MODULE, "Subscriber stop failed (%d)", (int)status);
-      }
+      system_supervisor_notify(id);
       break;
 
     case APP_EVENT_MODBUS_NETWORK_UP:
@@ -160,6 +135,7 @@ static sys_status_t step_subscriber_init(void){ return subscriber_init(); }
 static sys_status_t step_mqtt_init(void){ return mqtt_init(config_get_mqtt()); }
 static sys_status_t step_dispatcher_start(void){ return protocol_dispatcher_start(); }
 static sys_status_t step_acquisition_start(void){ return acquisition_start(); }
+static sys_status_t step_supervisor_start(void){ return system_supervisor_start(); }
 // static sys_status_t step_alert_init(void){ return alert_init(); }
 // static sys_status_t step_alert_start(void){ return alert_start(); }
 
@@ -184,6 +160,7 @@ static boot_step_fn_t boot_step_fn(boot_step_id_t id){
     case BOOT_STEP_PUBLISHER_INIT:    return step_publisher_init;
     case BOOT_STEP_SUBSCRIBER_INIT:   return step_subscriber_init;
     case BOOT_STEP_MQTT_INIT:         return step_mqtt_init;
+    case BOOT_STEP_SUPERVISOR_START:  return step_supervisor_start;
     case BOOT_STEP_WIFI_START:        return step_wifi_start;
     case BOOT_STEP_DISPATCHER_START:  return step_dispatcher_start;
     case BOOT_STEP_ACQUISITION_START: return step_acquisition_start;
