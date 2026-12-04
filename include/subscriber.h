@@ -17,6 +17,9 @@ typedef enum{
 sys_status_t subscriber_init();
 sys_status_t subscriber_start(void);
 sys_status_t subscriber_stop(void);
+/* Queue a received command for the subscriber task. Never blocks (called from
+ * the MQTT onMessage callback): SYS_ERR_FAIL when the queue is full,
+ * SYS_ERR_INVALID_STATE when the task is not running or is stopping. */
 sys_status_t subscriber_post(const mqtt_msg_t *msg);
 
 subscriber_state_t subscriber_get_state(void);

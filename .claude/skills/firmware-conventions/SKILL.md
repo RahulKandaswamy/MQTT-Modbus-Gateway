@@ -21,9 +21,9 @@ sys_status_t <mod>_stop(void);                        // from RUNNING, returns w
 ```
 
 - State enum `<MOD>_STATE_DEINITIALIZED / INITIALIZED / RUNNING / STOPPED`. Give each module
-  its own numeric range (taken: logger 100, wifi conn 150, dispatcher 200, wifi 200 (clash,
-  fix when touching wifi), acquisition 300, events 400, publisher 500, subscriber 600, mqtt 610/620,
-  alert 800). Unique values make logs unambiguous.
+  its own numeric range (taken: logger 100, wifi conn 150, wifi 160, wifi internal msgs 170,
+  dispatcher 200, acquisition 300, events 400, publisher 500, subscriber 600, mqtt 610/620,
+  alert 800, system_task phases 900, supervisor 910). Unique values make logs unambiguous.
 - Copy the config struct in `init` (`memcpy`). Pointers inside it (`const char*`) must point
   at memory that lives forever (config_service `strdup`s them).
 - All internal state is `static` in the .cpp. No globals shared across modules; expose getters.
@@ -37,36 +37,42 @@ an old task is still alive. Setting a flag and returning lets a quick stop→sta
 tasks that share one client/queue (duplicate publishes, the old task disconnecting the new
 MQTT session).
 
-Pattern to use:
+Every service task uses the shared helper `include/system_task.h` (ADR 0010); do not
+hand-roll handles, run flags or exit semaphores:
 
 ```c
-static TaskHandle_t gTask = NULL;
-static SemaphoreHandle_t gExited;        // binary semaphore, created in init
-static volatile bool gRun = false;
+static system_task_t gTask;                 // system_task_init(&gTask) once, in mod_init
 
 static void task(void*) {
-  while (gRun) {
-    // block on a queue / notification with a SHORT timeout (<= 1000 ms) so gRun is seen
+  while (system_task_should_run(&gTask)) {  // NOT the module state: it is RUNNING again
+                                            // after a quick stop->start
+    // block on a queue with a SHORT timeout (<= 1000 ms), or sleep with:
+    if (!system_task_wait(&gTask, pdMS_TO_TICKS(intervalMs))) break;  // interruptible
   }
-  // cleanup owned by the task itself
-  gTask = NULL;
-  xSemaphoreGive(gExited);
-  vTaskDelete(NULL);
+  // cleanup owned by the task itself (e.g. client disconnect), then just return
 }
 
-sys_status_t mod_stop(void) {
-  if (state != RUNNING) return SYS_ERR_INVALID_STATE;
-  gRun = false;
-  xTaskNotifyGive(gTask);                                   // wake it if blocked
-  if (xSemaphoreTake(gExited, pdMS_TO_TICKS(STOP_TIMEOUT_MS)) != pdTRUE) return SYS_ERR_TIMEOUT;
-  state = STOPPED;
-  return SYS_OK;
+sys_status_t mod_start(void) {   // from INITIALIZED or STOPPED
+  sys_status_t st = system_task_start(&gTask, task, "mod", 4096, 5, 1, NULL);
+  if (st == SYS_OK) state = RUNNING;           // INVALID_STATE while an old task lives
+  return st;
+}
+
+sys_status_t mod_stop(void) {    // stopping a stopped service is SYS_OK (no-op)
+  sys_status_t st = system_task_stop(&gTask, STOP_TIMEOUT_MS);
+  if (st == SYS_OK) state = STOPPED;           // on SYS_ERR_TIMEOUT keep a state from
+  return st;                                   // which stop() can be called again
 }
 ```
 
+- `STOP_TIMEOUT_MS` > the longest single loop iteration (queue timeout + one unit of work).
+  A task blocked in its own queue receive is not woken by stop(); keep that timeout short.
+- Only the supervisor task calls start/stop at runtime (never event handlers, callbacks,
+  ISRs or the task itself): stop() blocks up to its timeout. Event handlers only call
+  `system_supervisor_notify()` (ADR 0011).
 - Never `vTaskDelete(otherTask)` on a task that may hold a mutex, a client, or a file.
-- Long sleeps (`vTaskDelay(publishIntervalMs)`) must be interruptible: wait on a
-  notification with that timeout instead (`ulTaskNotifyTake(pdTRUE, ticks)`).
+- Long sleeps (`vTaskDelay(publishIntervalMs)`) must be interruptible: use
+  `system_task_wait()` with that timeout.
 - Stack: 4096 bytes is the default. Large buffers (`mqtt_msg_t` is ~650 B, JSON documents)
   go in static storage or are allocated in `init`, not on the task stack.
   Check headroom with `uxTaskGetStackHighWaterMark` when adding buffers.

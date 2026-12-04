@@ -6,6 +6,18 @@
 #define MQTT_MAX_TOPIC_LENGTH  128
 #define MQTT_MAX_PAYLOAD_LENGTH 512
 
+/* mqtt_publish() blocks at most this long when the TX queue is full. */
+#define MQTT_PUBLISH_QUEUE_TIMEOUT_MS 500u
+
+/* esp-mqtt timeouts, set explicitly in mqtt_init() (both were the esp-mqtt
+ * defaults before). Network: bound of one socket operation (TCP connect, TLS
+ * handshake, one write, CONNACK read). Reconnect: pause between connect
+ * attempts; the esp-mqtt task waits up to half of it per loop turn while
+ * disconnected, which is how long esp_mqtt_client_stop() can take there.
+ * Stop timeouts of mqtt_service and subscriber are derived from these. */
+#define MQTT_NETWORK_TIMEOUT_MS 10000u
+#define MQTT_RECONNECT_TIMEOUT_MS 10000u
+
 typedef enum{
     MQTT_STATE_DEINITIALIZED = 610,
     MQTT_STATE_INITIALIZED = 611,

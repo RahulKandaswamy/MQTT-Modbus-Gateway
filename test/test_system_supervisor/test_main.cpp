@@ -1,0 +1,723 @@
+// Host-side tests for the service supervisor decisions (system_supervisor_plan,
+// ISS-006 step 4): facts from events, the reconcile plan, failure handling and
+// whole flap sequences against fake services.
+// Run with:  pio test -e native -f test_system_supervisor
+
+#include <stdio.h>
+#include <string.h>
+#include <unity.h>
+
+#include "system_supervisor_plan.h"
+
+// ------------------------------------------------------------ fake services
+
+typedef struct {
+  supervisor_mod_state_t state;
+  sys_status_t startResult;  // returned by every start
+  int stopFailuresLeft;      // stops that time out before one succeeds
+  int starts;                // successful starts
+  int stops;                 // successful stops
+  int calls;
+} fake_svc_t;
+
+static fake_svc_t gFake[SUPERVISOR_SVC_COUNT];
+static char gCalls[512];      // "-pub -sub -mqtt +mqtt " (failed calls marked with !)
+static int gViolations;       // start while alive / pub-sub start without running mqtt
+static int gReports[5];       // per supervisor_report_kind_t
+static supervisor_report_t gLastFailed;
+static supervisor_report_t gLastRecovered;
+static supervisor_service_id_t gLastUnavailable;
+static int gRetryStopActions; // ACTION reports with reason RETRY_STOP
+static bool gConnectOnMqttStart; // fake mqtt start delivers CONNECTED to the live facts
+
+static supervisor_facts_t gFacts;  // live facts, as written by the event handler
+
+static const char* short_name(supervisor_service_id_t id) {
+  return id == SUPERVISOR_SVC_MQTT ? "mqtt" : id == SUPERVISOR_SVC_PUBLISHER ? "pub" : "sub";
+}
+
+static supervisor_mod_state_t fake_get_state(supervisor_service_id_t id, void*) { return gFake[id].state; }
+
+static sys_status_t fake_call(supervisor_service_id_t id, supervisor_op_t op, void*) {
+  fake_svc_t* f = &gFake[id];
+  f->calls++;
+  sys_status_t st;
+  if (op == SUPERVISOR_OP_START) {
+    if (f->state == SUPERVISOR_MOD_RUNNING) gViolations++;  // a task is (maybe) still alive
+    if (id != SUPERVISOR_SVC_MQTT && gFake[SUPERVISOR_SVC_MQTT].state != SUPERVISOR_MOD_RUNNING) gViolations++;
+    if (f->state == SUPERVISOR_MOD_UNINITIALISED) {
+      st = SYS_ERR_INVALID_STATE;
+    } else {
+      st = f->startResult;
+    }
+    if (st == SYS_OK) {
+      f->state = SUPERVISOR_MOD_RUNNING;
+      f->starts++;
+      // The broker answers while the pass is still running: the event handler
+      // updates the live facts, the pass keeps using its snapshot.
+      if (id == SUPERVISOR_SVC_MQTT && gConnectOnMqttStart) {
+        system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_MQTT_CONNECTED);
+      }
+    }
+  } else {
+    if (f->state == SUPERVISOR_MOD_UNINITIALISED) {
+      st = SYS_ERR_INVALID_STATE;
+    } else if (f->state == SUPERVISOR_MOD_IDLE) {
+      st = SYS_OK;
+    } else if (f->stopFailuresLeft > 0) {
+      f->stopFailuresLeft--;
+      st = SYS_ERR_TIMEOUT;  // module state stays RUNNING
+    } else {
+      f->state = SUPERVISOR_MOD_IDLE;
+      f->stops++;
+      st = SYS_OK;
+    }
+  }
+  char item[16];
+  snprintf(item, sizeof(item), "%c%s%s ", op == SUPERVISOR_OP_START ? '+' : '-', short_name(id),
+           st == SYS_OK ? "" : "!");
+  strncat(gCalls, item, sizeof(gCalls) - strlen(gCalls) - 1);
+  return st;
+}
+
+static void fake_report(const supervisor_report_t* r, void*) {
+  gReports[r->kind]++;
+  if (r->kind == SUPERVISOR_REPORT_FAILED) gLastFailed = *r;
+  if (r->kind == SUPERVISOR_REPORT_RECOVERED) gLastRecovered = *r;
+  if (r->kind == SUPERVISOR_REPORT_UNAVAILABLE) gLastUnavailable = r->svc;
+  if (r->kind == SUPERVISOR_REPORT_ACTION && r->reason == SUPERVISOR_REASON_RETRY_STOP) gRetryStopActions++;
+}
+
+static const supervisor_io_t kIo = {fake_get_state, fake_call, fake_report, NULL};
+
+static supervisor_t gSup;
+static uint32_t gNow;
+
+static void ev(supervisor_event_t e) { system_supervisor_facts_apply(&gFacts, e); }
+
+// One pass on a snapshot of the facts, like the adapter; returns the calls made.
+static const char* pass(void) {
+  gCalls[0] = '\0';
+  supervisor_facts_t snap = gFacts;
+  system_supervisor_reconcile(&gSup, &snap, gNow, &kIo);
+  return gCalls;
+}
+
+static void all_ok_services(void) {
+  for (int i = 0; i < SUPERVISOR_SVC_COUNT; i++) {
+    memset(&gFake[i], 0, sizeof(gFake[i]));
+    gFake[i].state = SUPERVISOR_MOD_IDLE;
+    gFake[i].startResult = SYS_OK;
+  }
+}
+
+// Network up, broker connected, everything running.
+static void bring_all_up(void) {
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+static bool running(supervisor_service_id_t id) { return gFake[id].state == SUPERVISOR_MOD_RUNNING; }
+
+void setUp(void) {
+  system_supervisor_reset(&gSup);
+  system_supervisor_facts_reset(&gFacts);
+  all_ok_services();
+  gCalls[0] = '\0';
+  gViolations = 0;
+  memset(gReports, 0, sizeof(gReports));
+  memset(&gLastFailed, 0, sizeof(gLastFailed));
+  memset(&gLastRecovered, 0, sizeof(gLastRecovered));
+  gLastUnavailable = SUPERVISOR_SVC_COUNT;
+  gRetryStopActions = 0;
+  gConnectOnMqttStart = false;
+  gNow = 1000;
+}
+void tearDown(void) { TEST_ASSERT_EQUAL_MESSAGE(0, gViolations, "start while alive or without mqtt"); }
+
+// ------------------------------------------------------------ facts
+
+void test_facts_up_events_count_generations(void) {
+  TEST_ASSERT_TRUE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_NETWORK_UP));
+  TEST_ASSERT_TRUE(gFacts.networkUp);
+  TEST_ASSERT_EQUAL_UINT32(1, gFacts.networkGen);
+  TEST_ASSERT_TRUE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_MQTT_CONNECTED));
+  TEST_ASSERT_TRUE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_MQTT_CONNECTED));
+  TEST_ASSERT_TRUE(gFacts.mqttConnected);
+  TEST_ASSERT_EQUAL_UINT32(2, gFacts.mqttGen);
+}
+
+void test_facts_duplicate_down_and_disconnected_change_nothing(void) {
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_TRUE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_NETWORK_DOWN));
+  TEST_ASSERT_FALSE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_NETWORK_DOWN));
+  TEST_ASSERT_TRUE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_MQTT_DISCONNECTED));
+  TEST_ASSERT_FALSE(system_supervisor_facts_apply(&gFacts, SUPERVISOR_EVENT_MQTT_DISCONNECTED));
+  TEST_ASSERT_FALSE(gFacts.networkUp);
+  TEST_ASSERT_FALSE(gFacts.mqttConnected);
+  TEST_ASSERT_EQUAL_UINT32(1, gFacts.networkGen);  // down events do not count
+  TEST_ASSERT_EQUAL_UINT32(1, gFacts.mqttGen);
+}
+
+void test_facts_null_and_unknown_event_ignored(void) {
+  TEST_ASSERT_FALSE(system_supervisor_facts_apply(NULL, SUPERVISOR_EVENT_NETWORK_UP));
+  TEST_ASSERT_FALSE(system_supervisor_facts_apply(&gFacts, (supervisor_event_t)99));
+  supervisor_facts_t zero;
+  system_supervisor_facts_reset(&zero);
+  TEST_ASSERT_TRUE(system_supervisor_facts_equal(&zero, &gFacts));
+}
+
+// ------------------------------------------------------------ sync
+
+void test_sync_maps_module_states(void) {
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_MQTT, SUPERVISOR_MOD_UNINITIALISED);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_UNAVAILABLE, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_PUBLISHER, SUPERVISOR_MOD_RUNNING);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_RUNNING, gSup.svc[SUPERVISOR_SVC_PUBLISHER].status);
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_PUBLISHER, SUPERVISOR_MOD_IDLE);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOPPED, gSup.svc[SUPERVISOR_SVC_PUBLISHER].status);
+}
+
+void test_sync_running_module_keeps_stop_pending(void) {
+  gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].status = SUPERVISOR_STATUS_STOP_PENDING;
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_SUBSCRIBER, SUPERVISOR_MOD_RUNNING);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOP_PENDING, gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].status);
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_SUBSCRIBER, SUPERVISOR_MOD_IDLE);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOPPED, gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].status);
+}
+
+void test_sync_ignores_bad_arguments(void) {
+  system_supervisor_sync(NULL, SUPERVISOR_SVC_MQTT, SUPERVISOR_MOD_RUNNING);
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_COUNT, SUPERVISOR_MOD_RUNNING);
+  for (int i = 0; i < SUPERVISOR_SVC_COUNT; i++) TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOPPED, gSup.svc[i].status);
+}
+
+// ------------------------------------------------------------ plan basics
+
+void test_plan_null_arguments_give_empty_plan(void) {
+  supervisor_plan_t p;
+  p.count = 7;
+  system_supervisor_plan(NULL, &gFacts, 0, &p);
+  TEST_ASSERT_EQUAL(0, p.count);
+  p.count = 7;
+  system_supervisor_plan(&gSup, NULL, 0, &p);
+  TEST_ASSERT_EQUAL(0, p.count);
+  system_supervisor_plan(&gSup, &gFacts, 0, NULL);  // must not crash
+  TEST_ASSERT_EQUAL(0, system_supervisor_reconcile(&gSup, &gFacts, 0, NULL));
+}
+
+void test_boot_without_network_does_nothing(void) {
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_FACTS]);  // first pass reports the facts once
+}
+
+void test_network_up_starts_only_mqtt(void) {
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());  // steady state: nothing
+}
+
+void test_connected_starts_publisher_then_subscriber(void) {
+  bring_all_up();
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL_UINT32(1, gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].startMqttGen);
+}
+
+void test_up_and_connected_in_one_pass_waits_for_a_connect_of_the_new_mqtt(void) {
+  // Facts say connected, but mqtt was not running: that connection belongs to an
+  // older mqtt task (or is stale). Only a CONNECTED after the start counts.
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+void test_connected_during_the_mqtt_start_pass_is_used_by_the_next_pass(void) {
+  gConnectOnMqttStart = true;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());  // snapshot had no connection yet
+  TEST_ASSERT_TRUE(gFacts.mqttConnected);      // live facts already have it
+  TEST_ASSERT_EQUAL_UINT32(0, gSup.svc[SUPERVISOR_SVC_MQTT].startMqttGen);
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_stale_connected_after_mqtt_restart_converges(void) {
+  bring_all_up();  // mqttGen 1
+  // Network flap collapsed into one pass: mqtt restarted with snapshot mqttGen 1.
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
+  // A CONNECTED posted by the OLD mqtt task just before its stop is handled only
+  // now: it looks like a connect of the new task, so pub/sub start early.
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // mqttGen 2 (stale)
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  // Then the old task's DISCONNECTED and the new task's real CONNECTED, collapsed:
+  // the subscriber renews its subscriptions on the new session.
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // mqttGen 3 (real)
+  TEST_ASSERT_EQUAL_STRING("-sub +sub ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL_UINT32(3, gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].startMqttGen);
+}
+
+void test_stale_connected_after_mqtt_restart_not_collapsed_converges(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // stale
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);  // old task's pair
+  TEST_ASSERT_EQUAL_STRING("-pub -sub ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // real
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_disconnected_stops_publisher_and_subscriber_keeps_mqtt(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub ", pass());
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // auto-reconnect of the same mqtt task
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+void test_network_down_stops_in_order_publisher_subscriber_mqtt(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  // DISCONNECTED (posted by the mqtt cleanup) not processed yet: still stops all.
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_duplicate_network_down_is_harmless(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+// ------------------------------------------------------------ collapsed flaps
+
+void test_fast_network_down_up_restarts_mqtt(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);  // both before the next pass
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
+  // The old session's DISCONNECTED arrives later; pub/sub wait for a new CONNECTED.
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+void test_fast_network_flap_with_stale_connected_does_not_start_pub_sub(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
+  TEST_ASSERT_TRUE(gFacts.mqttConnected);  // stale: DISCONNECTED not processed yet
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_SUBSCRIBER));
+}
+
+void test_fast_broker_reconnect_restarts_only_subscriber(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // collapsed into "still connected", new generation
+  TEST_ASSERT_EQUAL_STRING("-sub +sub ", pass());
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_PUBLISHER].starts);
+  TEST_ASSERT_EQUAL(2, gFake[SUPERVISOR_SVC_SUBSCRIBER].starts);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_subscriber_restart_reason_is_broker_reconnect(void) {
+  bring_all_up();
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  supervisor_plan_t p;
+  system_supervisor_sync(&gSup, SUPERVISOR_SVC_MQTT, SUPERVISOR_MOD_RUNNING);
+  system_supervisor_plan(&gSup, &gFacts, gNow, &p);
+  TEST_ASSERT_EQUAL(2, p.count);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_SUBSCRIBER, p.actions[0].svc);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_STOP, p.actions[0].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_BROKER_RECONNECT, p.actions[0].reason);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_START, p.actions[1].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_BROKER_RECONNECT, p.actions[1].reason);
+}
+
+void test_ten_fast_broker_flaps_end_with_one_of_each_running(void) {
+  bring_all_up();
+  for (int i = 0; i < 10; i++) {
+    ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+    if (i % 2) pass();  // sometimes the supervisor sees the gap, sometimes not
+    ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+    pass();
+  }
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_EQUAL(11, gFake[SUPERVISOR_SVC_SUBSCRIBER].starts);  // renewed after every connect
+  TEST_ASSERT_EQUAL(gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].startMqttGen, gFacts.mqttGen);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_ten_fast_network_flaps_end_converged(void) {
+  bring_all_up();
+  for (int i = 0; i < 10; i++) {
+    ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+    if (i % 3 == 0) pass();
+    ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);  // mqtt cleanup or onDisconnect
+    ev(SUPERVISOR_EVENT_NETWORK_UP);
+    pass();
+    ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+    pass();
+  }
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL(11, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_EQUAL(gSup.svc[SUPERVISOR_SVC_MQTT].startNetworkGen, gFacts.networkGen);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+// ------------------------------------------------------------ stop timeouts
+
+void test_mqtt_stop_timeout_is_retried_next_pass(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_MQTT].stopFailuresLeft = 1;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt! ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOP_PENDING, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_FAILED]);
+  TEST_ASSERT_EQUAL(SYS_ERR_TIMEOUT, gLastFailed.status);
+  TEST_ASSERT_EQUAL_UINT32(1, gLastFailed.failures);
+  TEST_ASSERT_FALSE(gLastFailed.persistent);
+
+  TEST_ASSERT_EQUAL_STRING("-mqtt ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOPPED, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_RECOVERED]);
+  TEST_ASSERT_EQUAL_UINT32(1, gLastRecovered.failures);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+}
+
+void test_pending_mqtt_stop_never_followed_by_start_until_it_succeeds(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_MQTT].stopFailuresLeft = 2;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt! ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);  // network back while the stop is pending
+  TEST_ASSERT_EQUAL_STRING("-mqtt! ", pass());  // start skipped: stop failed again
+  TEST_ASSERT_EQUAL_STRING("-mqtt +mqtt ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_RUNNING, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+void test_pending_stop_retry_reason_then_start(void) {
+  gSup.svc[SUPERVISOR_SVC_MQTT].status = SUPERVISOR_STATUS_STOP_PENDING;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  supervisor_plan_t p;
+  system_supervisor_plan(&gSup, &gFacts, gNow, &p);
+  TEST_ASSERT_EQUAL(2, p.count);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_STOP, p.actions[0].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_RETRY_STOP, p.actions[0].reason);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_START, p.actions[1].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, p.actions[1].svc);
+}
+
+void test_subscriber_stop_timeout_does_not_block_mqtt_stop(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_SUBSCRIBER].stopFailuresLeft = 1;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub! -mqtt ", pass());
+  TEST_ASSERT_EQUAL_STRING("-sub ", pass());
+  TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_SUBSCRIBER));
+}
+
+void test_pending_subscriber_stop_while_connected_restarts_after_retry(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_SUBSCRIBER].stopFailuresLeft = 1;
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);  // collapsed reconnect -> restart
+  TEST_ASSERT_EQUAL_STRING("-sub! ", pass());  // start skipped
+  TEST_ASSERT_EQUAL_STRING("-sub +sub ", pass());
+}
+
+void test_stop_failures_escalate_and_thin_out(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_MQTT].stopFailuresLeft = 1000;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  int reportsAt[40];
+  int n = 0;
+  for (int i = 1; i <= 33; i++) {
+    int before = gReports[SUPERVISOR_REPORT_FAILED];
+    pass();
+    if (gReports[SUPERVISOR_REPORT_FAILED] != before) reportsAt[n++] = i;
+  }
+  int expected[] = {1, 2, 3, 4, 5, 8, 16, 32};
+  TEST_ASSERT_EQUAL(8, n);
+  TEST_ASSERT_EQUAL_INT_ARRAY(expected, reportsAt, 8);
+  TEST_ASSERT_TRUE(gLastFailed.persistent);
+  TEST_ASSERT_EQUAL_UINT32(32, gLastFailed.failures);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOP_PENDING, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  // Retry announcements thin out on the same schedule: attempts 2-5, 8, 16, 32
+  // (pass 1 is the first, NOT_WANTED stop).
+  TEST_ASSERT_EQUAL(7, gRetryStopActions);
+}
+
+void test_retry_stop_announced_before_each_reported_attempt(void) {
+  bring_all_up();
+  gFake[SUPERVISOR_SVC_MQTT].stopFailuresLeft = 6;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  pass();                                 // attempt 1 (not a retry)
+  for (int i = 2; i <= 5; i++) pass();    // attempts 2-5: announced
+  TEST_ASSERT_EQUAL(4, gRetryStopActions);
+  pass();                                 // attempt 6: silent, fails
+  TEST_ASSERT_EQUAL(4, gRetryStopActions);
+  TEST_ASSERT_EQUAL_STRING("-mqtt ", pass());  // attempt 7: silent, succeeds
+  TEST_ASSERT_EQUAL(4, gRetryStopActions);
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_RECOVERED]);  // success always reported
+  TEST_ASSERT_EQUAL_UINT32(6, gLastRecovered.failures);
+}
+
+void test_failure_report_schedule(void) {
+  TEST_ASSERT_FALSE(system_supervisor_should_report_failure(0));
+  for (uint32_t i = 1; i <= SUPERVISOR_PERSISTENT_FAILURES; i++) {
+    TEST_ASSERT_TRUE(system_supervisor_should_report_failure(i));
+  }
+  TEST_ASSERT_FALSE(system_supervisor_should_report_failure(6));
+  TEST_ASSERT_FALSE(system_supervisor_should_report_failure(7));
+  TEST_ASSERT_TRUE(system_supervisor_should_report_failure(8));
+  TEST_ASSERT_FALSE(system_supervisor_should_report_failure(9));
+  TEST_ASSERT_TRUE(system_supervisor_should_report_failure(1024));
+  TEST_ASSERT_TRUE(system_supervisor_should_report_failure(0x80000000u));
+  TEST_ASSERT_FALSE(system_supervisor_should_report_failure(UINT32_MAX));
+}
+
+// ------------------------------------------------------------ start failures
+
+void test_backoff_values(void) {
+  TEST_ASSERT_EQUAL_UINT32(0, system_supervisor_backoff_ms(0));
+  TEST_ASSERT_EQUAL_UINT32(1000, system_supervisor_backoff_ms(1));
+  TEST_ASSERT_EQUAL_UINT32(2000, system_supervisor_backoff_ms(2));
+  TEST_ASSERT_EQUAL_UINT32(16000, system_supervisor_backoff_ms(5));
+  TEST_ASSERT_EQUAL_UINT32(30000, system_supervisor_backoff_ms(6));
+  TEST_ASSERT_EQUAL_UINT32(30000, system_supervisor_backoff_ms(UINT32_MAX));
+}
+
+void test_start_failure_backs_off_instead_of_spinning(void) {
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_ERR_NO_MEMORY;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt! ", pass());
+  gNow += 500;
+  TEST_ASSERT_EQUAL_STRING("", pass());  // within 1 s backoff
+  supervisor_plan_t p;
+  system_supervisor_plan(&gSup, &gFacts, gNow, &p);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_BIT(SUPERVISOR_SVC_MQTT), p.backoffMask);
+  gNow += 500;
+  TEST_ASSERT_EQUAL_STRING("+mqtt! ", pass());  // second failure: 2 s
+  gNow += 1999;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_OK;
+  gNow += 1;
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_RECOVERED]);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].backoff);
+}
+
+void test_backoff_survives_millis_wrap(void) {
+  gNow = 0xFFFFFE00u;
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_ERR_FAIL;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt! ", pass());
+  gNow += 600;  // wrapped, still inside the 1 s backoff
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  gNow += 400;
+  TEST_ASSERT_EQUAL_STRING("+mqtt! ", pass());
+}
+
+void test_backoff_dropped_while_not_wanted_so_a_long_idle_cannot_hold_a_start(void) {
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_ERR_NO_MEMORY;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt! ", pass());
+  TEST_ASSERT_TRUE(gSup.svc[SUPERVISOR_SVC_MQTT].backoff);
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  gNow += 100;  // still inside the 1 s backoff, but mqtt is no longer wanted
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].backoff);
+  // Network away for more than 2^31 ms: a stale retryAtMs would look like the future.
+  gNow += 0x90000000u;
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_OK;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+}
+
+void test_expire_backoff_rules(void) {
+  ev(SUPERVISOR_EVENT_NETWORK_UP);  // mqtt wanted
+  supervisor_service_t* m = &gSup.svc[SUPERVISOR_SVC_MQTT];
+  m->backoff = true;
+  m->retryAtMs = 5000;
+  system_supervisor_expire_backoff(&gSup, &gFacts, 4999);
+  TEST_ASSERT_TRUE(m->backoff);  // wanted and not over yet
+  system_supervisor_expire_backoff(&gSup, &gFacts, 5000);
+  TEST_ASSERT_FALSE(m->backoff);  // over
+  m->backoff = true;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  system_supervisor_expire_backoff(&gSup, &gFacts, 0);
+  TEST_ASSERT_FALSE(m->backoff);  // not wanted
+  system_supervisor_expire_backoff(NULL, &gFacts, 0);  // must not crash
+  system_supervisor_expire_backoff(&gSup, NULL, 0);
+}
+
+void test_publisher_start_failure_does_not_block_subscriber(void) {
+  gFake[SUPERVISOR_SVC_PUBLISHER].startResult = SYS_ERR_NO_MEMORY;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  pass();
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+pub! +sub ", pass());
+  gNow += 1000;
+  gFake[SUPERVISOR_SVC_PUBLISHER].startResult = SYS_OK;
+  TEST_ASSERT_EQUAL_STRING("+pub ", pass());
+}
+
+// ------------------------------------------------------------ init failed at boot
+
+void test_uninitialised_mqtt_is_never_called_and_reported_once(void) {
+  gFake[SUPERVISOR_SVC_MQTT].state = SUPERVISOR_MOD_UNINITIALISED;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  for (int i = 0; i < 5; i++) {
+    gNow += 1000;
+    TEST_ASSERT_EQUAL_STRING("", pass());
+  }
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_MQTT].calls);
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_UNAVAILABLE]);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, gLastUnavailable);
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_UNAVAILABLE]);
+}
+
+void test_unavailable_not_reported_while_not_wanted(void) {
+  gFake[SUPERVISOR_SVC_MQTT].state = SUPERVISOR_MOD_UNINITIALISED;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL(0, gReports[SUPERVISOR_REPORT_UNAVAILABLE]);
+}
+
+void test_uninitialised_publisher_subscriber_still_runs(void) {
+  gFake[SUPERVISOR_SVC_PUBLISHER].state = SUPERVISOR_MOD_UNINITIALISED;
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+sub ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_UNAVAILABLE]);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_PUBLISHER, gLastUnavailable);
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  TEST_ASSERT_EQUAL_STRING("-sub -mqtt ", pass());
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_PUBLISHER].calls);
+}
+
+// ------------------------------------------------------------ skip / apply
+
+void test_skip_rules(void) {
+  supervisor_action_t startPub = {SUPERVISOR_SVC_PUBLISHER, SUPERVISOR_OP_START, SUPERVISOR_REASON_WANTED};
+  supervisor_action_t stopPub = {SUPERVISOR_SVC_PUBLISHER, SUPERVISOR_OP_STOP, SUPERVISOR_REASON_NOT_WANTED};
+  supervisor_action_t startMqtt = {SUPERVISOR_SVC_MQTT, SUPERVISOR_OP_START, SUPERVISOR_REASON_WANTED};
+  supervisor_action_t stopMqtt = {SUPERVISOR_SVC_MQTT, SUPERVISOR_OP_STOP, SUPERVISOR_REASON_NOT_WANTED};
+  uint8_t mqttFailed = SUPERVISOR_SVC_BIT(SUPERVISOR_SVC_MQTT);
+  uint8_t subFailed = SUPERVISOR_SVC_BIT(SUPERVISOR_SVC_SUBSCRIBER);
+
+  TEST_ASSERT_FALSE(system_supervisor_skip(&startPub, 0));
+  TEST_ASSERT_TRUE(system_supervisor_skip(&startPub, mqttFailed));   // needs mqtt
+  TEST_ASSERT_FALSE(system_supervisor_skip(&stopPub, mqttFailed));   // stopping is always fine
+  TEST_ASSERT_TRUE(system_supervisor_skip(&startMqtt, mqttFailed));  // own failure
+  TEST_ASSERT_FALSE(system_supervisor_skip(&stopMqtt, subFailed));
+  TEST_ASSERT_FALSE(system_supervisor_skip(&startPub, subFailed));
+  TEST_ASSERT_TRUE(system_supervisor_skip(NULL, 0));
+}
+
+void test_apply_start_records_generations(void) {
+  gFacts.networkGen = 7;
+  gFacts.mqttGen = 3;
+  supervisor_action_t a = {SUPERVISOR_SVC_MQTT, SUPERVISOR_OP_START, SUPERVISOR_REASON_WANTED};
+  system_supervisor_apply(&gSup, &a, SYS_OK, &gFacts, 0);
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_RUNNING, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  TEST_ASSERT_EQUAL_UINT32(7, gSup.svc[SUPERVISOR_SVC_MQTT].startNetworkGen);
+  TEST_ASSERT_EQUAL_UINT32(3, gSup.svc[SUPERVISOR_SVC_MQTT].startMqttGen);
+}
+
+void test_names(void) {
+  TEST_ASSERT_EQUAL_STRING("mqtt", system_supervisor_service_name(SUPERVISOR_SVC_MQTT));
+  TEST_ASSERT_EQUAL_STRING("publisher", system_supervisor_service_name(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_EQUAL_STRING("subscriber", system_supervisor_service_name(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL_STRING("?", system_supervisor_service_name(SUPERVISOR_SVC_COUNT));
+  TEST_ASSERT_EQUAL_STRING("broker reconnect", system_supervisor_reason_name(SUPERVISOR_REASON_BROKER_RECONNECT));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_facts_up_events_count_generations);
+  RUN_TEST(test_facts_duplicate_down_and_disconnected_change_nothing);
+  RUN_TEST(test_facts_null_and_unknown_event_ignored);
+  RUN_TEST(test_sync_maps_module_states);
+  RUN_TEST(test_sync_running_module_keeps_stop_pending);
+  RUN_TEST(test_sync_ignores_bad_arguments);
+  RUN_TEST(test_plan_null_arguments_give_empty_plan);
+  RUN_TEST(test_boot_without_network_does_nothing);
+  RUN_TEST(test_network_up_starts_only_mqtt);
+  RUN_TEST(test_connected_starts_publisher_then_subscriber);
+  RUN_TEST(test_up_and_connected_in_one_pass_waits_for_a_connect_of_the_new_mqtt);
+  RUN_TEST(test_connected_during_the_mqtt_start_pass_is_used_by_the_next_pass);
+  RUN_TEST(test_stale_connected_after_mqtt_restart_converges);
+  RUN_TEST(test_stale_connected_after_mqtt_restart_not_collapsed_converges);
+  RUN_TEST(test_disconnected_stops_publisher_and_subscriber_keeps_mqtt);
+  RUN_TEST(test_network_down_stops_in_order_publisher_subscriber_mqtt);
+  RUN_TEST(test_duplicate_network_down_is_harmless);
+  RUN_TEST(test_fast_network_down_up_restarts_mqtt);
+  RUN_TEST(test_fast_network_flap_with_stale_connected_does_not_start_pub_sub);
+  RUN_TEST(test_fast_broker_reconnect_restarts_only_subscriber);
+  RUN_TEST(test_subscriber_restart_reason_is_broker_reconnect);
+  RUN_TEST(test_ten_fast_broker_flaps_end_with_one_of_each_running);
+  RUN_TEST(test_ten_fast_network_flaps_end_converged);
+  RUN_TEST(test_mqtt_stop_timeout_is_retried_next_pass);
+  RUN_TEST(test_pending_mqtt_stop_never_followed_by_start_until_it_succeeds);
+  RUN_TEST(test_pending_stop_retry_reason_then_start);
+  RUN_TEST(test_subscriber_stop_timeout_does_not_block_mqtt_stop);
+  RUN_TEST(test_pending_subscriber_stop_while_connected_restarts_after_retry);
+  RUN_TEST(test_stop_failures_escalate_and_thin_out);
+  RUN_TEST(test_retry_stop_announced_before_each_reported_attempt);
+  RUN_TEST(test_failure_report_schedule);
+  RUN_TEST(test_backoff_values);
+  RUN_TEST(test_start_failure_backs_off_instead_of_spinning);
+  RUN_TEST(test_backoff_survives_millis_wrap);
+  RUN_TEST(test_backoff_dropped_while_not_wanted_so_a_long_idle_cannot_hold_a_start);
+  RUN_TEST(test_expire_backoff_rules);
+  RUN_TEST(test_publisher_start_failure_does_not_block_subscriber);
+  RUN_TEST(test_uninitialised_mqtt_is_never_called_and_reported_once);
+  RUN_TEST(test_unavailable_not_reported_while_not_wanted);
+  RUN_TEST(test_uninitialised_publisher_subscriber_still_runs);
+  RUN_TEST(test_skip_rules);
+  RUN_TEST(test_apply_start_records_generations);
+  RUN_TEST(test_names);
+  return UNITY_END();
+}

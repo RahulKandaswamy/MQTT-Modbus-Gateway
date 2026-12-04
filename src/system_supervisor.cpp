@@ -1,0 +1,206 @@
+#include "system_supervisor.h"
+
+#include <Arduino.h>
+
+#include "logger.h"
+#include "mqtt_service.h"
+#include "publisher.h"
+#include "subscriber.h"
+#include "system_events.h"
+#include "system_supervisor_plan.h"
+#include "system_task.h"
+
+#define MODULE "SUPERVISOR"
+
+/* FreeRTOS adapter for the supervisor decisions in system_supervisor_plan.h:
+ * keeps the facts written by app_event_handler, runs the reconcile pass on its
+ * own task and binds the pass to the real start/stop functions and the logger. */
+
+#define SUPERVISOR_STACK_BYTES 4096u
+#define SUPERVISOR_PRIORITY 5
+#define SUPERVISOR_CORE 1
+/* Warn once when the task's stack headroom drops below this. */
+#define SUPERVISOR_STACK_WARN_BYTES 1024u
+
+static system_task_t gTask;
+static bool gStarted = false; /* boot step only (setup() context) */
+
+/* Facts: written by system_supervisor_notify() (event loop task), read by the
+ * supervisor task; both only under gFactsMux. Statically initialised, so events
+ * before system_supervisor_start() are kept. */
+static supervisor_facts_t gFacts = {false, false, 0u, 0u};
+static portMUX_TYPE gFactsMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Wake-up for the supervisor task. NULL until system_supervisor_start() created
+ * it; published with a release store, read with an acquire load. */
+static SemaphoreHandle_t gWake = NULL;
+static StaticSemaphore_t gWakeBuf;
+
+/* Supervisor task only. */
+static supervisor_t gSup;
+
+void system_supervisor_notify(int32_t eventId){
+  supervisor_event_t ev;
+  switch(eventId){
+    case APP_EVENT_NETWORK_UP:        ev = SUPERVISOR_EVENT_NETWORK_UP; break;
+    case APP_EVENT_NETWORK_DOWN:      ev = SUPERVISOR_EVENT_NETWORK_DOWN; break;
+    case APP_EVENT_MQTT_CONNECTED:    ev = SUPERVISOR_EVENT_MQTT_CONNECTED; break;
+    case APP_EVENT_MQTT_DISCONNECTED: ev = SUPERVISOR_EVENT_MQTT_DISCONNECTED; break;
+    default: return;
+  }
+
+  portENTER_CRITICAL(&gFactsMux);
+  system_supervisor_facts_apply(&gFacts, ev);
+  portEXIT_CRITICAL(&gFactsMux);
+
+  // Binary semaphore, block time 0: never waits. Several gives before the task
+  // runs collapse into one pass, which reads the latest facts.
+  SemaphoreHandle_t wake = __atomic_load_n(&gWake, __ATOMIC_ACQUIRE);
+  if(wake != NULL) xSemaphoreGive(wake);
+}
+
+/* ------------------------------------------------------------ io binding */
+
+static supervisor_mod_state_t io_get_state(supervisor_service_id_t id, void*){
+  switch(id){
+    case SUPERVISOR_SVC_MQTT:
+      switch(mqtt_get_state()){
+        case MQTT_STATE_RUNNING: return SUPERVISOR_MOD_RUNNING;
+        case MQTT_STATE_INITIALIZED:
+        case MQTT_STATE_STOPPED: return SUPERVISOR_MOD_IDLE;
+        case MQTT_STATE_DEINITIALIZED: break;
+      }
+      break;
+    case SUPERVISOR_SVC_PUBLISHER:
+      switch(publisher_get_state()){
+        case PUBLISHER_STATE_RUNNING: return SUPERVISOR_MOD_RUNNING;
+        case PUBLISHER_STATE_INITIALIZED:
+        case PUBLISHER_STATE_STOPPED: return SUPERVISOR_MOD_IDLE;
+        case PUBLISHER_STATE_DEINITIALIZED: break;
+      }
+      break;
+    case SUPERVISOR_SVC_SUBSCRIBER:
+      switch(subscriber_get_state()){
+        case SUBSCRIBER_STATE_RUNNING: return SUPERVISOR_MOD_RUNNING;
+        case SUBSCRIBER_STATE_INITIALIZED:
+        case SUBSCRIBER_STATE_STOPPED: return SUPERVISOR_MOD_IDLE;
+        case SUBSCRIBER_STATE_DEINITIALIZED: break;
+      }
+      break;
+    case SUPERVISOR_SVC_COUNT:
+      break;
+  }
+  return SUPERVISOR_MOD_UNINITIALISED;
+}
+
+static sys_status_t io_call(supervisor_service_id_t id, supervisor_op_t op, void*){
+  bool start = (op == SUPERVISOR_OP_START);
+  switch(id){
+    case SUPERVISOR_SVC_MQTT:       return start ? mqtt_start() : mqtt_stop();
+    case SUPERVISOR_SVC_PUBLISHER:  return start ? publisher_start() : publisher_stop();
+    case SUPERVISOR_SVC_SUBSCRIBER: return start ? subscriber_start() : subscriber_stop();
+    case SUPERVISOR_SVC_COUNT:      break;
+  }
+  return SYS_ERR_INVALID_PARAM;
+}
+
+static void io_report(const supervisor_report_t* r, void*){
+  const char* name = system_supervisor_service_name(r->svc);
+  const char* reason = system_supervisor_reason_name(r->reason);
+  const char* opName = (r->op == SUPERVISOR_OP_START) ? "start" : "stop";
+
+  switch(r->kind){
+    case SUPERVISOR_REPORT_FACTS:
+      LOG_INFO(MODULE, "Network %s (gen %lu), broker %s (gen %lu)",
+               r->facts->networkUp ? "up" : "down", (unsigned long)r->facts->networkGen,
+               r->facts->mqttConnected ? "connected" : "disconnected", (unsigned long)r->facts->mqttGen);
+      break;
+    case SUPERVISOR_REPORT_ACTION:
+      if(r->reason == SUPERVISOR_REASON_RETRY_STOP){
+        LOG_INFO(MODULE, "Stopping %s (retry stop, attempt %lu)", name, (unsigned long)r->failures + 1ul);
+      } else {
+        LOG_INFO(MODULE, "%s %s (%s)", r->op == SUPERVISOR_OP_START ? "Starting" : "Stopping", name, reason);
+      }
+      break;
+    case SUPERVISOR_REPORT_FAILED:
+      if(r->op == SUPERVISOR_OP_STOP){
+        LOG_ERROR(MODULE, "%s stop failed (%d), %lu in a row%s; retry next pass, start blocked",
+                  name, (int)r->status, (unsigned long)r->failures, r->persistent ? ", PERSISTENT" : "");
+      } else {
+        LOG_ERROR(MODULE, "%s start failed (%d), %lu in a row%s; retry in %lu ms",
+                  name, (int)r->status, (unsigned long)r->failures, r->persistent ? ", PERSISTENT" : "",
+                  (unsigned long)system_supervisor_backoff_ms(r->failures));
+      }
+      break;
+    case SUPERVISOR_REPORT_RECOVERED:
+      LOG_INFO(MODULE, "%s %s succeeded after %lu failures", name, opName, (unsigned long)r->failures);
+      break;
+    case SUPERVISOR_REPORT_UNAVAILABLE:
+      LOG_WARN(MODULE, "%s should run but is not initialised (boot step failed): not started", name);
+      break;
+  }
+}
+
+static const supervisor_io_t kIo = {io_get_state, io_call, io_report, NULL};
+
+/* ------------------------------------------------------------------ task */
+
+static void supervisorTask(void*){
+  LOG_INFO(MODULE, "Task started");
+  bool stackWarned = false;
+
+  while(system_task_should_run(&gTask)){
+    supervisor_facts_t snap;
+    portENTER_CRITICAL(&gFactsMux);
+    snap = gFacts;
+    portEXIT_CRITICAL(&gFactsMux);
+
+    system_supervisor_reconcile(&gSup, &snap, (uint32_t)millis(), &kIo);
+
+    UBaseType_t freeBytes = uxTaskGetStackHighWaterMark(NULL); // bytes on ESP-IDF
+    if(!stackWarned && freeBytes < SUPERVISOR_STACK_WARN_BYTES){
+      LOG_WARN(MODULE, "Stack headroom low: %lu bytes", (unsigned long)freeBytes);
+      stackWarned = true;
+    }
+
+    // Wake-up from notify() or the periodic tick. A give during the pass is
+    // kept by the binary semaphore, so the next pass runs at once.
+    xSemaphoreTake(gWake, pdMS_TO_TICKS(SUPERVISOR_TICK_MS));
+  }
+  LOG_INFO(MODULE, "Task stopped");
+}
+
+sys_status_t system_supervisor_start(void){
+  if(gStarted){
+    LOG_ERROR(MODULE, "Already started");
+    return SYS_ERR_INVALID_STATE;
+  }
+
+  // INVALID_STATE = initialised by an earlier attempt whose task start failed.
+  sys_status_t st = system_task_init(&gTask);
+  if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
+    LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
+    return st;
+  }
+
+  if(gWake == NULL){
+    SemaphoreHandle_t wake = xSemaphoreCreateBinaryStatic(&gWakeBuf);
+    if(wake == NULL){
+      LOG_ERROR(MODULE, "Wake semaphore create failed");
+      return SYS_ERR_FAIL;
+    }
+    system_supervisor_reset(&gSup);
+    __atomic_store_n(&gWake, wake, __ATOMIC_RELEASE);
+  }
+
+  st = system_task_start(&gTask, supervisorTask, "supervisor", SUPERVISOR_STACK_BYTES,
+                         SUPERVISOR_PRIORITY, SUPERVISOR_CORE, NULL);
+  if(st != SYS_OK){
+    LOG_ERROR(MODULE, "Failed to start task (%d)", (int)st);
+    return st;
+  }
+
+  gStarted = true;
+  LOG_INFO(MODULE, "Started (tick %lu ms)", (unsigned long)SUPERVISOR_TICK_MS);
+  return SYS_OK;
+}
