@@ -2,6 +2,7 @@ import { icons } from '../utils/icons.js';
 import { getSystemInfo, requestNormalBoot, RELOAD_AFTER_REBOOT_MS } from '../api/system.js';
 import { describeFailure } from '../api/client.js';
 import { showToast } from '../components/toast.js';
+import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from '../utils/reboot.js';
 
 export const id = 'dashboard';
 export const title = 'System Dashboard';
@@ -173,8 +174,18 @@ export function render() {
   `;
 }
 
+// init() runs at page load (main.js) and again on every visit (router.js
+// navigate): the click handler is added once and the poller replaced, never
+// stacked (one more 5 s poller per visit would load the single httpd task).
+let normalBootListening = false;
+
 export function init() {
-  document.getElementById('btn-normal-boot')?.addEventListener('click', handleNormalBoot);
+  const btn = document.getElementById('btn-normal-boot');
+  if (btn && !normalBootListening) {
+    btn.addEventListener('click', handleNormalBoot);
+    normalBootListening = true;
+  }
+  if (refreshTimer) clearInterval(refreshTimer);
   fetchSystemInfo();
   refreshTimer = setInterval(fetchSystemInfo, 5000);
 }
@@ -184,34 +195,39 @@ export function init() {
 let normalBootRequested = false;
 
 async function handleNormalBoot() {
-  if (normalBootRequested) return;
+  if (normalBootRequested || isRebootPending()) return;
   if (!confirm('Restart the gateway normally? Modbus polling and MQTT start again. ' +
                'If it crashes again soon after starting, it returns to safe mode.')) return;
   const btn = document.getElementById('btn-normal-boot');
-  const btnSave = document.getElementById('btn-save');
-  const btnReboot = document.getElementById('btn-reboot');
-  const setBusy = (busy) => {
-    if (btn) { btn.disabled = busy; btn.textContent = busy ? 'Restarting...' : 'Restart normally'; }
-    if (btnSave) btnSave.disabled = busy;
-    if (btnReboot) btnReboot.disabled = busy;
-  };
   normalBootRequested = true;
-  setBusy(true);
+  // Only the buttons enabled now are disabled here and restored on failure
+  // (a save in progress keeps its own; none come back once a reboot is pending).
+  const unlock = lockActionButtons();
+  if (btn) btn.textContent = 'Restarting...';
   try {
     const res = await requestNormalBoot();
     if (res.ok) {
+      markRebootPending();
       showToast('Restarting in normal mode', 'success');
       setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
       return;
     }
-    // 409 not in safe mode (any more), 503 a reboot is pending, 500 not scheduled.
+    if (isRebootPendingReply(res)) {
+      // 503: another reboot (another tab, a save) is already running.
+      markRebootPending();
+      showToast('The gateway is already rebooting', 'warning');
+      setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+      return;
+    }
+    // 409 not in safe mode (any more), 500 not scheduled.
     const { message, details } = describeFailure(res, 'Restart failed');
     showToast(message, 'error', details);
   } catch (e) {
     showToast('Connection error', 'error');
   }
   normalBootRequested = false;
-  setBusy(false);
+  unlock();
+  if (btn) btn.textContent = 'Restart normally';
 }
 
 async function fetchSystemInfo() {
@@ -329,7 +345,7 @@ function updateSafeModeBanner(info) {
     retryEl.textContent = 'Normal boot retry is due now';
   }
   const btn = document.getElementById('btn-normal-boot');
-  if (btn && normalBootRequested) btn.disabled = true;
+  if (btn && (normalBootRequested || isRebootPending())) btn.disabled = true;
 }
 
 // Sets an element to a status dot (constant markup) followed by text.

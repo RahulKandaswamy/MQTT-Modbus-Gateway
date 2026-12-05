@@ -127,10 +127,20 @@ static sys_status_t reboot_timer_create(void) {
   return SYS_OK;
 }
 
-// True once a reboot is scheduled (the timer is only armed from httpd
-// handlers, so this cannot change during a handler).
+// Set (never cleared) by the httpd task once the reboot timer is armed. The
+// timer alone is not enough: esp_timer removes a one-shot timer from its list
+// (esp_timer_is_active() false) before it calls the callback, and the callback
+// (system_restart: RTC WDT, log flush, esp_restart shutdown handlers) runs for
+// a while on the esp_timer task while httpd keeps serving on the other core.
+// Written and read only by the httpd task (single handler task, see above).
+static volatile bool gRebootArmed = false;
+
+// True from the moment a reboot is scheduled until the device restarts,
+// including while the restart itself is running. Only httpd handlers arm the
+// timer, so this cannot turn true during another handler; it never turns
+// false again.
 static bool reboot_pending(void) {
-  return gRebootTimer != NULL && esp_timer_is_active(gRebootTimer);
+  return gRebootArmed || (gRebootTimer != NULL && esp_timer_is_active(gRebootTimer));
 }
 
 // Restarts the device delayMs from now, from the esp_timer task, through
@@ -144,11 +154,15 @@ static sys_status_t web_schedule_reboot(uint32_t delayMs, system_restart_cause_t
   gRebootCause = cause;
   gRebootDetail = detail;
   esp_err_t err = esp_timer_start_once(gRebootTimer, (uint64_t)delayMs * 1000ULL);
-  if (err == ESP_ERR_INVALID_STATE) return SYS_OK;  // already armed
+  if (err == ESP_ERR_INVALID_STATE) {  // already armed
+    gRebootArmed = true;
+    return SYS_OK;
+  }
   if (err != ESP_OK) {
     LOG_ERROR(MODULE, "Reboot not scheduled (%s)", esp_err_to_name(err));
     return SYS_ERR_FAIL;
   }
+  gRebootArmed = true;  // sticky: the restart may already be running (reboot_pending)
   LOG_INFO(MODULE, "Rebooting in %lu ms (%s: %s)", (unsigned long)delayMs,
            system_restart_cause_name(cause), detail);
   return SYS_OK;

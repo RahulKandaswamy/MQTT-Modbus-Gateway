@@ -1,6 +1,5 @@
 #include "web_status.h"
 
-#include <stdio.h>
 #include <string.h>
 
 #include "web_config_api.h"
