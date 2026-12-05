@@ -25,21 +25,6 @@
 /* xTimerStop() block time in the task's cleanup (timer command queue full). */
 #define WIFI_TIMER_CMD_WAIT_MS 100u
 
-#define WIFI_STOP_MARGIN_MS 3000u
-
-/* Bound for wifi_stop(). The task notices a stop within one loop iteration:
- * WIFI_RX_TIMEOUT_MS + one event (WiFi.begin() returns at once, the connect runs
- * in the Wi-Fi driver; event_post() up to WIFI_EVENT_POST_WAIT_MS), then cleans
- * up: event_post(NETWORK_DOWN) + xTimerStop() + WiFi.disconnect(true) (driver
- * calls, milliseconds). 1 + 0.5 + 0.5 + 0.1 s = 2.1 s; 3 s margin for logging
- * (USB-CDC) and the driver. stop() returns SYS_ERR_TIMEOUT beyond that and can be
- * called again. */
-#define WIFI_STOP_TIMEOUT_MS (WIFI_RX_TIMEOUT_MS + 2u * WIFI_EVENT_POST_WAIT_MS + \
-                              WIFI_TIMER_CMD_WAIT_MS + WIFI_STOP_MARGIN_MS)
-
-static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
-              "system_task_stop clamps longer timeouts");
-
 /* Allowance for one WiFi.begin() or WiFi.disconnect(true) (Arduino-ESP32 2.0.17):
  * a mode change (esp_wifi_set_mode AP <-> AP+STA; the soft-AP stays up), a few
  * esp_wifi_* requests served by the Wi-Fi driver task and one DHCP client
@@ -47,23 +32,58 @@ static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
  * (no waitForConnectResult); normally milliseconds. Estimate, not measured. */
 #define WIFI_DRIVER_CALL_MS 2000u
 
-/* Log lines in the longest gap below (event_post's own error line, then the
- * three cleanup WARNs), each a logger mutex wait plus one blocked USB-CDC write
- * (both 100 ms, as counted in acquisition.cpp). */
-#define WIFI_LOG_LINES_PER_GAP 4u
+/* One log line: a logger mutex wait plus one blocked USB-CDC write (both
+ * LOGGER_LOCK_TIMEOUT_MS = 100 ms, as counted in acquisition.cpp). */
+#define WIFI_LOG_LINE_MS (2u * LOGGER_LOCK_TIMEOUT_MS)
+
+/* Longest wifi_handle_msg() (one queued event): one WiFi.begin() plus its
+ * "Connecting..."/"Reconnecting..." line (START, RETRY_TIMEOUT) = 2.2 s. The
+ * other paths do less: at most one event_post() plus 4 lines (GOT_IP:
+ * event_post's own error line + 3 INFO lines = 1.3 s); timer resets do not
+ * block (0 ticks). */
+#define WIFI_HANDLER_GAP_MS (WIFI_DRIVER_CALL_MS + 1u * WIFI_LOG_LINE_MS)
+
+static_assert(WIFI_HANDLER_GAP_MS >= WIFI_EVENT_POST_WAIT_MS + 4u * WIFI_LOG_LINE_MS,
+              "the handler gap must also cover the GOT_IP path (event_post + 4 lines)");
+
+/* wifi_task_cleanup(): event_post(NETWORK_DOWN) + xTimerStop() +
+ * WiFi.disconnect(true) + 4 log lines (event_post's own error line, then the
+ * three cleanup WARNs) = 0.5 + 0.1 + 2 + 0.8 = 3.4 s. */
+#define WIFI_CLEANUP_GAP_MS (WIFI_EVENT_POST_WAIT_MS + WIFI_TIMER_CMD_WAIT_MS + WIFI_DRIVER_CALL_MS + \
+                             4u * WIFI_LOG_LINE_MS)
 
 /* Longest legitimate gap between two system_task_should_run(&gTask) calls. The
  * loop beats before and after every 1 s receive (should_run() beats also when
- * it returns false), so a gap is one wifi_handle_msg() or wifi_task_cleanup().
- * The cleanup is the longest: event_post(NETWORK_DOWN) + xTimerStop() +
- * WiFi.disconnect(true) + log lines = 3.4 s. Every handler path does less: at
- * most one event_post() (GOT_IP, + 4 lines) or one WiFi.begin()
- * (RETRY_TIMEOUT, START, + 1 line); timer resets do not block (0 ticks). */
-#define WIFI_LONGEST_GAP_MS (WIFI_EVENT_POST_WAIT_MS + WIFI_TIMER_CMD_WAIT_MS + WIFI_DRIVER_CALL_MS + \
-                             WIFI_LOG_LINES_PER_GAP * 2u * LOGGER_LOCK_TIMEOUT_MS)
+ * it returns false), so a gap is one wifi_handle_msg() or wifi_task_cleanup();
+ * the cleanup is the longer one (3.4 s). */
+#define WIFI_LONGEST_GAP_MS WIFI_CLEANUP_GAP_MS
+
+static_assert(WIFI_LONGEST_GAP_MS >= WIFI_HANDLER_GAP_MS && WIFI_LONGEST_GAP_MS >= WIFI_RX_TIMEOUT_MS,
+              "WIFI_LONGEST_GAP_MS must be the longest gap between beats");
+
+/* Scheduling allowance on a busy core 1 (as in acquisition.cpp). */
+#define WIFI_STOP_SCHED_MARGIN_MS 1000u
+
+/* Bound for wifi_stop(). After the stop request the task finishes what it is
+ * blocked in: the 1 s receive (WIFI_RX_TIMEOUT_MS) or one handler
+ * (WIFI_HANDLER_GAP_MS, 2.2 s). A receive that returns an event is followed by
+ * a run flag check, so both cannot follow one request; both are counted anyway
+ * (simple, conservative). Then wifi_task_cleanup() (WIFI_CLEANUP_GAP_MS, 3.4 s)
+ * and the exit, which logs nothing (system_task_exit() does not log). Plus 1 s
+ * scheduling: 1 + 2.2 + 3.4 + 1 = 7.6 s. Not covered: a log line blocked on a
+ * full USB-CDC buffer for longer than the HWCDC tx timeout (ISS-024), or a
+ * driver call slower than WIFI_DRIVER_CALL_MS; stop() then returns
+ * SYS_ERR_TIMEOUT and can be called again. */
+#define WIFI_STOP_TIMEOUT_MS (WIFI_RX_TIMEOUT_MS + WIFI_HANDLER_GAP_MS + WIFI_CLEANUP_GAP_MS + \
+                              WIFI_STOP_SCHED_MARGIN_MS)
+
+static_assert(WIFI_STOP_TIMEOUT_MS > WIFI_RX_TIMEOUT_MS + WIFI_HANDLER_GAP_MS + WIFI_CLEANUP_GAP_MS,
+              "wifi stop timeout must cover a receive or handler plus the cleanup");
+static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
+              "system_task_stop clamps longer timeouts");
 
 /* Software watchdog (ISS-005): 15 s, over 4x the longest gap (3.4 s; normally
- * well under 1 s) and above the stop bound. Restarts on a Wi-Fi driver, lwIP
+ * well under 1 s) and above the stop bound (7.6 s). Restarts on a Wi-Fi driver, lwIP
  * or event loop call that never returns, or a loop that stops checking the run
  * flag. Covers the wifi task only: the event handler and the retry timer run
  * on other tasks, and the soft-AP and portal do not depend on this task. */

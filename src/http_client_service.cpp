@@ -1,5 +1,6 @@
 #include "http_client_service.h"
 #include "logger.h"
+#include "system_health.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -36,9 +37,10 @@ static void handle_ota_update(const char* url) {
       size_t written = Update.writeStream(http.getStream());
       
       if (written == contentLength && Update.end()) {
-        LOG_INFO(MODULE, "OTA Success! Rebooting in 2s...");
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        esp_restart();
+        // The logger writes synchronously and system_restart() flushes Serial,
+        // so the line is out without a delay. Records the planned restart.
+        LOG_INFO(MODULE, "OTA Success! Rebooting...");
+        system_restart(SYSTEM_RESTART_PLANNED, "ota");
       } else {
         LOG_ERROR(MODULE, "OTA Failed: %s", Update.errorString());
       }
@@ -63,9 +65,10 @@ static void handle_tag_update(const char* url) {
     if (file) {
       http.writeToStream(&file);
       file.close();
-      LOG_INFO(MODULE, "Tags Updated! Rebooting in 2s...");
-      vTaskDelay(pdMS_TO_TICKS(2000));
-      esp_restart();
+      // Still overwrites the file in place (ISS-035). No delay needed before
+      // the restart (synchronous logger, system_restart() flushes Serial).
+      LOG_INFO(MODULE, "Tags Updated! Rebooting...");
+      system_restart(SYSTEM_RESTART_PLANNED, "tags");
     } else {
       LOG_ERROR(MODULE, "Failed to open tag_config.json for writing");
     }
