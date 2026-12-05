@@ -5,6 +5,7 @@
 #include "mqtt_service.h"
 #include "logger.h"
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "PUBLISHER"
 
@@ -18,6 +19,31 @@
 
 static_assert(PUBLISHER_STOP_TIMEOUT_MS >= 2 * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
               "publisher stop timeout must cover one blocked mqtt_publish()");
+
+/* Log lines in the longest gap of one tag: a full MQTT TX queue logs "Failed
+ * to post message" (mqtt_service) and "Failed to post mqtt message" (here);
+ * the other paths log at most two as well (a failed JSON build: build_message
+ * plus "Failed to build message"; MQTT not accepting: "Invalid state" plus
+ * "pass skipped"; a lock timeout: one rate-limited line). Each is counted as a
+ * logger mutex wait plus one blocked HWCDC write (default tx timeout 100 ms,
+ * the same as LOGGER_LOCK_TIMEOUT_MS). */
+#define PUBLISHER_LOG_LINES_PER_GAP 2u
+
+/* Software watchdog (ISS-005): beats per tag and per 1 s wait slice; longest
+ * gap is one tag: the tag_runtime lock (normally us, bounded to
+ * TAG_RUNTIME_LOCK_TIMEOUT_MS = 1 s) + JSON (us) + one 500 ms mqtt_publish() +
+ * two log lines = 1.9 s. 10 s is more than 5x that. */
+#define PUBLISHER_WATCH_BUDGET_MS 10000u
+
+static_assert(PUBLISHER_WATCH_BUDGET_MS >=
+                  3u * (TAG_RUNTIME_LOCK_TIMEOUT_MS + MQTT_PUBLISH_QUEUE_TIMEOUT_MS +
+                        PUBLISHER_LOG_LINES_PER_GAP * 2u * LOGGER_LOCK_TIMEOUT_MS),
+              "publisher watchdog budget must be 3x one tag: lock wait, blocked mqtt_publish(), log lines");
+static_assert(PUBLISHER_WATCH_BUDGET_MS > PUBLISHER_STOP_TIMEOUT_MS,
+              "a stop that publisher_stop() still waits for must not trip the watchdog");
+static_assert(PUBLISHER_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              PUBLISHER_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static publisher_config_t gConfig;
 static publisher_state_t gState = PUBLISHER_STATE_DEINITIALIZED;
@@ -115,12 +141,14 @@ static void publisherTask(void *pv){
       memset(&localTag, 0, sizeof(localTag));
 
       if(tag_runtime_lock() != SYS_OK) continue;
+      // The unlocks below cannot fail: tag_runtime_lock() just returned SYS_OK
+      // in this task (initialised, and this task holds the mutex).
       if (!runtimeTag->valid){
-        tag_runtime_unlock();
+        (void)tag_runtime_unlock();
         continue;
       }
       memcpy(&localTag, runtimeTag, sizeof(tag_runtime_t));
-      tag_runtime_unlock();
+      (void)tag_runtime_unlock();
       
       if(build_message(&localTag, &msg) != SYS_OK){
         LOG_ERROR(MODULE, "Failed to build message");
@@ -165,6 +193,10 @@ sys_status_t publisher_init(const publisher_config_t *cfg){
   if (st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, PUBLISHER_WATCH_BUDGET_MS);
+  if (st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(gConfig));

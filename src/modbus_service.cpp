@@ -3,6 +3,7 @@
 #include "modbus_service.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
+#include "tag_runtime_limit.h"  // generic log rate limiter (host-tested)
 #include "logger.h"
 #include "modbus_codec.h"
 #include "system_events.h"
@@ -15,6 +16,10 @@ static modbus_config_t gConfig;
 static ModbusClientRTU modbus(21);
 static SemaphoreHandle_t gModbusMutex = NULL;
 static bool gModbusCommHealthy = true;
+
+/* Rate limit of the lock-timeout log line; written under gLockLogMux. */
+static tag_runtime_limit_t gLockLogLimit;
+static portMUX_TYPE gLockLogMux = portMUX_INITIALIZER_UNLOCKED;
 
 void on_modbus_data(ModbusMessage response, uint32_t token){
   const tag_config_t* tag = tag_find_by_id(token);
@@ -97,12 +102,32 @@ void on_modbus_error(Error error, uint32_t token) {
 
 sys_status_t modbus_lock(void){
   if(!gInitialized) return SYS_ERR_INVALID_STATE;
-  if(xSemaphoreTake(gModbusMutex, portMAX_DELAY) != pdTRUE) return SYS_ERR_FAIL;
-  return SYS_OK;
+  if(xSemaphoreTake(gModbusMutex, pdMS_TO_TICKS(MODBUS_LOCK_TIMEOUT_MS)) == pdTRUE){
+    return SYS_OK;
+  }
+
+  // Not holding the mutex here, so logging is allowed; the limiter is shared
+  // by all waiting tasks (spinlock for the few compares only).
+  uint32_t now = millis();
+  uint32_t suppressed = 0;
+  portENTER_CRITICAL(&gLockLogMux);
+  bool report = tag_runtime_limit_take(&gLockLogLimit, now, MODBUS_LOCK_LOG_INTERVAL_MS,
+                                       &suppressed);
+  portEXIT_CRITICAL(&gLockLogMux);
+  if(report){
+    LOG_ERROR(MODULE, "Lock not free after %lu ms, request skipped (%lu more since last report)",
+              (unsigned long)MODBUS_LOCK_TIMEOUT_MS, (unsigned long)suppressed);
+  }
+  return SYS_ERR_TIMEOUT;
 }
 
 sys_status_t modbus_unlock(void){
   if(!gInitialized) return SYS_ERR_INVALID_STATE;
+  // Giving a FreeRTOS mutex the caller does not hold trips a configASSERT
+  // (priority disinheritance): refuse instead.
+  if(xSemaphoreGetMutexHolder(gModbusMutex) != xTaskGetCurrentTaskHandle()){
+    return SYS_ERR_INVALID_STATE;
+  }
   if(xSemaphoreGive(gModbusMutex) != pdTRUE) return SYS_ERR_FAIL;
   return SYS_OK;
 }
@@ -156,7 +181,8 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   const tag_modbus_config_t* cfg = &request->tag->sourceConfig.modbus;
   
   Error err;
-  if(modbus_lock() != SYS_OK) return SYS_ERR_FAIL;
+  sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
+  if(lockSt != SYS_OK) return lockSt;
   err = modbus.addRequest(request->tag->tagId, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
   if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
 
@@ -201,17 +227,20 @@ sys_status_t modbus_write_request(const protocol_request_t* request){
 
   Error err;
   if(cfg->functionCode == 0x06){
-    if(modbus_lock() != SYS_OK) return SYS_ERR_FAIL;
+    sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
+    if(lockSt != SYS_OK) return lockSt;
     err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x06, cfg->address, regs[0]);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else if(cfg->functionCode == 0x10){
-    if(modbus_lock() != SYS_OK) return SYS_ERR_FAIL;
+    sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
+    if(lockSt != SYS_OK) return lockSt;
     err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x10, cfg->address, cfg->quantity, cfg->quantity * 2, regs);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else if(cfg->functionCode == 0x05){
-    if(modbus_lock() != SYS_OK) return SYS_ERR_FAIL;
+    sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
+    if(lockSt != SYS_OK) return lockSt;
     uint16_t coilValue = request->value.bv ? 0xFF00 : 0x0000;
     err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x05, cfg->address, coilValue);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;

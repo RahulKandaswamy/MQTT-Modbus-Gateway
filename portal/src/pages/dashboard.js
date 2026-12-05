@@ -1,5 +1,8 @@
 import { icons } from '../utils/icons.js';
-import { getSystemInfo } from '../api/system.js';
+import { getSystemInfo, requestNormalBoot, RELOAD_AFTER_REBOOT_MS } from '../api/system.js';
+import { describeFailure } from '../api/client.js';
+import { showToast } from '../components/toast.js';
+import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from '../utils/reboot.js';
 
 export const id = 'dashboard';
 export const title = 'System Dashboard';
@@ -10,6 +13,17 @@ let refreshTimer = null;
 
 export function render() {
   return `
+    <!-- ── Safe mode (ISS-005, filled by updateSafeModeBanner) ── -->
+    <div class="safe-mode-banner" id="safe-mode-banner" role="alert" hidden>
+      <div class="safe-mode-text">
+        <strong>Safe mode: field services stopped</strong>
+        <p>Modbus polling and MQTT are not running after repeated crashes. Wi-Fi, the hotspot and this portal work so the gateway can be checked and fixed.</p>
+        <p id="safe-mode-reason"></p>
+        <p id="safe-mode-retry"></p>
+      </div>
+      <button class="btn btn-primary" id="btn-normal-boot" type="button">Restart normally</button>
+    </div>
+
     <!-- ── Config / boot faults (filled by updateFaultBanner) ── -->
     <div class="fault-banner" id="fault-banner" role="alert" hidden></div>
 
@@ -39,6 +53,46 @@ export function render() {
         <div class="kpi-card">
           <div class="kpi-label">CPU Temperature</div>
           <div class="kpi-value" id="kpi-temp">--</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Device Health (ISS-005, filled by updateHealth) ── -->
+    <div class="dashboard-section">
+      <div class="dashboard-section-header">
+        <div class="dashboard-section-icon">${icons.alertTriangle}</div>
+        <div class="dashboard-section-title">Device Health</div>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Last Reset</div>
+          <div class="kpi-value sm" id="kpi-reset">--</div>
+          <div class="kpi-sub" id="kpi-reset-sub"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Boots</div>
+          <div class="kpi-value" id="kpi-boots">--</div>
+          <div class="kpi-sub" id="kpi-boots-sub"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Crashes</div>
+          <div class="kpi-value" id="kpi-crashes">--</div>
+          <div class="kpi-sub" id="kpi-crashes-sub"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Last Crash</div>
+          <div class="kpi-value sm" id="kpi-last-crash">--</div>
+          <div class="kpi-sub" id="kpi-last-crash-sub"></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Watchdog</div>
+          <div class="kpi-value sm" id="kpi-watchdog">--</div>
+          <div class="kpi-sub" id="kpi-watchdog-sub"></div>
+        </div>
+        <div class="kpi-card" id="kpi-storage-card" hidden>
+          <div class="kpi-label">Health Record Storage</div>
+          <div class="kpi-value sm" id="kpi-storage">--</div>
+          <div class="kpi-sub" id="kpi-storage-sub"></div>
         </div>
       </div>
     </div>
@@ -120,16 +174,69 @@ export function render() {
   `;
 }
 
+// init() runs at page load (main.js) and again on every visit (router.js
+// navigate): the click handler is added once and the poller replaced, never
+// stacked (one more 5 s poller per visit would load the single httpd task).
+let normalBootListening = false;
+
 export function init() {
+  const btn = document.getElementById('btn-normal-boot');
+  if (btn && !normalBootListening) {
+    btn.addEventListener('click', handleNormalBoot);
+    normalBootListening = true;
+  }
+  if (refreshTimer) clearInterval(refreshTimer);
   fetchSystemInfo();
   refreshTimer = setInterval(fetchSystemInfo, 5000);
+}
+
+// Set once "Restart normally" was accepted: the banner keeps the button
+// disabled until the page reloads.
+let normalBootRequested = false;
+
+async function handleNormalBoot() {
+  if (normalBootRequested || isRebootPending()) return;
+  if (!confirm('Restart the gateway normally? Modbus polling and MQTT start again. ' +
+               'If it crashes again soon after starting, it returns to safe mode.')) return;
+  const btn = document.getElementById('btn-normal-boot');
+  normalBootRequested = true;
+  // Only the buttons enabled now are disabled here and restored on failure
+  // (a save in progress keeps its own; none come back once a reboot is pending).
+  const unlock = lockActionButtons();
+  if (btn) btn.textContent = 'Restarting...';
+  try {
+    const res = await requestNormalBoot();
+    if (res.ok) {
+      markRebootPending();
+      showToast('Restarting in normal mode', 'success');
+      setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+      return;
+    }
+    if (isRebootPendingReply(res)) {
+      // 503: another reboot (another tab, a save) is already running.
+      markRebootPending();
+      showToast('The gateway is already rebooting', 'warning');
+      setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+      return;
+    }
+    // 409 not in safe mode (any more), 500 not scheduled.
+    const { message, details } = describeFailure(res, 'Restart failed');
+    showToast(message, 'error', details);
+  } catch (e) {
+    showToast('Connection error', 'error');
+  }
+  normalBootRequested = false;
+  unlock();
+  if (btn) btn.textContent = 'Restart normally';
 }
 
 async function fetchSystemInfo() {
   try {
     const info = await getSystemInfo();
 
+    updateSafeModeBanner(info);
     updateFaultBanner(info);
+    updateHealth(info);
 
     // ── System Overview ──
     const fwEl = document.getElementById('kpi-fw');
@@ -213,6 +320,126 @@ async function fetchSystemInfo() {
 
   } catch (e) {
     console.error('Failed to fetch system info', e);
+  }
+}
+
+// Safe-mode banner (ISS-005). Device text only through textContent.
+// Hidden when not in safe mode or when the firmware sends no `health`.
+function updateSafeModeBanner(info) {
+  const el = document.getElementById('safe-mode-banner');
+  if (!el) return;
+  const health = info && info.health && typeof info.health === 'object' ? info.health : null;
+  const sm = health && health.safeMode && typeof health.safeMode === 'object' ? health.safeMode : null;
+  const active = !!sm && sm.active === true;
+  el.hidden = !active;
+  if (!active) return;
+
+  const reason = typeof sm.reason === 'string' && sm.reason ? sm.reason : 'repeated crashes';
+  document.getElementById('safe-mode-reason').textContent = `Reason: ${reason}`;
+  const retryS = Number(sm.retryInS);
+  const retryEl = document.getElementById('safe-mode-retry');
+  if (Number.isFinite(retryS) && retryS > 0) {
+    const min = Math.ceil(retryS / 60);
+    retryEl.textContent = `Normal boot retry in ${min} min`;
+  } else {
+    retryEl.textContent = 'Normal boot retry is due now';
+  }
+  const btn = document.getElementById('btn-normal-boot');
+  if (btn && (normalBootRequested || isRebootPending())) btn.disabled = true;
+}
+
+// Sets an element to a status dot (constant markup) followed by text.
+function setStatus(el, state, text) {
+  if (!el) return;
+  const dot = document.createElement('span');
+  dot.className = `status-dot ${state}`;
+  el.replaceChildren(dot, document.createTextNode(String(text)));
+}
+
+function setText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = String(text);
+  return el;
+}
+
+// Device Health card (ISS-005): reset reason, boot and crash counters, last
+// crash, watchdog and health-record storage. Device text only via textContent.
+function updateHealth(info) {
+  const h = info && info.health && typeof info.health === 'object' ? info.health : null;
+  const ids = ['kpi-reset', 'kpi-boots', 'kpi-crashes', 'kpi-last-crash'];
+  const subs = ['kpi-reset-sub', 'kpi-boots-sub', 'kpi-crashes-sub', 'kpi-last-crash-sub'];
+  if (!h || h.initialized !== true) {
+    ids.forEach((id) => setText(id, '--'));
+    subs.forEach((id) => setText(id, ''));
+  } else {
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+    // Last reset: reason, class and the restart note (what restarted it).
+    setText('kpi-reset', String(h.resetReason ?? 'unknown'));
+    let resetSub = String(h.resetClass ?? '');
+    const note = h.restartNote && typeof h.restartNote === 'object' ? h.restartNote : null;
+    if (note && note.cause && note.cause !== 'none') {
+      resetSub += ` · ${String(note.cause)}${note.detail ? ` (${String(note.detail)})` : ''}`;
+    }
+    if (note && num(note.uptimeS) > 0) {
+      resetSub += ` · previous run ${formatUptime(num(note.uptimeS))}`;
+    }
+    setText('kpi-reset-sub', resetSub);
+
+    setText('kpi-boots', num(h.bootCount));
+    const brownouts = num(h.brownoutCount);
+    setText('kpi-boots-sub', brownouts > 0 ? `${brownouts} brownout${brownouts === 1 ? '' : 's'}` : '');
+
+    const crashes = num(h.crashCount);
+    const streak = num(h.crashStreak);
+    const crashEl = setText('kpi-crashes', crashes);
+    if (crashEl) crashEl.style.color = streak > 0 ? 'var(--warning)' : 'var(--text-primary)';
+    setText('kpi-crashes-sub',
+      `Streak: ${streak}${h.stable === true ? ' · stable' : ''}`);
+
+    const lc = h.lastCrash && typeof h.lastCrash === 'object' ? h.lastCrash : null;
+    if (lc) {
+      setText('kpi-last-crash', String(lc.description || lc.reason || 'unknown'));
+      const up = num(lc.uptimeS);
+      setText('kpi-last-crash-sub',
+        `${up > 0 ? `after ${formatUptime(up)}` : 'uptime unknown'} · boot #${num(lc.boot)}`);
+    } else {
+      setText('kpi-last-crash', 'None');
+      setText('kpi-last-crash-sub', '');
+    }
+
+    // Storage of the health record: shown only when there is a problem.
+    const storageCard = document.getElementById('kpi-storage-card');
+    if (storageCard) {
+      const bad = h.storageOk === false;
+      storageCard.hidden = !bad;
+      if (bad) {
+        setStatus(document.getElementById('kpi-storage'), 'offline', 'Not saved');
+        setText('kpi-storage-sub',
+          `NVS error ${String(h.storageErr ?? '?')}: counters may be lost at power-off`);
+      }
+    }
+  }
+
+  // Watchdog: monitor task and hardware task watchdog. IDLE1 joins only after
+  // boot, so it counts only once boot is complete.
+  const w = info && info.watchdog && typeof info.watchdog === 'object' ? info.watchdog : null;
+  const wdEl = document.getElementById('kpi-watchdog');
+  if (!w) {
+    setText('kpi-watchdog', '--');
+    setText('kpi-watchdog-sub', '');
+  } else {
+    const bootDone = !!(info.boot && info.boot.complete === true);
+    const problems = [];
+    if (w.running !== true) problems.push('monitor not running');
+    if (w.hwWdtOk !== true) problems.push('hardware watchdog not set up');
+    if (bootDone && w.idle1Watched !== true) problems.push('core 1 idle not watched');
+    setStatus(wdEl, problems.length ? 'offline' : 'online', problems.length ? 'Not OK' : 'OK');
+    const parts = problems.length ? problems
+      : [`${Number(w.watchCount) || 0} tasks watched`, `HW ${Number(w.hwWdtTimeoutS) || 0} s`];
+    const dropped = Number(info.logDropped) || 0;
+    if (dropped > 0) parts.push(`${dropped} log lines dropped`);
+    setText('kpi-watchdog-sub', parts.join(' · '));
   }
 }
 

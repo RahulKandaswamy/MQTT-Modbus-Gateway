@@ -90,6 +90,21 @@ sys_status_t system_task_check_params(const char* name, uint32_t stackBytes, uin
 
 const char* system_task_phase_name(system_task_phase_t phase);
 
+/* Longest single block inside system_task_wait() and system_task_stop()
+ * (ISS-005): between slices the waiting task beats its watchdog entry, so a
+ * watched task may sleep or wait for longer than its budget. */
+#define SYSTEM_TASK_WAIT_SLICE_MS 1000u
+
+/* Next block of a sliced wait: min(remaining, maxSlice); with forever set,
+ * remaining is ignored and maxSlice is returned. 0 = the wait is over (or
+ * maxSlice is 0). Units are the caller's (ticks on target). */
+uint32_t system_task_wait_slice(uint32_t remaining, bool forever, uint32_t maxSlice);
+
+/* Watchdog budget for system_task_set_watch(): 0 (not watched) or within
+ * [SYSTEM_WATCH_MIN_BUDGET_MS, SYSTEM_WATCH_MAX_BUDGET_MS] (system_watch.h).
+ * SYS_OK or SYS_ERR_INVALID_PARAM. */
+sys_status_t system_task_check_watch_budget(uint32_t budgetMs);
+
 #ifdef __cplusplus
 }
 #endif

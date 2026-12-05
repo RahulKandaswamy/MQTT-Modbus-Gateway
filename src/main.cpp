@@ -14,6 +14,19 @@
  * Faults are readable via system_get_boot_status() (system_boot.h);
  * system_boot_is_complete() turns true once the list is final.
  *
+ * Safe mode (ISS-005): the "health record" step (right after the logger)
+ * counts the boot and classifies the previous reset (system_health.h). After
+ * SYSTEM_SAFE_MODE_CRASH_STREAK crashes in a row it decides safe mode, and the
+ * field gate below keeps every FIELD step from running: only the RECOVERY
+ * steps (hotspot, portal, Wi-Fi station) come up. Every restart this firmware
+ * initiates goes through system_restart().
+ *
+ * Watchdogs (ISS-005): the "monitor start" step (right after "health record",
+ * RECOVERY, also in safe mode) starts the health monitor (system_monitor.h).
+ * setup() itself is watched as entry "boot": beaten after every step, removed
+ * at the end. loop() subscribes core 1's idle task to the hardware task
+ * watchdog and deletes the Arduino loopTask, so IDLE1 runs from then on.
+ *
  * After boot, the supervisor task (system_supervisor.h, ADR 0010) is the only
  * caller of MQTT/publisher/subscriber start/stop; app_event_handler only
  * forwards network and broker state changes to it.
@@ -39,13 +52,27 @@
 #include "system_service.h"
 #include "system_boot.h"
 #include "system_boot_table.h"
+#include "system_health.h"
 #include "system_supervisor.h"
+#include "system_monitor.h"
+#include "system_fault_inject.h"
 
 #define MODULE "APP"
 
 // Delay before restarting when a RECOVERY step runs out of memory, so the log
 // line can be read on the serial console.
 #define BOOT_OOM_RESTART_DELAY_MS 5000UL
+
+// Software watchdog budget for setup(): the longest gap between two boot steps,
+// i.e. the slowest single step. Expected: config init (LittleFS mount retry,
+// possibly a format, parsing up to 256 KB of tags) a few seconds; the rest
+// (Wi-Fi/web/Modbus init, task creation) well under a second; the OOM restart
+// pause 5 s. 60 s leaves a wide margin, because a false trip counts as a crash
+// (3 in a row = safe mode), and still ends a hung boot within a minute
+// (restart note "health_watchdog (boot)").
+#define BOOT_WATCH_BUDGET_MS 60000u
+
+static system_watch_id_t gBootWatch = SYSTEM_WATCH_ID_NONE;
 
 static bool gLoggerReady = false;
 
@@ -108,6 +135,55 @@ static sys_status_t step_logger_init(void){
   return status;
 }
 
+/**
+ * @brief "health record" step: counts this boot, classifies the previous
+ * reset, decides safe mode, and logs the outcome. Always SYS_OK: a storage
+ * problem is reported (storageOk), it must not mark recovery as failed.
+ */
+static sys_status_t step_health_record(void){
+  sys_status_t status = system_health_boot();
+  if(status != SYS_OK){ // documented as always SYS_OK; log, never fail the step
+    boot_log(LOG_LEVEL_WARN, "Health record returned %d", (int)status);
+  }
+
+  static system_health_snapshot_t h; // < 256 B (static_assert in system_health.cpp), off the loop task stack
+  system_health_get(&h);
+  const system_health_record_t* r = &h.record;
+  boot_log(LOG_LEVEL_INFO, "Reset reason %s (%s), note %s; boot %lu, crashes %lu (streak %u), brownouts %lu, record from %s",
+           system_reset_reason_name(h.resetReason), system_reset_class_name(h.resetClass),
+           h.note.valid ? system_restart_cause_name(h.note.cause) : "-",
+           (unsigned long)r->bootCount, (unsigned long)r->crashCount, (unsigned)r->crashStreak,
+           (unsigned long)r->brownoutCount, system_health_source_name(h.recordSource));
+
+  if(h.resetClass == SYSTEM_RESET_CLASS_CRASH){
+    char what[SYSTEM_HEALTH_REASON_LEN];
+    system_health_describe_crash(&r->lastCrash, what, sizeof(what));
+    if(r->lastCrash.uptimeSec > 0){
+      boot_log(LOG_LEVEL_WARN, "Previous boot crashed: %s, after about %lu s", what, (unsigned long)r->lastCrash.uptimeSec);
+    } else {
+      boot_log(LOG_LEVEL_WARN, "Previous boot crashed: %s", what);
+    }
+  }
+  if(h.recordReset){
+    boot_log(LOG_LEVEL_WARN, "Health record started from zero (first boot, or no valid stored record)");
+  }
+  if(!h.storageOk){
+    boot_log(LOG_LEVEL_WARN, "Health record NVS error (%s): this boot's record is in RTC memory only (lost at power-off)",
+             esp_err_to_name((esp_err_t)h.storageErr));
+  }
+  if(h.safeMode){
+    boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %s; field services not started; normal boot retry in %lu min",
+             h.safeModeReason, (unsigned long)(SYSTEM_SAFE_MODE_RETRY_MS / 60000ULL));
+  }
+  return SYS_OK;
+}
+
+/**
+ * @brief Field gate for the runner: FIELD steps run unless this boot is in
+ * safe mode (decided by the "health record" step, before any FIELD step).
+ */
+static bool boot_field_enabled(void){ return !system_health_safe_mode(); }
+
 static sys_status_t step_config_init(void){ return config_init(); }
 static sys_status_t step_event_init(void){ return event_init(); }
 
@@ -136,6 +212,7 @@ static sys_status_t step_mqtt_init(void){ return mqtt_init(config_get_mqtt()); }
 static sys_status_t step_dispatcher_start(void){ return protocol_dispatcher_start(); }
 static sys_status_t step_acquisition_start(void){ return acquisition_start(); }
 static sys_status_t step_supervisor_start(void){ return system_supervisor_start(); }
+static sys_status_t step_monitor_start(void){ return system_monitor_start(); }
 // static sys_status_t step_alert_init(void){ return alert_init(); }
 // static sys_status_t step_alert_start(void){ return alert_start(); }
 
@@ -147,6 +224,8 @@ static sys_status_t step_supervisor_start(void){ return system_supervisor_start(
 static boot_step_fn_t boot_step_fn(boot_step_id_t id){
   switch(id){
     case BOOT_STEP_LOGGER_INIT:       return step_logger_init;
+    case BOOT_STEP_HEALTH_RECORD:     return step_health_record;
+    case BOOT_STEP_MONITOR_START:     return step_monitor_start;
     case BOOT_STEP_CONFIG_INIT:       return step_config_init;
     case BOOT_STEP_EVENT_INIT:        return step_event_init;
     case BOOT_STEP_EVENT_REGISTER:    return step_event_register;
@@ -193,9 +272,13 @@ static size_t boot_build_steps(void){
 /**
  * @brief Called by the runner after each step. Logs failures; restarts if a
  * RECOVERY step ran out of memory (the portal cannot run without it).
- * Runs in setup() context, so the delay is acceptable here.
+ * Runs in setup() context, so the delay is acceptable here. The restart is
+ * noted as BOOT_OOM, which counts as a crash for safe mode.
  */
 static void boot_step_result(const boot_step_t* step, sys_status_t status, bool skipped){
+  // The boot made progress: beat its watchdog entry (ISS-005). Not called
+  // for FIELD steps kept back by the safe-mode gate; those take no time.
+  if(gBootWatch != SYSTEM_WATCH_ID_NONE) (void)system_monitor_beat(gBootWatch);
   if(status == SYS_OK) return;
 
   const char* group = (step->group == BOOT_GROUP_RECOVERY) ? "recovery" : "field";
@@ -209,7 +292,7 @@ static void boot_step_result(const boot_step_t* step, sys_status_t status, bool 
     boot_log(LOG_LEVEL_ERROR, "Out of heap memory in '%s': portal cannot run", step->name);
     boot_log(LOG_LEVEL_ERROR, "Restarting in %lu ms", BOOT_OOM_RESTART_DELAY_MS);
     delay(BOOT_OOM_RESTART_DELAY_MS);
-    esp_restart();
+    system_restart(SYSTEM_RESTART_BOOT_OOM, step->name);
   }
 }
 
@@ -242,10 +325,14 @@ static void boot_log_fault_summary(const system_boot_status_t* bs){
   }
 }
 
-void setup(){
+/**
+ * @brief Runs the boot table and logs the summary. One return path per outcome;
+ * setup() wraps it with the boot watchdog entry.
+ */
+static void boot_run(void){
   system_boot_reset();
   size_t stepCount = boot_build_steps();
-  bool recoveryFailed = system_boot_run(gBootSteps, stepCount, boot_step_result);
+  bool recoveryFailed = system_boot_run_gated(gBootSteps, stepCount, boot_step_result, boot_field_enabled);
 
   const config_status_t* cs = config_get_status();
   if(cs != NULL && config_has_faults(cs)){
@@ -257,8 +344,12 @@ void setup(){
   }
 
   const system_boot_status_t* bs = system_get_boot_status();
+  if(bs->safeMode){
+    boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %u field steps not run; hotspot, portal and Wi-Fi only",
+             (unsigned)bs->notRunTotal);
+  }
   if(!bs->degraded){
-    boot_log(LOG_LEVEL_INFO, "Boot complete");
+    boot_log(LOG_LEVEL_INFO, "Boot complete%s", bs->safeMode ? " (safe mode)" : "");
     system_boot_mark_complete();
     return;
   }
@@ -271,8 +362,53 @@ void setup(){
   if(status != SYS_OK){
     boot_log(LOG_LEVEL_WARN, "System fault event not posted (%d)", (int)status);
   }
-  boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults)", (unsigned)bs->faultTotal);
+  boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults%s)", (unsigned)bs->faultTotal,
+           bs->safeMode ? ", safe mode" : "");
   system_boot_mark_complete();
 }
 
-void loop(){}
+void setup(){
+  // Registered before the table runs; the monitor (started by the "monitor
+  // start" step) checks it from then on. Without owner: only the step hook
+  // beats it, by id. Registration cannot fail on an empty table; if it does,
+  // boot runs unwatched (the logger is not up yet: straight to Serial).
+  sys_status_t st = system_monitor_watch("boot", BOOT_WATCH_BUDGET_MS, &gBootWatch);
+  if(st != SYS_OK){
+    gBootWatch = SYSTEM_WATCH_ID_NONE;
+    boot_log(LOG_LEVEL_WARN, "Boot watchdog not registered (%d)", (int)st);
+  }
+
+  boot_run();
+
+  if(gBootWatch != SYSTEM_WATCH_ID_NONE){
+    (void)system_monitor_unwatch(gBootWatch);
+    gBootWatch = SYSTEM_WATCH_ID_NONE;
+  }
+
+  // Serial fault console for hardware tests (normal and safe mode). An empty
+  // inline function unless built with GATEWAY_FAULT_INJECTION (fault env only).
+  system_fault_inject_start();
+}
+
+/**
+ * @brief Ends the Arduino loopTask after setup() (ISS-005).
+ *
+ * The core runs loop() back to back at priority 1 on core 1 (plus
+ * serialEventRun(), which does nothing here: no serialEvent() is defined).
+ * An empty loop() busy-loops and starves core 1's idle task, so IDLE1 could
+ * not be on the hardware task watchdog. Every service runs in its own task;
+ * nothing uses loopTask after setup() (no enableLoopWDT(), no serialEvent).
+ * Deleting it also frees its 8 KB stack. loopTaskHandle in the core then
+ * dangles; nothing of ours uses it.
+ *
+ * IDLE1 joins the hardware task watchdog here, not at "monitor start": until
+ * now this task ran every boot step on core 1, and a long CPU-bound step could
+ * have starved IDLE1 past the TWDT timeout (boot hangs are covered by the
+ * "boot" software watchdog entry). From the next line on, nothing of ours
+ * busy-loops at low priority on core 1. A failure is logged and reported
+ * (idle1Watched); it changes nothing else.
+ */
+void loop(){
+  (void)system_monitor_watch_idle1();
+  vTaskDelete(NULL);
+}

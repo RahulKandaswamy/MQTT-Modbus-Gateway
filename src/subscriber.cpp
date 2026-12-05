@@ -4,6 +4,7 @@
 #include "protocol_dispatcher.h"
 
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "SUBSCRIBER"
 
@@ -12,8 +13,9 @@
 #define SUBSCRIBER_RX_TIMEOUT_MS 1000u
 
 /* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
- * is full (literal 500 ticks in protocol_dispatcher.cpp). */
-#define SUBSCRIBER_DISPATCH_WAIT_MS 500u
+ * is full. Taken from the dispatcher, so raising its wait grows the stop and
+ * watchdog math below (and the static_asserts fail if they no longer fit). */
+#define SUBSCRIBER_DISPATCH_WAIT_MS PROTOCOL_DISPATCHER_POST_WAIT_MS
 
 #define SUBSCRIBER_STOP_MARGIN_MS 2000u
 
@@ -30,6 +32,20 @@
 
 static_assert(SUBSCRIBER_STOP_TIMEOUT_MS > SUBSCRIBER_RX_TIMEOUT_MS + SUBSCRIBER_DISPATCH_WAIT_MS,
               "subscriber stop timeout must cover one loop iteration");
+
+/* Software watchdog (ISS-005): longest gap between two beats is one
+ * mqtt_subscribe() that waits for the esp-mqtt lock behind another network
+ * operation and then writes (2 x network timeout = 20 s); 30 s = 1.5x that. */
+#define SUBSCRIBER_WATCH_BUDGET_MS 30000u
+
+static_assert(SUBSCRIBER_WATCH_BUDGET_MS >= 2u * MQTT_NETWORK_TIMEOUT_MS + SUBSCRIBER_RX_TIMEOUT_MS +
+                                            SUBSCRIBER_DISPATCH_WAIT_MS + SUBSCRIBER_STOP_MARGIN_MS,
+              "subscriber watchdog budget must cover a subscribe queued behind another network operation");
+static_assert(SUBSCRIBER_WATCH_BUDGET_MS > SUBSCRIBER_STOP_TIMEOUT_MS,
+              "a stop that subscriber_stop() still waits for must not trip the watchdog");
+static_assert(SUBSCRIBER_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              SUBSCRIBER_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static QueueHandle_t gQueue = NULL;
 static system_task_t gTask;
@@ -70,7 +86,8 @@ static void subscriberTask(void *pv){
 
   LOG_INFO(MODULE, "Task started");
   // Each mqtt_subscribe() is synchronous under the esp-mqtt lock (up to the
-  // network timeout, see SUBSCRIBER_STOP_TIMEOUT_MS): check the run flag per topic.
+  // network timeout, see SUBSCRIBER_STOP_TIMEOUT_MS): check the run flag per topic
+  // (which also beats the watchdog, SUBSCRIBER_WATCH_BUDGET_MS).
   for(uint16_t i=0; i<tag_count(); i++){
     if(!system_task_should_run(&gTask)) break;
     const tag_config_t *tag = tag_get_at(i);
@@ -168,6 +185,10 @@ sys_status_t subscriber_init(){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, SUBSCRIBER_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   if(gQueue == NULL) gQueue = xQueueCreate(30, sizeof(mqtt_msg_t));

@@ -8,9 +8,11 @@
  */
 #include "acquisition.h"
 #include "logger.h"
+#include "protocol_dispatcher.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "ACQUISITION"
 
@@ -20,25 +22,51 @@
 #define ACQ_RESPONSE_WAIT_MS 500u
 
 /* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
- * is full (literal 500 ticks in protocol_dispatcher.cpp; 1 tick = 1 ms on this
- * target). */
-#define ACQ_DISPATCH_WAIT_MS 500u
+ * is full. Taken from the dispatcher, so raising its wait grows the gap, stop
+ * and watchdog math below (and the static_asserts fail if they no longer fit). */
+#define ACQ_DISPATCH_WAIT_MS PROTOCOL_DISPATCHER_POST_WAIT_MS
+
+/* Log lines in the longest gap below (dispatcher "Queue full" + "Failed to
+ * dispatch" for the last tag, then a lock-timeout or read-error line), each
+ * counted as a logger mutex wait plus one blocked HWCDC write (its default tx
+ * timeout is 100 ms, the same as LOGGER_LOCK_TIMEOUT_MS). */
+#define ACQ_LOG_LINES_PER_GAP 3u
+
+/* Longest legitimate gap between two system_task_should_run(&gTask) calls:
+ * the last tag of a scan (one dispatcher post) followed by one response wait
+ * and one tag_runtime lock timeout, plus the log lines: 2.6 s. Every other
+ * gap is shorter (one post per tag, or one wait + lock per loop pass). There
+ * is no long sleep: the scan interval is polled through the response wait. */
+#define ACQ_LONGEST_GAP_MS (ACQ_DISPATCH_WAIT_MS + ACQ_RESPONSE_WAIT_MS + \
+                            TAG_RUNTIME_LOCK_TIMEOUT_MS +                    \
+                            ACQ_LOG_LINES_PER_GAP * 2u * LOGGER_LOCK_TIMEOUT_MS)
 
 /* Bound for acquisition_stop(). The run flag is checked before every tag of a
- * scan and before every response wait, so after a stop request the task blocks
- * for at most one of:
- *  - one protocol_dispatcher_post(): ACQ_DISPATCH_WAIT_MS = 500 ms, or
- *  - one response wait (ACQ_RESPONSE_WAIT_MS = 500 ms) plus handling that one
- *    response (tag_runtime lock, held for microseconds by its users).
- * 500 ms + 4x margin for logging and scheduling on a busy core 1 = 2 s. Not
- * covered: a log line blocked on a full USB-CDC buffer (ISS-024); stop() then
+ * scan and before every response wait, so a stop request is seen within one
+ * gap (ACQ_LONGEST_GAP_MS, 2.6 s). Then the task logs "Task stopped" (one
+ * more log line) and exits; the remaining 1 s covers scheduling on a busy
+ * core 1: 2.6 + 0.2 + 1 = 3.8 s. Not covered: a log line blocked on a full
+ * USB-CDC buffer for longer than the HWCDC tx timeout (ISS-024); stop() then
  * returns SYS_ERR_TIMEOUT and can be called again. */
-#define ACQ_STOP_TIMEOUT_MS 2000u
+#define ACQ_STOP_TIMEOUT_MS (ACQ_LONGEST_GAP_MS + 2u * LOGGER_LOCK_TIMEOUT_MS + 1000u)
 
-static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_DISPATCH_WAIT_MS,
-              "acquisition stop timeout must cover one blocked dispatcher post");
-static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_RESPONSE_WAIT_MS,
-              "acquisition stop timeout must cover one response wait");
+static_assert(ACQ_STOP_TIMEOUT_MS > ACQ_LONGEST_GAP_MS,
+              "acquisition stop timeout must cover the longest gap between run flag checks");
+static_assert(ACQ_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
+              "system_task_stop clamps longer timeouts");
+
+/* Software watchdog (ISS-005): 10 s, about 4x the longest gap (2.6 s, all
+ * bounded waits; normally ~0.5 s). Restarts on a hang in a library call
+ * (dispatcher queue, logger) or a loop that stops checking the run flag. */
+#define ACQ_WATCH_BUDGET_MS 10000u
+
+static_assert(ACQ_WATCH_BUDGET_MS >= 3u * ACQ_LONGEST_GAP_MS,
+              "acquisition watchdog budget must leave a wide margin over the longest gap between beats");
+static_assert(ACQ_WATCH_BUDGET_MS > ACQ_STOP_TIMEOUT_MS,
+              "a stop that acquisition_stop() still waits for must not trip the watchdog");
+static_assert(ACQ_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              ACQ_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static QueueHandle_t gAcqResponseQueue = NULL;
 static acquisition_config_t gConfig;
@@ -117,19 +145,26 @@ static void acquisition_task(void* pvParameters){
     if(xQueueReceive(gAcqResponseQueue, &response, pdMS_TO_TICKS(ACQ_RESPONSE_WAIT_MS)) == pdPASS){
       tag_runtime_t* runtime_tag = tag_runtime_get(response.tagId);
 
-      if(runtime_tag != NULL){
-        if(tag_runtime_lock() == SYS_OK){
-          if(response.status == SYS_OK){
-            runtime_tag->value = response.value;
-            runtime_tag->valid = true;
-            runtime_tag->timestamp = millis();
-            runtime_tag->changed = true;
-          }
-          else {
-            runtime_tag->valid = false;
-            LOG_ERROR(MODULE, "Protocol read error for tag %s", runtime_tag->config->name);
-          }
-          tag_runtime_unlock();
+      // On a lock timeout (logged by tag_runtime) this response is dropped and
+      // nothing is written; the next scan reads the tag again.
+      if(runtime_tag != NULL && tag_runtime_lock() == SYS_OK){
+        if(response.status == SYS_OK){
+          runtime_tag->value = response.value;
+          runtime_tag->valid = true;
+          runtime_tag->timestamp = millis();
+          runtime_tag->changed = true;
+        }
+        else {
+          runtime_tag->valid = false;
+        }
+        // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task
+        // (initialised, and this task holds the mutex).
+        (void)tag_runtime_unlock();
+
+        // Logged after the unlock (no logging under a lock, firmware-conventions §4).
+        // config is set once in tag_runtime_init() and never changes.
+        if(response.status != SYS_OK){
+          LOG_ERROR(MODULE, "Protocol read error for tag %s", runtime_tag->config->name);
         }
       }
     }
@@ -156,6 +191,10 @@ sys_status_t acquisition_init(const acquisition_config_t* cfg){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, ACQ_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(acquisition_config_t));

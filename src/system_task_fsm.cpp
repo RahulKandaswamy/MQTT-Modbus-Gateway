@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include "system_watch.h"
+
 /* Lifecycle rules: see include/system_task_fsm.h. Pure logic, host-tested in
  * test/test_system_task. */
 
@@ -78,6 +80,16 @@ sys_status_t system_task_check_params(const char* name, uint32_t stackBytes, uin
   if (priority < 1u || priority > SYSTEM_TASK_MAX_PRIORITY) return SYS_ERR_INVALID_PARAM;
   if (core != 0 && core != 1) return SYS_ERR_INVALID_PARAM;
   return SYS_OK;
+}
+
+sys_status_t system_task_check_watch_budget(uint32_t budgetMs) {
+  if (budgetMs == 0u || system_watch_budget_ok(budgetMs)) return SYS_OK;
+  return SYS_ERR_INVALID_PARAM;
+}
+
+uint32_t system_task_wait_slice(uint32_t remaining, bool forever, uint32_t maxSlice) {
+  if (forever) return maxSlice;
+  return remaining < maxSlice ? remaining : maxSlice;
 }
 
 const char* system_task_phase_name(system_task_phase_t phase) {

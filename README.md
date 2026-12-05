@@ -152,6 +152,48 @@ flashed without `uploadfs`) is formatted with the fault "LittleFS empty, formatt
 boot)" and `fsFormatted: false`, since nothing was lost. The portal itself is part of the
 firmware and is never affected.
 
+### Watchdog, crash loops and safe mode
+
+Every service task has its own software watchdog (ADR 0012): a task that stops making
+progress for longer than its budget (10–90 s, per task) restarts the gateway, and the restart
+names the task. A task spinning on either CPU core, or a hung monitor, is caught by the
+hardware task watchdog (10 s).
+
+Each boot records why the previous run ended (`crash`, `planned`, `power`, `brownout`,
+`other`). After **3 crashes in a row** without 10 minutes of normal running in between, the
+gateway boots in **safe mode**: setup hotspot, Wi-Fi and the portal only; Modbus, MQTT and
+acquisition are not started. The dashboard shows a banner with the reason. Safe mode ends
+by itself after 60 minutes (one normal attempt), or with **Restart normally** on the
+dashboard; a portal save, the Reboot button and a power cycle also give one normal attempt.
+If that attempt crashes again before it has run 10 minutes, the next boot is safe mode again.
+
+`GET /api/system` adds (existing fields unchanged):
+
+```json
+"boot":     { ..., "safeMode": true, "notRunTotal": 9 },
+"health":   { "initialized": true, "resetReason": "software", "resetClass": "crash",
+              "restartNote": { "cause": "health_watchdog", "detail": "acquisition", "uptimeS": 95 },
+              "bootCount": 20, "crashCount": 3, "brownoutCount": 1, "crashStreak": 3,
+              "lastCrash": { "reason": "software", "cause": "health_watchdog", "detail": "acquisition",
+                             "description": "task watchdog (acquisition)", "uptimeS": 95, "boot": 19 },
+              "safeMode": { "active": true, "reason": "3 crashes in a row, last: task watchdog (acquisition)",
+                            "retryInS": 3540 },
+              "stable": false, "storageOk": true, "recordReset": false },
+"watchdog": { "running": true, "hwWdtOk": true, "hwWdtTimeoutS": 10, "idle1Watched": true,
+              "watchCount": 7, "stackMinFreeBytes": 2412 },
+"logDropped": 0
+```
+
+`restartNote` is present only when the previous run left one (`cause` `none` is the uptime
+breadcrumb a crash leaves), `lastCrash` only when `crashCount > 0`, `storageErr` only when
+`storageOk` is false; before the record is read `health` is `{"initialized":false}`. Restart
+causes: `planned` (detail `web config`, `web tags`, `web reboot`), `user_normal_boot`
+(`web normal boot`), `safe_mode_retry`, `health_watchdog` (the task), `boot_oom` (the boot step).
+
+`POST /api/system/normal-boot` (login required, no body) answers `202` and restarts normally
+when safe mode is active, `409` when it is not (use `POST /api/reboot`), and `503` when a
+reboot is already pending.
+
 ### Saving configuration
 
 `POST /api/config` (system settings, JSON body, max 16 KB) and `POST /api/upload-tags`

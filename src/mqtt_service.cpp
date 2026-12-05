@@ -7,6 +7,8 @@
 #include "system_events.h"
 #include "event_service.h"
 #include "system_task.h"
+#include "system_watch.h"
+#include "lwip/dns.h"  // DNS_MAX_SERVERS / retry timing for the watchdog budget
 
 #define MODULE "MQTT-CLIENT"
 #define MAX_URI_LENGTH 64
@@ -15,14 +17,41 @@
  * unnoticed while the queue is empty (stop() cannot wake a queue receive). */
 #define MQTT_TX_RECEIVE_TIMEOUT_MS 1000u
 
+/* esp-mqtt task read poll while CONNECTED (MQTT_POLL_READ_TIMEOUT_MS in the
+ * esp-mqtt of IDF 4.4): after esp_mqtt_client_stop() it notices the stop
+ * within this. */
+#define MQTT_ESP_READ_POLL_MS 1000u
+
 /* Pause before the second forceStop() in the task cleanup (see stop_client()):
- * longer than the esp-mqtt read poll (1 s) so its task has seen the broken
+ * longer than the esp-mqtt read poll so its task has seen the broken
  * connection and left the CONNECTED state. */
 #define MQTT_FORCE_STOP_RETRY_DELAY_MS 1100u
 
-/* DNS lookup inside an esp-mqtt connect is not bounded by the network timeout
- * (lwIP retries a few seconds per server). Allowance, not measured. */
+static_assert(MQTT_FORCE_STOP_RETRY_DELAY_MS > MQTT_ESP_READ_POLL_MS,
+              "the forceStop() retry must wait out one esp-mqtt read poll");
+
+/* DNS lookup inside an esp-mqtt connect is not bounded by the network timeout.
+ * Allowance for the stop timeout: a slow server that answers. Not measured;
+ * the worst case is MQTT_DNS_WORST_MS. */
 #define MQTT_DNS_ALLOWANCE_MS 5000u
+
+/* Worst DNS lookup that still returns an address (used by the watchdog, which
+ * must not trip on it). lwIP asks the configured servers in turn, each
+ * DNS_MAX_RETRIES (4) times on its 1 s timer (DNS_TMR_INTERVAL): after 1, 1,
+ * 2 and 3 s, so 7 s per server that does not answer; the last one may answer
+ * just before its 7 s run out. Up to DNS_MAX_SERVERS servers (3 in this
+ * sdkconfig; DHCP may hand out that many): 21 s. */
+#define MQTT_DNS_PER_SERVER_MS 7000u
+#define MQTT_DNS_WORST_MS ((uint32_t)DNS_MAX_SERVERS * MQTT_DNS_PER_SERVER_MS)
+
+static_assert(DNS_MAX_RETRIES == 4 && DNS_TMR_INTERVAL == 1000,
+              "lwIP DNS retry timing changed: recompute MQTT_DNS_PER_SERVER_MS");
+static_assert(MQTT_DNS_WORST_MS >= MQTT_DNS_ALLOWANCE_MS,
+              "the worst DNS lookup cannot be shorter than the stop allowance");
+
+/* One log line on mqtt_task (logger_log: mutex wait + one blocked HWCDC write,
+ * whose default tx timeout equals LOGGER_LOCK_TIMEOUT_MS). */
+#define MQTT_LOG_LINE_MS (2u * LOGGER_LOCK_TIMEOUT_MS)
 
 #define MQTT_STOP_MARGIN_MS 2000u
 
@@ -37,8 +66,11 @@
  *   B, DISCONNECT write fails: 1 s + 10 s write + 1.1 s retry delay + 5 s         = 17.1 s
  * Bound = A + 2 s margin = 23 s (esp-mqtt code of IDF 4.4, not measured;
  * mqtt_stop() logs the real duration). Normal stops take ~1-3 s. Not covered: a
- * TLS connect where handshake and CONNACK each use most of the network timeout;
- * stop() then returns SYS_ERR_TIMEOUT and can be called again. */
+ * TLS connect where handshake and CONNACK each use most of the network timeout,
+ * a DNS lookup longer than MQTT_DNS_ALLOWANCE_MS, or a connect that succeeds
+ * during the stop and is followed by a slow DISCONNECT write (see
+ * MQTT_LONGEST_CALL_MS); stop() then returns SYS_ERR_TIMEOUT and can be called
+ * again. */
 #define MQTT_STOP_TIMEOUT_MS (MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_DNS_ALLOWANCE_MS + \
                               MQTT_NETWORK_TIMEOUT_MS + MQTT_RECONNECT_TIMEOUT_MS / 2u + \
                               MQTT_STOP_MARGIN_MS)
@@ -48,6 +80,54 @@ static_assert(MQTT_STOP_TIMEOUT_MS > MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_NETWORK_T
               "mqtt stop timeout must cover the failed-DISCONNECT path (B)");
 static_assert(MQTT_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
               "system_task_stop clamps longer timeouts");
+
+#define MQTT_MAX_MS(a, b) ((a) > (b) ? (a) : (b))
+
+/* After a connect attempt, a forceStop() waiting for the esp-mqtt lock finds:
+ *  - the connect failed: the esp-mqtt task exits from its reconnect wait,
+ *    <= MQTT_RECONNECT_TIMEOUT_MS / 2 (5 s);
+ *  - the connect succeeded: forceStop() writes DISCONNECT (<= network timeout)
+ *    and the esp-mqtt task exits after its read poll: 10 + 1 = 11 s.
+ * (A publish that waited for the lock instead writes once, <= network timeout.) */
+#define MQTT_AFTER_CONNECT_MS MQTT_MAX_MS(MQTT_NETWORK_TIMEOUT_MS + MQTT_ESP_READ_POLL_MS, \
+                                          MQTT_RECONNECT_TIMEOUT_MS / 2u)
+
+/* Longest single esp-mqtt call of mqtt_task: a forceStop() (or a publish) that
+ * waits on the esp-mqtt API lock while a TLS connect holds it (DNS + TCP
+ * connect + TLS handshake + CONNACK, each but DNS bounded by the network
+ * timeout), then MQTT_AFTER_CONNECT_MS:
+ *   21 s DNS (MQTT_DNS_WORST_MS) + 30 s + 11 s = 62 s
+ *   (with the 5 s DNS allowance: 46 s; normally well under 1 s).
+ * The case MQTT_STOP_TIMEOUT_MS leaves to a stop retry. Estimate from the
+ * esp-mqtt code of IDF 4.4, not measured. */
+#define MQTT_LONGEST_CALL_MS (MQTT_DNS_WORST_MS + 3u * MQTT_NETWORK_TIMEOUT_MS + \
+                              MQTT_AFTER_CONNECT_MS)
+
+/* Longest gap between two watchdog beats of mqtt_task: one MQTT_LONGEST_CALL_MS
+ * plus what runs between the previous beat and it, the longer of
+ *  - publish path: the 1 s TX queue wait, then (after the publish) one log line;
+ *  - second forceStop() in stop_client(): the 1.1 s retry delay (stop_client()
+ *    beats after each stop, so only one forceStop() counts).
+ * 62 + 1.2 = 63.2 s. */
+#define MQTT_LONGEST_GAP_MS (MQTT_LONGEST_CALL_MS +                                         \
+                             MQTT_MAX_MS(MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_LOG_LINE_MS, \
+                                         MQTT_FORCE_STOP_RETRY_DELAY_MS))
+
+/* Software watchdog (ISS-005): 90 s, about 1.4x the worst gap (63.2 s: three
+ * DNS servers of which only the last answers, at the end of its retries, then
+ * a TLS connect that uses the full network timeout three times, all during a
+ * stop). Normal gaps are about 1 s. The earlier 60 s left only ~4 s over two
+ * slow DNS servers and would trip with three; a hung mqtt_task is still
+ * caught, 30 s later. */
+#define MQTT_WATCH_BUDGET_MS 90000u
+
+static_assert(MQTT_WATCH_BUDGET_MS >= MQTT_LONGEST_GAP_MS + MQTT_NETWORK_TIMEOUT_MS,
+              "mqtt watchdog budget must cover the longest gap plus a network timeout of margin");
+static_assert(MQTT_WATCH_BUDGET_MS > MQTT_STOP_TIMEOUT_MS + MQTT_STOP_MARGIN_MS,
+              "a stop that mqtt_stop() still waits for must not trip the watchdog");
+static_assert(MQTT_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              MQTT_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static QueueHandle_t gTxQueue = NULL;
 static system_task_t gTask;
@@ -186,13 +266,17 @@ sys_status_t mqtt_publish(const mqtt_msg_t *msg){
  * returns no status, so if it was connected, wait until the esp-mqtt task has
  * seen the broken link (left CONNECTED) and stop again. When the first stop
  * worked, the second one only logs "Client asked to stop, but was not started"
- * plus an ESP_ERROR_CHECK line: harmless. */
+ * plus an ESP_ERROR_CHECK line: harmless.
+ * Runs on mqtt_task: beats its watchdog after each stop, so the budget has to
+ * cover one forceStop(), not both (MQTT_WATCH_BUDGET_MS). */
 static void stop_client(void){
   bool wasConnected = gClient.connected();
   gClient.forceStop();
+  system_task_beat(&gTask);
   if(wasConnected){
     vTaskDelay(pdMS_TO_TICKS(MQTT_FORCE_STOP_RETRY_DELAY_MS));
     gClient.forceStop();
+    system_task_beat(&gTask);
   }
 }
 
@@ -252,6 +336,10 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, MQTT_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(mqtt_config_t));

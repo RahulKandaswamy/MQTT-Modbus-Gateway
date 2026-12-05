@@ -3,13 +3,15 @@
 
 /**
  * @file web_status.h
- * @brief Host-testable JSON building for the fault objects of GET /api/system.
+ * @brief Host-testable JSON building for GET /api/system (fault, health and
+ *        watchdog objects) and the decision of POST /api/system/normal-boot.
  *
- * No Arduino / PsychicHttp / LittleFS dependencies. web_server.cpp reads the
- * status pointers (config_get_status(), system_get_boot_status(),
- * system_boot_is_complete()) and passes them in.
+ * No Arduino / PsychicHttp / LittleFS / ESP-IDF dependencies. web_server.cpp
+ * reads the status (config_get_status(), system_get_boot_status(),
+ * system_boot_is_complete(), system_health_get(), system_monitor_get_status(),
+ * logger_dropped_count(), the uptime) and passes plain copies in.
  *
- * Shape (fixed: the portal and other clients rely on it):
+ * Shape (fixed: the portal and other clients rely on it; additions only):
  *   "config": { "ok", "fsMounted", "fsFormatted", "system": "file"|"defaults",
  *               "tags": "file"|"defaults", "systemFromBackup",
  *               "tagsFromBackup", "tagsLoaded", "tagsSkipped",
@@ -18,29 +20,61 @@
  *    fsFormatted: the filesystem was unreadable and formatted at this boot,
  *    every config file and backup was erased (ISS-029).)
  *   "boot":   { "complete", "degraded", "recoveryFailed", "faultTotal",
+ *               "safeMode", "notRunTotal",
  *               "faults": [ { "step", "status", "skipped", "error" }, ... ] }
+ *   (safeMode / notRunTotal: the boot runner's field gate kept notRunTotal
+ *    FIELD steps from running. The authoritative safe-mode state is
+ *    health.safeMode.)
+ *   "health": { "initialized", "resetReason", "resetClass",
+ *               "restartNote": { "cause", "detail", "uptimeS" }   (only if a
+ *                              valid note was read at this boot),
+ *               "bootCount", "crashCount", "brownoutCount", "crashStreak",
+ *               "lastCrash": { "reason", "cause", "detail", "description",
+ *                              "uptimeS", "boot" }   (only if crashCount > 0),
+ *               "safeMode": { "active", "reason", "retryInS" },
+ *               "stable", "storageOk", "storageErr" (only if !storageOk),
+ *               "recordReset" }
+ *   (ISS-005, system_health.h. Names are the system_*_name() strings.
+ *    Before system_health_boot() ran: { "initialized": false } only.
+ *    safeMode.reason is "" and retryInS 0 when not active; retryInS is the
+ *    time left until the automatic normal attempt, rounded up, >= 0.)
+ *   "watchdog": { "running", "hwWdtOk", "hwWdtTimeoutS", "idle1Watched",
+ *                 "watchCount", "stackMinFreeBytes" }   (system_monitor.h)
+ *   "logDropped": <log lines dropped since boot, logger busy>
  *
  * Strings are copied into the document (bounded by their buffer size, always
  * NUL-terminated) with every byte outside printable ASCII replaced by '?', so
  * the output is valid JSON even if a status buffer were corrupt, and the
- * worst case size is known (WEB_STATUS_JSON_MAX_LEN).
+ * worst case size is known (WEB_STATUS_JSON_MAX_LEN,
+ * WEB_STATUS_HEALTH_JSON_MAX_LEN).
  */
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include <ArduinoJson.h>
 
 #include "config_parse.h"
 #include "system_boot.h"
 #include "system_err.h"
+#include "system_health.h"
+#include "system_monitor.h"
 
 /* Upper bound of the serialized "config" and "boot" members together
  * (keys, values, the comma between them; not the enclosing braces):
  * 8 config faults of 63 chars that all need escaping, 8 boot faults with
  * 23-char step names that all need escaping, every number at its widest.
- * Measured worst case is 2210 bytes; checked by test_web_status. */
+ * Measured worst case is 2245 bytes; checked by test_web_status. */
 #define WEB_STATUS_JSON_MAX_LEN 2304
+
+/* Upper bound of the serialized "health", "watchdog" and "logDropped"
+ * members together, including the comma that joins them to the members
+ * above (not the enclosing braces): every string at its buffer length made of
+ * characters that all need escaping ('"', 2 bytes each), the longest names,
+ * every number at its widest. Measured worst case is 1029 bytes; checked by
+ * test_web_status. */
+#define WEB_STATUS_HEALTH_JSON_MAX_LEN 1152
 
 /* Fixed name per sys_status_t: SYS_OK "ok", SYS_ERR_FAIL "fail",
  * SYS_ERR_INVALID_PARAM "invalid_param", SYS_ERR_INVALID_STATE
@@ -68,5 +102,42 @@ void web_status_add_config(JsonObject root, const config_status_t* cs);
  * faultTotal may be ahead of the list while boot is not complete.
  * No-op if root is null or bs is NULL. */
 void web_status_add_boot(JsonObject root, const system_boot_status_t* bs, bool complete);
+
+/* Adds root["health"] built from *h (a copy from system_health_get()).
+ * uptimeMs: milliseconds since this boot (the clock system_health_tick()
+ * gets), for safeMode.retryInS. No-op if root is null or h is NULL. */
+void web_status_add_health(JsonObject root, const system_health_snapshot_t* h, uint64_t uptimeMs);
+
+/* Adds root["watchdog"] built from *m (a copy from
+ * system_monitor_get_status()) and root["logDropped"] = logDropped
+ * (logger_dropped_count()). m NULL: only logDropped. No-op if root is null. */
+void web_status_add_watchdog(JsonObject root, const system_monitor_status_t* m,
+                             uint32_t logDropped);
+
+/* Seconds until the automatic normal-boot attempt of safe mode
+ * (SYSTEM_SAFE_MODE_RETRY_MS of uptime), rounded up; 0 once it is due. */
+uint32_t web_status_safe_mode_retry_in_s(uint64_t uptimeMs);
+
+/* ------------------------------------------- POST /api/system/normal-boot
+ *
+ * Restarts a gateway in safe mode for one normal attempt (restart cause
+ * SYSTEM_RESTART_USER_NORMAL_BOOT), from the web reboot timer.
+ *
+ * web_status_normal_boot_gate(): what to do with the request.
+ *   reboot pending  -> 503 {"status":"error","message":"Device is rebooting"}
+ *                      (as every other POST while a reboot is pending)
+ *   not safe mode   -> 409 {"status":"error","error":"not in safe mode",
+ *                           "message":"Not in safe mode: use Reboot instead"}
+ *   otherwise       -> 0: schedule the reboot, then reply with
+ *                      web_status_normal_boot_reply().
+ * web_status_normal_boot_reply(): scheduled -> 202
+ *   {"status":"ok","rebooting":true,"message":"Restarting in normal mode..."};
+ *   not scheduled -> 500 {"status":"error","rebooting":false,
+ *                         "message":"Reboot could not be scheduled"}.
+ * The body is written to out (NUL-terminated; "" if it does not fit; may be
+ * NULL). WEB_STATUS_NORMAL_BOOT_JSON_MAX_LEN bytes are always enough. */
+#define WEB_STATUS_NORMAL_BOOT_JSON_MAX_LEN 112
+int web_status_normal_boot_gate(bool rebootPending, bool safeMode, char* out, size_t outSize);
+int web_status_normal_boot_reply(bool scheduled, char* out, size_t outSize);
 
 #endif

@@ -10,9 +10,8 @@ import { registerPage, navigate, setConfigData } from './utils/router.js';
 import { validateRequired } from './utils/validation.js';
 import { icons } from './utils/icons.js';
 import { apiGet, apiPost, describeFailure } from './api/client.js';
-
-// The device restarts about 1.5 s after replying; reload once it is back.
-const RELOAD_AFTER_REBOOT_MS = 5000;
+import { RELOAD_AFTER_REBOOT_MS } from './api/system.js';
+import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from './utils/reboot.js';
 
 import * as dashboardPage from './pages/dashboard.js';
 import * as wifiPage from './pages/wifi.js';
@@ -106,8 +105,7 @@ async function handleSave() {
   allPages.forEach(p => { if (p.getData) Object.assign(config, p.getData()); });
 
   const btnSave = document.getElementById('btn-save');
-  const btnReboot = document.getElementById('btn-reboot');
-  btnSave.disabled = true; btnReboot.disabled = true;
+  const unlock = lockActionButtons();  // save, reboot and normal-boot
   btnSave.innerHTML = `<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" style="animation:spin 1s linear infinite"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg> Saving...`;
 
   try {
@@ -116,52 +114,66 @@ async function handleSave() {
       // Saved. The device reboots unless it says it could not schedule that.
       if (res.body && res.body.rebooting === false) {
         showToast(res.body.message || 'Saved. Reboot the device to apply.', 'warning');
-        resetSaveBtn();
+        resetSaveBtn(unlock);
       } else {
+        markRebootPending();
         showToast('Configuration saved \u2014 gateway rebooting', 'success');
         btnSave.textContent = 'Rebooting...';
         setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
       }
+    } else if (isRebootPendingReply(res)) {
+      // 503: a reboot is already running (another tab, normal boot). Nothing
+      // was saved; no reload here, so the values entered stay visible.
+      markRebootPending();
+      showToast('Not saved: the gateway is rebooting. Reload the page when it is back and save again.',
+        'error');
+      btnSave.textContent = 'Rebooting...';
     } else {
       // 400 rejected (with the reasons), 409 busy, 413 too large,
       // 500 storage failure, 503 out of memory / not ready: nothing changed.
       const { message, details } = describeFailure(res, 'Save failed');
       showToast(message, 'error', details);
-      resetSaveBtn();
+      resetSaveBtn(unlock);
     }
   } catch (e) {
     showToast('Connection error', 'error');
-    resetSaveBtn();
+    resetSaveBtn(unlock);
   }
 }
 
-function resetSaveBtn() {
-  const btnSave = document.getElementById('btn-save');
-  const btnReboot = document.getElementById('btn-reboot');
-  btnSave.disabled = false; btnReboot.disabled = false;
-  btnSave.innerHTML = `${icons.check} Save Configuration`;
-  btnReboot.innerHTML = `${icons.refresh} Reboot Gateway`;
+// After a failed request: re-enables the buttons that request disabled
+// (`unlock` from lockActionButtons) and restores the labels; nothing while a
+// reboot is pending.
+function resetSaveBtn(unlock) {
+  unlock();
+  if (isRebootPending()) return;
+  document.getElementById('btn-save').innerHTML = `${icons.check} Save Configuration`;
+  document.getElementById('btn-reboot').innerHTML = `${icons.refresh} Reboot Gateway`;
 }
 
 async function handleReboot() {
   if (!confirm('Reboot the gateway? Active connections will be dropped.')) return;
-  const btnSave = document.getElementById('btn-save');
   const btnReboot = document.getElementById('btn-reboot');
-  btnSave.disabled = true; btnReboot.disabled = true;
+  const unlock = lockActionButtons();  // save, reboot and normal-boot
   btnReboot.textContent = 'Rebooting...';
   try {
     const res = await apiPost('/api/reboot');
     if (res.ok) {
+      markRebootPending();
       showToast('Reboot command dispatched', 'success');
+      setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
+    } else if (isRebootPendingReply(res)) {
+      markRebootPending();  // 503: one is already running
+      showToast('The gateway is already rebooting', 'warning');
       setTimeout(() => window.location.reload(), RELOAD_AFTER_REBOOT_MS);
     } else {
       const { message, details } = describeFailure(res, 'Reboot failed');
       showToast(message, 'error', details);
-      resetSaveBtn();
+      resetSaveBtn(unlock);
     }
   } catch (e) {
     showToast('Connection error', 'error');
-    resetSaveBtn();
+    resetSaveBtn(unlock);
   }
 }
 

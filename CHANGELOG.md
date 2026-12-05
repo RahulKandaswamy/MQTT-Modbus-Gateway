@@ -48,12 +48,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - Stopping MQTT can no longer hang forever waiting for a disconnect event; MQTT commands
   queued before a disconnect are no longer written to actuators after a reconnect (ISS-006).
 - Wi-Fi state values no longer clash with the dispatcher's in logs (ISS-022).
+- A service task that hangs (a lock that is never released, a library call that never
+  returns) no longer leaves the gateway looking alive without sending data: every service
+  task has its own software watchdog and the gateway restarts, naming the task. Core 1 is now
+  watched by the hardware task watchdog too (ISS-005, ADR 0012).
+- A crash loop no longer restarts forever: after 3 crashes in a row the gateway boots in safe
+  mode (hotspot, Wi-Fi and portal only) and retries a normal boot every 60 minutes (ISS-005).
+- The logger, the tag value store and the Modbus client no longer wait forever for their
+  locks (100 ms, 1 s, 1 s); a log line that cannot be written in time is dropped and counted
+  (`logDropped`) (ISS-005).
+- Stopping the Modbus request dispatcher no longer deletes its task while it may hold the
+  Modbus lock (ISS-041).
 - An empty portal username or password in `system_config.json` no longer turns off the portal
   login: at boot both fall back to the recovery login `admin` / `admin` and the fault
   "portal.… empty, defaults used" is reported in `/api/system`; the web server also refuses
   to set up the login with an empty credential (ISS-030).
 
 ### Added
+- `GET /api/system` reports why the previous run ended and the boot history (`health`:
+  reset reason, boot/crash/brownout counters, crash streak, last crash with the task name,
+  safe mode), the watchdog status (`watchdog`) and `logDropped`; `boot.safeMode` and
+  `boot.notRunTotal`. Existing fields are unchanged (ISS-005).
+- `POST /api/system/normal-boot` restarts normally from safe mode (409 outside safe mode).
+  The dashboard shows a safe-mode banner with a "Restart normally" button and a Device
+  Health card (ISS-005).
+- Build environment `esp32-s3-relay-1ch-faultinject` for hardware tests of the watchdog and
+  safe mode (serial fault console); not for production.
 - `GET /api/system` reports configuration problems (`config`) and boot step failures
   (`boot`); the portal dashboard shows them in a warning banner. Existing fields are unchanged.
 - At boot, an unusable `system_config.json` or `tag_config.json` falls back to its last good
@@ -96,6 +116,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - `GET /api/config` returns the configuration the device is running (defaults included,
   unknown keys dropped) instead of the stored file; it works when no file exists.
 - Boot mounts LittleFS with an explicit probe instead of `LittleFS.begin(true)`.
+- New first boot steps "health record" and "monitor start". The hardware task watchdog
+  timeout is 10 s instead of 5 s and also watches core 1; the Arduino `loop()` task is
+  deleted after setup. The device keeps a small boot record in NVS (namespace `health`).
+  Requests queued in the Modbus dispatcher are dropped when it restarts (ISS-005).
 
 ## [0.1.0] - 2026-11-17
 

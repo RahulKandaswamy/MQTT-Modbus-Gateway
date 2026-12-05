@@ -459,8 +459,151 @@ void test_null_table_with_count_reports_recovery_failed(void) {
   TEST_ASSERT_EQUAL(0, gHookCount);
 }
 
+// ------------------------------------------------------------ field gate (ISS-005)
+
+static bool gFieldEnabled = true;
+static int gGateCalls = 0;
+static bool gate(void) {
+  gGateCalls++;
+  return gFieldEnabled;
+}
+// A RECOVERY step that decides safe mode, like the "health record" step.
+static sys_status_t decide_safe_mode(void) {
+  gFieldEnabled = false;
+  return run_fake(0);
+}
+
+void test_gate_closed_field_steps_not_run_and_not_faults(void) {
+  gFieldEnabled = true;
+  gGateCalls = 0;
+  const boot_step_t steps[] = {
+      {"logger init", BOOT_GROUP_RECOVERY, fake1, {NULL, NULL}},
+      {"health record", BOOT_GROUP_RECOVERY, decide_safe_mode, {NULL, NULL}},
+      {"web server start", BOOT_GROUP_RECOVERY, fake2, {NULL, NULL}},
+      {"modbus init", BOOT_GROUP_FIELD, fake3, {NULL, NULL}},
+      {"acq init", BOOT_GROUP_FIELD, fake4, {NULL, NULL}},
+      {"wifi start", BOOT_GROUP_RECOVERY, fake5, {NULL, NULL}},
+      {"acq start", BOOT_GROUP_FIELD, fake4, {"acq init", NULL}},
+  };
+  bool recoveryFailed = system_boot_run_gated(steps, 7, hook, gate);
+
+  TEST_ASSERT_FALSE(recoveryFailed);
+  TEST_ASSERT_EQUAL(0, count_calls(3));
+  TEST_ASSERT_EQUAL(0, count_calls(4));
+  TEST_ASSERT_EQUAL(1, count_calls(5));  // RECOVERY after FIELD still runs
+  TEST_ASSERT_EQUAL(3, gGateCalls);      // asked at every FIELD step, never for RECOVERY
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_TRUE(s->safeMode);
+  TEST_ASSERT_EQUAL(3, s->notRunTotal);
+  TEST_ASSERT_FALSE(s->degraded);
+  TEST_ASSERT_FALSE(s->recoveryFailed);
+  TEST_ASSERT_EQUAL(0, s->faultCount);
+  TEST_ASSERT_EQUAL(0, s->faultTotal);
+  TEST_ASSERT_EQUAL(4, gHookCount);  // only the steps that ran
+  TEST_ASSERT_EQUAL_STRING("wifi start", gHookName[3]);
+}
+
+void test_gate_open_runs_everything(void) {
+  gFieldEnabled = true;
+  const boot_step_t steps[] = {
+      {"r", BOOT_GROUP_RECOVERY, fake0, {NULL, NULL}},
+      {"f", BOOT_GROUP_FIELD, fake1, {NULL, NULL}},
+      {"g", BOOT_GROUP_FIELD, fake2, {"f", NULL}},
+  };
+  TEST_ASSERT_FALSE(system_boot_run_gated(steps, 3, hook, gate));
+  TEST_ASSERT_EQUAL(3, gCallCount);
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_FALSE(s->safeMode);
+  TEST_ASSERT_EQUAL(0, s->notRunTotal);
+}
+
+void test_gate_null_same_as_plain_run(void) {
+  gResult[1] = SYS_ERR_FAIL;
+  const boot_step_t steps[] = {
+      {"r", BOOT_GROUP_RECOVERY, fake0, {NULL, NULL}},
+      {"f", BOOT_GROUP_FIELD, fake1, {NULL, NULL}},
+  };
+  TEST_ASSERT_FALSE(system_boot_run_gated(steps, 2, hook, NULL));
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_FALSE(s->safeMode);
+  TEST_ASSERT_EQUAL(1, s->faultCount);
+  TEST_ASSERT_EQUAL(2, gHookCount);
+}
+
+void test_gate_never_applies_to_recovery_steps(void) {
+  gFieldEnabled = false;
+  gGateCalls = 0;
+  const boot_step_t steps[] = {
+      {"a", BOOT_GROUP_RECOVERY, fake0, {NULL, NULL}},
+      {"b", BOOT_GROUP_RECOVERY, fake1, {"a", NULL}},
+  };
+  TEST_ASSERT_FALSE(system_boot_run_gated(steps, 2, hook, gate));
+  TEST_ASSERT_EQUAL(2, gCallCount);
+  TEST_ASSERT_EQUAL(0, gGateCalls);
+  TEST_ASSERT_FALSE(system_get_boot_status()->safeMode);
+}
+
+void test_gate_closed_field_failure_before_gate_still_recorded(void) {
+  // A FIELD step that ran (and failed) before the gate closed stays a fault.
+  gFieldEnabled = true;
+  gResult[1] = SYS_ERR_FAIL;
+  const boot_step_t steps[] = {
+      {"f1", BOOT_GROUP_FIELD, fake1, {NULL, NULL}},
+      {"decide", BOOT_GROUP_RECOVERY, decide_safe_mode, {NULL, NULL}},
+      {"f2", BOOT_GROUP_FIELD, fake2, {NULL, NULL}},
+  };
+  system_boot_run_gated(steps, 3, NULL, gate);
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_EQUAL(1, s->faultCount);
+  TEST_ASSERT_EQUAL_STRING("f1", s->faults[0].step);
+  TEST_ASSERT_TRUE(s->safeMode);
+  TEST_ASSERT_EQUAL(1, s->notRunTotal);
+  TEST_ASSERT_EQUAL(0, count_calls(2));
+}
+
+void test_recovery_depending_on_gated_field_step_is_skipped_fault(void) {
+  // Not allowed by the real table (test_system_boot_table); the runner still
+  // never runs a step on an unmet dependency.
+  gFieldEnabled = false;
+  const boot_step_t steps[] = {
+      {"f", BOOT_GROUP_FIELD, fake0, {NULL, NULL}},
+      {"r", BOOT_GROUP_RECOVERY, fake1, {"f", NULL}},
+  };
+  TEST_ASSERT_TRUE(system_boot_run_gated(steps, 2, NULL, gate));
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_EQUAL(0, gCallCount);
+  TEST_ASSERT_EQUAL(1, s->faultCount);
+  TEST_ASSERT_TRUE(s->faults[0].skipped);
+  TEST_ASSERT_TRUE(s->recoveryFailed);
+}
+
+void test_reset_clears_safe_mode(void) {
+  gFieldEnabled = false;
+  const boot_step_t steps[] = {{"f", BOOT_GROUP_FIELD, fake0, {NULL, NULL}}};
+  system_boot_run_gated(steps, 1, NULL, gate);
+  TEST_ASSERT_TRUE(system_get_boot_status()->safeMode);
+  system_boot_reset();
+  TEST_ASSERT_FALSE(system_get_boot_status()->safeMode);
+  TEST_ASSERT_EQUAL(0, system_get_boot_status()->notRunTotal);
+}
+
+void test_not_run_total_saturates(void) {
+  gFieldEnabled = false;
+  const boot_step_t steps[] = {{"f", BOOT_GROUP_FIELD, fake0, {NULL, NULL}}};
+  for (int i = 0; i < 300; i++) system_boot_run_gated(steps, 1, NULL, gate);
+  TEST_ASSERT_EQUAL(255, system_get_boot_status()->notRunTotal);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_gate_closed_field_steps_not_run_and_not_faults);
+  RUN_TEST(test_gate_open_runs_everything);
+  RUN_TEST(test_gate_null_same_as_plain_run);
+  RUN_TEST(test_gate_never_applies_to_recovery_steps);
+  RUN_TEST(test_gate_closed_field_failure_before_gate_still_recorded);
+  RUN_TEST(test_recovery_depending_on_gated_field_step_is_skipped_fault);
+  RUN_TEST(test_reset_clears_safe_mode);
+  RUN_TEST(test_not_run_total_saturates);
   RUN_TEST(test_all_ok_not_degraded_and_every_step_runs_once_in_order);
   RUN_TEST(test_status_pointer_is_stable_and_never_null);
   RUN_TEST(test_field_failure_later_steps_still_run_and_fault_recorded);
