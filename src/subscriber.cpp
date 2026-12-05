@@ -13,8 +13,9 @@
 #define SUBSCRIBER_RX_TIMEOUT_MS 1000u
 
 /* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
- * is full (literal 500 ticks in protocol_dispatcher.cpp). */
-#define SUBSCRIBER_DISPATCH_WAIT_MS 500u
+ * is full. Taken from the dispatcher, so raising its wait grows the stop and
+ * watchdog math below (and the static_asserts fail if they no longer fit). */
+#define SUBSCRIBER_DISPATCH_WAIT_MS PROTOCOL_DISPATCHER_POST_WAIT_MS
 
 #define SUBSCRIBER_STOP_MARGIN_MS 2000u
 
