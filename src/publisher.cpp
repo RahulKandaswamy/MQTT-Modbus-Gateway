@@ -21,9 +21,9 @@ static_assert(PUBLISHER_STOP_TIMEOUT_MS >= 2 * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
               "publisher stop timeout must cover one blocked mqtt_publish()");
 
 /* Software watchdog (ISS-005): beats per tag and per 1 s wait slice; longest
- * gap is one tag (tag_runtime lock, normally us, + JSON + one 500 ms
- * mqtt_publish() + a log line), < 1 s. 10 s = 10x that; a tag_runtime lock
- * that never returns (portMAX_DELAY) restarts the device. */
+ * gap is one tag (tag_runtime lock, normally us, bounded to
+ * TAG_RUNTIME_LOCK_TIMEOUT_MS = 1 s, + JSON + one 500 ms mqtt_publish() +
+ * a log line), about 2 s worst case. 10 s leaves a wide margin. */
 #define PUBLISHER_WATCH_BUDGET_MS 10000u
 
 static_assert(PUBLISHER_WATCH_BUDGET_MS >= 10u * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
