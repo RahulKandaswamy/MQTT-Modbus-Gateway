@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "WIFI"
 
@@ -38,6 +39,45 @@
 
 static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
               "system_task_stop clamps longer timeouts");
+
+/* Allowance for one WiFi.begin() or WiFi.disconnect(true) (Arduino-ESP32 2.0.17):
+ * a mode change (esp_wifi_set_mode AP <-> AP+STA; the soft-AP stays up), a few
+ * esp_wifi_* requests served by the Wi-Fi driver task and one DHCP client
+ * start/stop through the lwIP thread. None of them waits for the connection
+ * (no waitForConnectResult); normally milliseconds. Estimate, not measured. */
+#define WIFI_DRIVER_CALL_MS 2000u
+
+/* Log lines in the longest gap below (event_post's own error line, then the
+ * three cleanup WARNs), each a logger mutex wait plus one blocked USB-CDC write
+ * (both 100 ms, as counted in acquisition.cpp). */
+#define WIFI_LOG_LINES_PER_GAP 4u
+
+/* Longest legitimate gap between two system_task_should_run(&gTask) calls. The
+ * loop beats before and after every 1 s receive (should_run() beats also when
+ * it returns false), so a gap is one wifi_handle_msg() or wifi_task_cleanup().
+ * The cleanup is the longest: event_post(NETWORK_DOWN) + xTimerStop() +
+ * WiFi.disconnect(true) + log lines = 3.4 s. Every handler path does less: at
+ * most one event_post() (GOT_IP, + 4 lines) or one WiFi.begin()
+ * (RETRY_TIMEOUT, START, + 1 line); timer resets do not block (0 ticks). */
+#define WIFI_LONGEST_GAP_MS (WIFI_EVENT_POST_WAIT_MS + WIFI_TIMER_CMD_WAIT_MS + WIFI_DRIVER_CALL_MS + \
+                             WIFI_LOG_LINES_PER_GAP * 2u * LOGGER_LOCK_TIMEOUT_MS)
+
+/* Software watchdog (ISS-005): 15 s, over 4x the longest gap (3.4 s; normally
+ * well under 1 s) and above the stop bound. Restarts on a Wi-Fi driver, lwIP
+ * or event loop call that never returns, or a loop that stops checking the run
+ * flag. Covers the wifi task only: the event handler and the retry timer run
+ * on other tasks, and the soft-AP and portal do not depend on this task. */
+#define WIFI_WATCH_BUDGET_MS 15000u
+
+static_assert(WIFI_WATCH_BUDGET_MS >= 4u * WIFI_LONGEST_GAP_MS,
+              "wifi watchdog budget must leave a wide margin over the longest gap between beats");
+static_assert(WIFI_WATCH_BUDGET_MS >= 3u * WIFI_RX_TIMEOUT_MS,
+              "wifi watchdog budget must leave a wide margin over one queue receive");
+static_assert(WIFI_WATCH_BUDGET_MS > WIFI_STOP_TIMEOUT_MS,
+              "a stop that wifi_stop() still waits for must not trip the watchdog");
+static_assert(WIFI_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              WIFI_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 // Internal queue message ids. 170..175 (network range); were 100..105 (logger range).
 typedef enum {
@@ -275,7 +315,8 @@ static void wifi_task_cleanup(void){
 }
 
 // Runs under system_task (ISS-006): tests the task's run flag, never gWifiState,
-// which is RUNNING again after a quick stop->start.
+// which is RUNNING again after a quick stop->start. Each run flag check also beats
+// the task's watchdog (WIFI_WATCH_BUDGET_MS).
 static void wifiFSTMTask(void *pv){
   wifi_msg_t rx_wifi_msg_buff;
   while(system_task_should_run(&gTask)){
@@ -365,6 +406,10 @@ sys_status_t wifi_init(const app_wifi_config_t* cfg){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, WIFI_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(app_wifi_config_t));
