@@ -21,6 +21,12 @@
  * steps (hotspot, portal, Wi-Fi station) come up. Every restart this firmware
  * initiates goes through system_restart().
  *
+ * Watchdogs (ISS-005): the "monitor start" step (right after "health record",
+ * RECOVERY, also in safe mode) starts the health monitor (system_monitor.h).
+ * setup() itself is watched as entry "boot": beaten after every step, removed
+ * at the end. loop() subscribes core 1's idle task to the hardware task
+ * watchdog and deletes the Arduino loopTask, so IDLE1 runs from then on.
+ *
  * After boot, the supervisor task (system_supervisor.h, ADR 0010) is the only
  * caller of MQTT/publisher/subscriber start/stop; app_event_handler only
  * forwards network and broker state changes to it.
@@ -48,12 +54,24 @@
 #include "system_boot_table.h"
 #include "system_health.h"
 #include "system_supervisor.h"
+#include "system_monitor.h"
 
 #define MODULE "APP"
 
 // Delay before restarting when a RECOVERY step runs out of memory, so the log
 // line can be read on the serial console.
 #define BOOT_OOM_RESTART_DELAY_MS 5000UL
+
+// Software watchdog budget for setup(): the longest gap between two boot steps,
+// i.e. the slowest single step. Expected: config init (LittleFS mount retry,
+// possibly a format, parsing up to 256 KB of tags) a few seconds; the rest
+// (Wi-Fi/web/Modbus init, task creation) well under a second; the OOM restart
+// pause 5 s. 60 s leaves a wide margin, because a false trip counts as a crash
+// (3 in a row = safe mode), and still ends a hung boot within a minute
+// (restart note "health_watchdog (boot)").
+#define BOOT_WATCH_BUDGET_MS 60000u
+
+static system_watch_id_t gBootWatch = SYSTEM_WATCH_ID_NONE;
 
 static bool gLoggerReady = false;
 
@@ -193,6 +211,7 @@ static sys_status_t step_mqtt_init(void){ return mqtt_init(config_get_mqtt()); }
 static sys_status_t step_dispatcher_start(void){ return protocol_dispatcher_start(); }
 static sys_status_t step_acquisition_start(void){ return acquisition_start(); }
 static sys_status_t step_supervisor_start(void){ return system_supervisor_start(); }
+static sys_status_t step_monitor_start(void){ return system_monitor_start(); }
 // static sys_status_t step_alert_init(void){ return alert_init(); }
 // static sys_status_t step_alert_start(void){ return alert_start(); }
 
@@ -205,6 +224,7 @@ static boot_step_fn_t boot_step_fn(boot_step_id_t id){
   switch(id){
     case BOOT_STEP_LOGGER_INIT:       return step_logger_init;
     case BOOT_STEP_HEALTH_RECORD:     return step_health_record;
+    case BOOT_STEP_MONITOR_START:     return step_monitor_start;
     case BOOT_STEP_CONFIG_INIT:       return step_config_init;
     case BOOT_STEP_EVENT_INIT:        return step_event_init;
     case BOOT_STEP_EVENT_REGISTER:    return step_event_register;
@@ -255,6 +275,9 @@ static size_t boot_build_steps(void){
  * noted as BOOT_OOM, which counts as a crash for safe mode.
  */
 static void boot_step_result(const boot_step_t* step, sys_status_t status, bool skipped){
+  // The boot made progress: beat its watchdog entry (ISS-005). Not called
+  // for FIELD steps kept back by the safe-mode gate; those take no time.
+  if(gBootWatch != SYSTEM_WATCH_ID_NONE) (void)system_monitor_beat(gBootWatch);
   if(status == SYS_OK) return;
 
   const char* group = (step->group == BOOT_GROUP_RECOVERY) ? "recovery" : "field";
@@ -301,7 +324,11 @@ static void boot_log_fault_summary(const system_boot_status_t* bs){
   }
 }
 
-void setup(){
+/**
+ * @brief Runs the boot table and logs the summary. One return path per outcome;
+ * setup() wraps it with the boot watchdog entry.
+ */
+static void boot_run(void){
   system_boot_reset();
   size_t stepCount = boot_build_steps();
   bool recoveryFailed = system_boot_run_gated(gBootSteps, stepCount, boot_step_result, boot_field_enabled);
@@ -339,4 +366,44 @@ void setup(){
   system_boot_mark_complete();
 }
 
-void loop(){}
+void setup(){
+  // Registered before the table runs; the monitor (started by the "monitor
+  // start" step) checks it from then on. Without owner: only the step hook
+  // beats it, by id. Registration cannot fail on an empty table; if it does,
+  // boot runs unwatched (the logger is not up yet: straight to Serial).
+  sys_status_t st = system_monitor_watch("boot", BOOT_WATCH_BUDGET_MS, &gBootWatch);
+  if(st != SYS_OK){
+    gBootWatch = SYSTEM_WATCH_ID_NONE;
+    boot_log(LOG_LEVEL_WARN, "Boot watchdog not registered (%d)", (int)st);
+  }
+
+  boot_run();
+
+  if(gBootWatch != SYSTEM_WATCH_ID_NONE){
+    (void)system_monitor_unwatch(gBootWatch);
+    gBootWatch = SYSTEM_WATCH_ID_NONE;
+  }
+}
+
+/**
+ * @brief Ends the Arduino loopTask after setup() (ISS-005).
+ *
+ * The core runs loop() back to back at priority 1 on core 1 (plus
+ * serialEventRun(), which does nothing here: no serialEvent() is defined).
+ * An empty loop() busy-loops and starves core 1's idle task, so IDLE1 could
+ * not be on the hardware task watchdog. Every service runs in its own task;
+ * nothing uses loopTask after setup() (no enableLoopWDT(), no serialEvent).
+ * Deleting it also frees its 8 KB stack. loopTaskHandle in the core then
+ * dangles; nothing of ours uses it.
+ *
+ * IDLE1 joins the hardware task watchdog here, not at "monitor start": until
+ * now this task ran every boot step on core 1, and a long CPU-bound step could
+ * have starved IDLE1 past the TWDT timeout (boot hangs are covered by the
+ * "boot" software watchdog entry). From the next line on, nothing of ours
+ * busy-loops at low priority on core 1. A failure is logged and reported
+ * (idle1Watched); it changes nothing else.
+ */
+void loop(){
+  (void)system_monitor_watch_idle1();
+  vTaskDelete(NULL);
+}

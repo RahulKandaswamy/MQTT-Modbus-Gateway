@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "system_task_fsm.h"
+#include "system_watch.h"
 
 static system_task_fsm_t f;
 
@@ -253,6 +254,56 @@ void test_phase_names(void) {
   TEST_ASSERT_EQUAL_STRING("unknown", system_task_phase_name((system_task_phase_t)0));
 }
 
+// ------------------------------------------------------------ sliced waits (ISS-005)
+
+void test_wait_slice_caps_long_waits(void) {
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(20000u, false, 1000u));
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(1001u, false, 1000u));
+}
+
+void test_wait_slice_short_and_exact_waits_in_one_slice(void) {
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(1000u, false, 1000u));
+  TEST_ASSERT_EQUAL_UINT32(999u, system_task_wait_slice(999u, false, 1000u));
+  TEST_ASSERT_EQUAL_UINT32(1u, system_task_wait_slice(1u, false, 1000u));
+}
+
+void test_wait_slice_zero_remaining_ends_the_wait(void) {
+  TEST_ASSERT_EQUAL_UINT32(0u, system_task_wait_slice(0u, false, 1000u));
+}
+
+void test_wait_slice_forever_never_ends(void) {
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(0u, true, 1000u));
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(5u, true, 1000u));
+  TEST_ASSERT_EQUAL_UINT32(1000u, system_task_wait_slice(0xFFFFFFFFu, true, 1000u));
+}
+
+void test_watch_budget_zero_means_unwatched_and_is_ok(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, system_task_check_watch_budget(0u));
+}
+
+void test_watch_budget_below_minimum_rejected(void) {
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, system_task_check_watch_budget(1u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, system_task_check_watch_budget(1000u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, system_task_check_watch_budget(SYSTEM_WATCH_MIN_BUDGET_MS - 1u));
+  TEST_ASSERT_EQUAL(SYS_OK, system_task_check_watch_budget(SYSTEM_WATCH_MIN_BUDGET_MS));
+}
+
+void test_watch_budget_above_maximum_rejected(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, system_task_check_watch_budget(SYSTEM_WATCH_MAX_BUDGET_MS));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, system_task_check_watch_budget(SYSTEM_WATCH_MAX_BUDGET_MS + 1u));
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, system_task_check_watch_budget(0xFFFFFFFFu));
+}
+
+void test_watch_budget_minimum_covers_slice_and_monitor_period(void) {
+  // A beat can be one wait slice old when the monitor (1 s period) looks, plus jitter.
+  TEST_ASSERT_TRUE(SYSTEM_WATCH_MIN_BUDGET_MS >= 2u * SYSTEM_TASK_WAIT_SLICE_MS + 1000u);
+}
+
+void test_wait_slice_constant_is_one_second(void) {
+  // system_monitor checks every second; a watched task beats at least this often while waiting.
+  TEST_ASSERT_EQUAL_UINT32(1000u, SYSTEM_TASK_WAIT_SLICE_MS);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_reset_is_idle_not_running_not_alive);
@@ -284,5 +335,14 @@ int main(int, char**) {
   RUN_TEST(test_params_bad_priority);
   RUN_TEST(test_params_bad_core);
   RUN_TEST(test_phase_names);
+  RUN_TEST(test_wait_slice_caps_long_waits);
+  RUN_TEST(test_wait_slice_short_and_exact_waits_in_one_slice);
+  RUN_TEST(test_wait_slice_zero_remaining_ends_the_wait);
+  RUN_TEST(test_wait_slice_forever_never_ends);
+  RUN_TEST(test_wait_slice_constant_is_one_second);
+  RUN_TEST(test_watch_budget_zero_means_unwatched_and_is_ok);
+  RUN_TEST(test_watch_budget_below_minimum_rejected);
+  RUN_TEST(test_watch_budget_above_maximum_rejected);
+  RUN_TEST(test_watch_budget_minimum_covers_slice_and_monitor_period);
   return UNITY_END();
 }

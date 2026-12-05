@@ -1,6 +1,7 @@
 #include "system_task.h"
 
 #include "logger.h"
+#include "system_monitor.h"
 
 #define MODULE "SYS-TASK"
 
@@ -21,7 +22,17 @@ static void system_task_entry(void* param) {
   if (t->fsm.alive) t->handle = self;
   TaskFunction_t fn = t->fn;
   void* arg = t->arg;
+  uint32_t watchMs = t->watchBudgetMs;
   portEXIT_CRITICAL(&t->lock);
+
+  /* Watched from before the service code runs until system_task_exit(). */
+  if (watchMs > 0u) {
+    sys_status_t st = system_monitor_watch_self(t->name, watchMs);
+    if (st != SYS_OK && !t->watchFailLogged) {
+      t->watchFailLogged = true;
+      LOG_WARN(MODULE, "%s: not watched (%d), runs without software watchdog", t->name, (int)st);
+    }
+  }
 
   if (fn != NULL) fn(arg);
   system_task_exit(t); /* not reached if fn called system_task_exit() itself */
@@ -38,6 +49,8 @@ sys_status_t system_task_init(system_task_t* t) {
   t->fn = NULL;
   t->arg = NULL;
   t->name = "";
+  t->watchBudgetMs = 0u;
+  t->watchFailLogged = false;
   /* Static creation cannot fail with a valid buffer; both start empty. */
   t->exited = xSemaphoreCreateBinaryStatic(&t->exitedBuf);
   t->wake = xSemaphoreCreateBinaryStatic(&t->wakeBuf);
@@ -106,17 +119,22 @@ sys_status_t system_task_stop(system_task_t* t, uint32_t timeoutMs) {
   (void)xSemaphoreGive(t->wake);
 
   /* alive is the truth; the semaphore only wakes us. Loop so that a stray
-   * give cannot end the wait while the task is still alive. */
+   * give cannot end the wait while the task is still alive. Slices of at most
+   * SYSTEM_TASK_WAIT_SLICE_MS: the caller (the supervisor) beats its own
+   * watchdog entry between them, so a bounded stop does not trip it. */
   const TickType_t budget = pdMS_TO_TICKS(timeoutMs);
+  const TickType_t maxSlice = pdMS_TO_TICKS(SYSTEM_TASK_WAIT_SLICE_MS);
   const TickType_t startTick = xTaskGetTickCount();
   for (;;) {
+    system_monitor_beat_self();
     portENTER_CRITICAL(&t->lock);
     bool alive = t->fsm.alive;
     portEXIT_CRITICAL(&t->lock);
     if (!alive) break;
     TickType_t elapsed = xTaskGetTickCount() - startTick;
     if (elapsed >= budget) break;
-    (void)xSemaphoreTake(t->exited, budget - elapsed);
+    TickType_t slice = (TickType_t)system_task_wait_slice((uint32_t)(budget - elapsed), false, (uint32_t)maxSlice);
+    (void)xSemaphoreTake(t->exited, slice);
   }
 
   portENTER_CRITICAL(&t->lock);
@@ -128,23 +146,64 @@ sys_status_t system_task_stop(system_task_t* t, uint32_t timeoutMs) {
   return st;
 }
 
+sys_status_t system_task_set_watch(system_task_t* t, uint32_t budgetMs) {
+  if (t == NULL || system_task_check_watch_budget(budgetMs) != SYS_OK) return SYS_ERR_INVALID_PARAM;
+  if (!t->initialized) return SYS_ERR_INVALID_STATE;
+  portENTER_CRITICAL(&t->lock);
+  t->watchBudgetMs = budgetMs;
+  portEXIT_CRITICAL(&t->lock);
+  return SYS_OK;
+}
+
+/* true if the caller is t's live task. Under t->lock (caller holds it). */
+static bool is_own_task_locked(const system_task_t* t) {
+  return t->handle != NULL && t->handle == xTaskGetCurrentTaskHandle();
+}
+
 bool system_task_should_run(system_task_t* t) {
   if (t == NULL || !t->initialized) return false;
   portENTER_CRITICAL(&t->lock);
   bool run = t->fsm.run;
+  bool own = is_own_task_locked(t);
   portEXIT_CRITICAL(&t->lock);
+  /* Progress of t's own task only. Any other caller (a library task deciding
+   * whether to queue, another service asking whether this one accepts work,
+   * e.g. mqtt_accepting()) beats nothing, not even its own entry: asking about
+   * another task is no proof of one's own progress. */
+  if (own) system_monitor_beat_self();
   return run;
 }
 
 bool system_task_wait(system_task_t* t, TickType_t ticks) {
   if (t == NULL || !t->initialized) return false;
-  if (system_task_should_run(t)) {
-    (void)xSemaphoreTake(t->wake, ticks);
+  const bool forever = (ticks == portMAX_DELAY);
+  const TickType_t maxSlice = pdMS_TO_TICKS(SYSTEM_TASK_WAIT_SLICE_MS);
+  const TickType_t startTick = xTaskGetTickCount();
+  /* should_run() beats between slices. A take that succeeds is stop()'s wake
+   * (start() drains leftovers), so the wait ends there. */
+  while (system_task_should_run(t)) {
+    TickType_t elapsed = xTaskGetTickCount() - startTick;
+    uint32_t remaining = (elapsed >= ticks) ? 0u : (uint32_t)(ticks - elapsed);
+    TickType_t slice = (TickType_t)system_task_wait_slice(remaining, forever, (uint32_t)maxSlice);
+    if (slice == 0) break;
+    if (xSemaphoreTake(t->wake, slice) == pdTRUE) break;
   }
   return system_task_should_run(t);
 }
 
+void system_task_beat(system_task_t* t) {
+  if (t == NULL || !t->initialized) return;
+  portENTER_CRITICAL(&t->lock);
+  bool own = is_own_task_locked(t);
+  portEXIT_CRITICAL(&t->lock);
+  if (own) system_monitor_beat_self();
+}
+
 void system_task_exit(system_task_t* t) {
+  /* Remove the caller's watchdog entries before anything else: after
+   * vTaskDelete its handle may be reused by a new task, which must not beat
+   * (or be judged by) this entry. No-op for an unwatched task. */
+  system_monitor_unwatch_self();
   if (t != NULL && t->initialized) {
     TaskHandle_t self = xTaskGetCurrentTaskHandle();
     /* Order matters: alive is cleared under the lock BEFORE the give. stop()

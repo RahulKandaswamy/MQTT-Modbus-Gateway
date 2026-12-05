@@ -24,6 +24,9 @@ typedef struct {
 
 #define ALERT_QUEUE_WAIT_MS 500    // queue wait per loop: bounds how long stop() waits
 #define ALERT_STOP_TIMEOUT_MS 2000 // > queue wait + one MQTT enqueue
+// Software watchdog (ISS-005): the loop checks the run flag every <= 0.5 s
+// queue wait + 3 log lines + one 500 ms MQTT enqueue.
+#define ALERT_WATCH_BUDGET_MS 10000u
 
 static QueueHandle_t gAlertQueue = NULL;
 static system_task_t gAlertTask;
@@ -132,6 +135,9 @@ sys_status_t alert_init(void) {
   if (st != SYS_OK && st != SYS_ERR_INVALID_STATE) {
     LOG_ERROR(MODULE, "Failed to init task lifecycle (%d)", (int)st);
     return st;
+  }
+  if (system_task_set_watch(&gAlertTask, ALERT_WATCH_BUDGET_MS) != SYS_OK) {
+    LOG_WARN(MODULE, "Watchdog not set: runs unwatched");
   }
 
   gAlertQueue = xQueueCreate(15, sizeof(alert_msg_t));

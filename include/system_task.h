@@ -41,6 +41,30 @@
  *    stop() never touches the handle of a task that may be deleting itself, and the
  *    task's notification slot stays free for the service.
  *  - All storage is static (no heap besides the task's own stack/TCB).
+ *
+ * Watchdog (ISS-005, system_monitor.h):
+ *  - system_task_set_watch(&gTask, budgetMs) once in mod_init (before start)
+ *    makes every task of this object watched: the entry function registers
+ *    the task (name = task name, owner = the task) before fn runs, and
+ *    system_task_exit() removes it before the task is deleted. If the
+ *    registry is full the task runs unwatched (WARN logged once per object).
+ *  - Budget: 0 or SYSTEM_WATCH_MIN_BUDGET_MS (3 s) .. SYSTEM_WATCH_MAX_BUDGET_MS.
+ *  - The task proves progress ("beats") whenever it calls
+ *    system_task_should_run(&itsOwnObject) (also inside system_task_wait()),
+ *    or system_task_beat(&itsOwnObject). Calls on another object, or from a
+ *    task that is not the object's live task, beat nothing. A loop that checks the run flag every iteration and
+ *    per unit of work (per tag, per topic) needs nothing else. Budget = longest
+ *    time between two such calls (one blocking library call, a cleanup) plus
+ *    margin; overrunning it restarts the device as a crash.
+ *  - system_task_wait() blocks at most SYSTEM_TASK_WAIT_SLICE_MS at a time and
+ *    beats in between: a watched task may sleep longer than its budget.
+ *  - system_task_stop() waits in slices too and beats the CALLER's own entry
+ *    (the supervisor's) in between: a bounded stop wait never trips the
+ *    caller's watchdog; the stopped task is judged by its own entry.
+ *  - should_run()/beat() beat only when the caller IS t's task, so library
+ *    tasks (callbacks deciding whether to queue) and other services asking
+ *    whether this one accepts work (mqtt_accepting()) neither keep a hung
+ *    service alive nor beat their own entry by asking.
  */
 
 #include <stdbool.h>
@@ -67,6 +91,8 @@ typedef struct {
   StaticSemaphore_t exitedBuf;
   StaticSemaphore_t wakeBuf;
   portMUX_TYPE lock;
+  uint32_t watchBudgetMs;         /* guarded by lock; 0 = not watched */
+  bool watchFailLogged;           /* written only by the object's (single) live task */
   bool initialized;
 } system_task_t;
 
@@ -84,18 +110,33 @@ sys_status_t system_task_start(system_task_t* t, TaskFunction_t fn, const char* 
                                void* arg);
 
 /* Stop and wait up to timeoutMs (clamped to SYSTEM_TASK_MAX_STOP_TIMEOUT_MS)
- * for the task to exit.
+ * for the task to exit. Waits in slices of SYSTEM_TASK_WAIT_SLICE_MS and
+ * beats the caller's own watchdog entry between them.
  * SYS_OK: task gone (or there was none), phase IDLE.
  * SYS_ERR_TIMEOUT: task still alive, phase STOPPING; call again later.
  * SYS_ERR_INVALID_STATE: not initialised, or called from the task itself. */
 sys_status_t system_task_stop(system_task_t* t, uint32_t timeoutMs);
 
-/* Task side: loop condition. false once stop() was requested. */
+/* Watchdog budget for the tasks of this object (see "Watchdog" above).
+ * 0 = not watched (default). Takes effect at the next start(); call it in
+ * mod_init. SYS_ERR_INVALID_PARAM: t NULL, or budgetMs not 0 and outside
+ * [SYSTEM_WATCH_MIN_BUDGET_MS, SYSTEM_WATCH_MAX_BUDGET_MS] (system_task_check_watch_budget).
+ * SYS_ERR_INVALID_STATE: not initialised. */
+sys_status_t system_task_set_watch(system_task_t* t, uint32_t budgetMs);
+
+/* Task side: loop condition. false once stop() was requested. When called by
+ * t's own task, also beats its watchdog entry; any other caller only reads. */
 bool system_task_should_run(system_task_t* t);
 
 /* Task side: interruptible sleep. Returns early when stop() is requested.
- * Returns system_task_should_run() after waking. */
+ * Blocks at most SYSTEM_TASK_WAIT_SLICE_MS at a time and beats between slices;
+ * portMAX_DELAY waits until stop(). Returns system_task_should_run() after waking. */
 bool system_task_wait(system_task_t* t, TickType_t ticks);
+
+/* Task side: beat the watchdog entry of t's task, for long work that does not
+ * check system_task_should_run() in between. No-op unless the caller is t's
+ * live task, if unwatched, or if t is NULL / not initialised. */
+void system_task_beat(system_task_t* t);
 
 /* Task side: end the task from anywhere inside it (returning from fn does the
  * same). Clears the handle, signals stop(), deletes the calling task. Does not

@@ -21,6 +21,13 @@
 #define SUPERVISOR_CORE 1
 /* Warn once when the task's stack headroom drops below this. */
 #define SUPERVISOR_STACK_WARN_BYTES 1024u
+/* Software watchdog budget (ISS-005). A pass can block ~37 s in stops (ADR
+ * 0011), but system_task_stop() beats the caller between 1 s slices, and every
+ * pass starts with system_task_should_run(). What is left between two beats:
+ * the 1 s wake-up wait, one start (task creation, ms), a few log lines
+ * (USB-CDC, <= 100 ms each) and one stop slice (1 s). 15 s = more than 5x that,
+ * still a quick restart if a start/stop call itself hangs. */
+#define SUPERVISOR_WATCH_BUDGET_MS 15000u
 
 static system_task_t gTask;
 static bool gStarted = false; /* boot step only (setup() context) */
@@ -181,6 +188,10 @@ sys_status_t system_supervisor_start(void){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, SUPERVISOR_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);  // cannot fail after init
   }
 
   if(gWake == NULL){

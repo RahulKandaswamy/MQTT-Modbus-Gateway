@@ -8,6 +8,8 @@ static const boot_step_desc_t kBootTable[] = {
   {BOOT_STEP_LOGGER_INIT,       "logger init",            BOOT_GROUP_RECOVERY, {NULL, NULL}},
   // Boot record + safe-mode decision (ISS-005); before every FIELD step.
   {BOOT_STEP_HEALTH_RECORD,     "health record",          BOOT_GROUP_RECOVERY, {NULL, NULL}},
+  // Health monitor (ISS-005): software + hardware watchdogs; runs in safe mode too.
+  {BOOT_STEP_MONITOR_START,     "monitor start",          BOOT_GROUP_RECOVERY, {NULL, NULL}},
   {BOOT_STEP_CONFIG_INIT,       "config init",            BOOT_GROUP_RECOVERY, {NULL, NULL}},
   {BOOT_STEP_EVENT_INIT,        "event init",             BOOT_GROUP_RECOVERY, {NULL, NULL}},
   {BOOT_STEP_EVENT_REGISTER,    "event handler register", BOOT_GROUP_RECOVERY, {"event init", NULL}},
