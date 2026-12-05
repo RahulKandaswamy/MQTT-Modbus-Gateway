@@ -86,9 +86,16 @@ firmware restarts go through `system_restart()`. `/api/system` `health`, `watchd
 `logDropped`; `POST /api/system/normal-boot`; dashboard banner and Device Health card.
 Verified: host tests (`test_system_health_record`, `test_system_watch`, `test_system_task`,
 `test_system_boot*`, `test_web_status`, `test_tag_runtime_limit`), firmware builds, a review
-per step. **Not verified on hardware**: `hardware-test` checklist tests 14-20 with the
-fault-injection build (`esp32-s3-relay-1ch-faultinject`), and the on-target test
-`test_system_task_target`.
+per step. Hardware (owner's board, 2026-12-05, fault build): test 14 pass for Acquisition,
+supervisor, wifi and protocol_dispatcher (WARN at half the budget, restart within budget + 1 s,
+crash recorded with the task name; one of them still finished through the RTC watchdog and was
+correctly a crash); test 15 pass (hang
+monitor, spin core 0, spin core 1: TWDT after ~10 s, `task_wdt`, crash); test 16 pass (3 panics
+→ safe mode, 10 field steps not run); test 17 pass (retry after 120 s → normal boot, streak
+kept; once stable, cleared); test 18 pass ("Restart normally" → `user_normal_boot`, planned,
+streak kept); test 19 failed at first (ISS-047), pass after the fix. Still open: test 14 for mqtt_task,
+publisher and subscriber (need a reachable access point and broker), test 20 (24 h soak), and
+the on-target test `test_system_task_target`.
 
 ### ISS-006 · mqtt, acquisition, network, system · high · fixed (`fix/iss-006-task-lifecycle`)
 **Task stop/start race in every service.** `*_stop()` only sets a flag and returns. A stop
@@ -426,6 +433,22 @@ Hot-path logging and leftovers found during ISS-005.
   and a shutdown handler needed esp_timer, the RTC watchdog would reset after 5 s (counted as a
   crash). Unverified (`src/system_health.cpp` `restart_park()`).
 - Deprecated ArduinoJson in `src/publisher.cpp` and `src/subscriber.cpp` (see ISS-025).
+- Hardware test findings: the monitor's "Watchdog: ... no progress" Serial line is cut off by
+  the "Restarting" line that follows (`src/system_monitor.cpp` restart path); the fault console
+  wants the 15-character FreeRTOS task name (`protocol_dispat`) instead of the watch name
+  (`src/system_fault_inject.cpp`), and its stack keeps under 1 KB free (3 KB stack).
+
+### ISS-047 · system · critical · fixed (`fix/iss-047-restart-system-reset`)
+**Planned restarts fail in the ROM and count as crashes.** Found in the ISS-005 hardware test:
+`system_restart()` → `esp_restart()` → `rst:0xc (RTC_SW_CPU_RST)` → `Checksum failure ...
+ets_main.c 329` in 3 of 5 restarts; the flash-boot RTC watchdog recovered the board and the
+next boot saw `wdt`, a crash. Three planned reboots in a row could put a healthy gateway in
+safe mode. Cause: IDF 4.4.7 `esp_restart()` leaves the MSPI in its tuned high-speed timing
+before the CPU reset. Fixed (ADR 0013): MSPI switched to low speed before `esp_restart()`
+(10/10 clean on the board, USB console kept; a digital system reset was tried and rejected
+because it killed the USB serial console); a `wdt` reset with a planned note is classified
+planned (`restartRecovered`). Left: `/api/system` does not show `restartRecovered` yet
+(`src/web_status.cpp`); the panic path may still be recorded as `wdt` instead of `panic`.
 
 ---
 

@@ -181,13 +181,17 @@ void test_classify_every_reason_and_cause(void) {
     for (int c = 0; c < SYSTEM_RESTART_CAUSE_COUNT; c++) {
       system_reset_reason_t reason = (system_reset_reason_t)r;
       system_restart_cause_t cause = (system_restart_cause_t)c;
+      bool plannedCause = cause == SYSTEM_RESTART_PLANNED || cause == SYSTEM_RESTART_SAFE_MODE_RETRY ||
+                          cause == SYSTEM_RESTART_USER_NORMAL_BOOT;
       system_reset_class_t expected;
       switch (reason) {
         case SYSTEM_RESET_PANIC:
         case SYSTEM_RESET_INT_WDT:
         case SYSTEM_RESET_TASK_WDT:
-        case SYSTEM_RESET_WDT:
           expected = SYSTEM_RESET_CLASS_CRASH;
+          break;
+        case SYSTEM_RESET_WDT:  // ISS-047: a planned restart finished by the RTC watchdog
+          expected = plannedCause ? SYSTEM_RESET_CLASS_PLANNED : SYSTEM_RESET_CLASS_CRASH;
           break;
         case SYSTEM_RESET_POWERON:
         case SYSTEM_RESET_EXT:
@@ -199,8 +203,7 @@ void test_classify_every_reason_and_cause(void) {
         case SYSTEM_RESET_SW:
           if (cause == SYSTEM_RESTART_HEALTH_WATCHDOG || cause == SYSTEM_RESTART_BOOT_OOM) {
             expected = SYSTEM_RESET_CLASS_CRASH;
-          } else if (cause == SYSTEM_RESTART_PLANNED || cause == SYSTEM_RESTART_SAFE_MODE_RETRY ||
-                     cause == SYSTEM_RESTART_USER_NORMAL_BOOT) {
+          } else if (plannedCause) {
             expected = SYSTEM_RESET_CLASS_PLANNED;
           } else {
             expected = SYSTEM_RESET_CLASS_OTHER;
@@ -213,11 +216,14 @@ void test_classify_every_reason_and_cause(void) {
       char msg[64];
       snprintf(msg, sizeof(msg), "reason %d cause %d", r, c);
       TEST_ASSERT_EQUAL_MESSAGE(expected, system_health_classify(reason, cause), msg);
+      bool recovered = reason == SYSTEM_RESET_WDT && plannedCause;
+      TEST_ASSERT_EQUAL_MESSAGE(recovered, system_health_restart_recovered(reason, cause), msg);
 
       // Same through the boot update, with the note as firmware writes it.
       setUp();
       boot(reason, cause, "t");
       TEST_ASSERT_EQUAL_MESSAGE(expected, gDec.resetClass, msg);
+      TEST_ASSERT_EQUAL_MESSAGE(recovered, gDec.restartRecovered, msg);
       TEST_ASSERT_EQUAL_MESSAGE(expected == SYSTEM_RESET_CLASS_CRASH ? 1 : 0, gRec.crashCount, msg);
       TEST_ASSERT_EQUAL_MESSAGE(expected == SYSTEM_RESET_CLASS_BROWNOUT ? 1 : 0, gRec.brownoutCount, msg);
       TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gRec.bootCount, msg);
@@ -242,6 +248,85 @@ void test_classify_without_note(void) {
     boot(cases[i].reason, SYSTEM_RESTART_NONE, NULL);
     TEST_ASSERT_EQUAL_MESSAGE(cases[i].cls, gDec.resetClass, system_reset_reason_name(cases[i].reason));
   }
+}
+
+// ISS-047, from the owner's hardware test: "reset wdt (crash), note planned
+// (fault)". A planned restart whose reset the RTC watchdog finished (failed ROM
+// boot after the CPU reset, or a hung shutdown handler) is planned: no crash
+// counted, streak and last crash unchanged, no safe mode, but flagged.
+void test_wdt_with_planned_note_is_planned_restart_recovered(void) {
+  boot(SYSTEM_RESET_TASK_WDT, SYSTEM_RESTART_NONE, NULL);  // an earlier real crash
+  boot(SYSTEM_RESET_PANIC, SYSTEM_RESTART_NONE, NULL);
+  TEST_ASSERT_EQUAL_UINT8(2, gRec.crashStreak);
+  system_health_crash_t before = gRec.lastCrash;
+
+  boot(SYSTEM_RESET_WDT, SYSTEM_RESTART_PLANNED, "fault");
+  TEST_ASSERT_EQUAL(SYSTEM_RESET_CLASS_PLANNED, gDec.resetClass);
+  TEST_ASSERT_TRUE(gDec.restartRecovered);
+  TEST_ASSERT_FALSE(gDec.safeMode);
+  TEST_ASSERT_EQUAL_STRING("", gDec.reason);
+  TEST_ASSERT_EQUAL_UINT8(2, gRec.crashStreak);
+  TEST_ASSERT_EQUAL_UINT32(2, gRec.crashCount);
+  TEST_ASSERT_EQUAL_UINT32(3, gRec.bootCount);
+  TEST_ASSERT_EQUAL_MEMORY(&before, &gRec.lastCrash, sizeof(before));  // no "watchdog (fault)"
+
+  // Each planned-class cause, repeated: never a crash, never safe mode.
+  const system_restart_cause_t planned[] = {SYSTEM_RESTART_PLANNED, SYSTEM_RESTART_SAFE_MODE_RETRY,
+                                            SYSTEM_RESTART_USER_NORMAL_BOOT};
+  for (size_t i = 0; i < sizeof(planned) / sizeof(planned[0]); i++) {
+    for (int n = 0; n < 4; n++) {
+      boot(SYSTEM_RESET_WDT, planned[i], "x");
+      TEST_ASSERT_EQUAL(SYSTEM_RESET_CLASS_PLANNED, gDec.resetClass);
+      TEST_ASSERT_TRUE(gDec.restartRecovered);
+      TEST_ASSERT_FALSE(gDec.safeMode);
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT8(2, gRec.crashStreak);
+  TEST_ASSERT_EQUAL_UINT32(2, gRec.crashCount);
+}
+
+// The rule needs both: reset reason wdt AND a planned note. Anything else
+// that was a crash stays one, and is not flagged.
+void test_wdt_without_planned_note_and_other_crashes_stay_crash(void) {
+  struct {
+    system_reset_reason_t reason;
+    system_restart_cause_t cause;
+    const char* detail; // NULL with cause NONE: no note at all
+  } cases[] = {
+      {SYSTEM_RESET_WDT, SYSTEM_RESTART_HEALTH_WATCHDOG, "acquisition"}, // our watchdog restart hung
+      {SYSTEM_RESET_WDT, SYSTEM_RESTART_BOOT_OOM, "web"},
+      {SYSTEM_RESET_WDT, SYSTEM_RESTART_NONE, ""},  // breadcrumb only: no restart was requested
+      {SYSTEM_RESET_WDT, SYSTEM_RESTART_NONE, NULL}, // no note
+      // Real crashes during or outside a restart: the app was running.
+      {SYSTEM_RESET_PANIC, SYSTEM_RESTART_PLANNED, "fault"},
+      {SYSTEM_RESET_INT_WDT, SYSTEM_RESTART_PLANNED, "fault"},
+      {SYSTEM_RESET_TASK_WDT, SYSTEM_RESTART_PLANNED, "fault"},
+      {SYSTEM_RESET_TASK_WDT, SYSTEM_RESTART_SAFE_MODE_RETRY, ""},
+      {SYSTEM_RESET_INT_WDT, SYSTEM_RESTART_USER_NORMAL_BOOT, ""},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char msg[64];
+    snprintf(msg, sizeof(msg), "case %u: %s / %s", (unsigned)i, system_reset_reason_name(cases[i].reason),
+             system_restart_cause_name(cases[i].cause));
+    setUp();
+    boot(cases[i].reason, cases[i].cause, cases[i].detail);
+    TEST_ASSERT_EQUAL_MESSAGE(SYSTEM_RESET_CLASS_CRASH, gDec.resetClass, msg);
+    TEST_ASSERT_FALSE_MESSAGE(gDec.restartRecovered, msg);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, gRec.crashCount, msg);
+    TEST_ASSERT_EQUAL_UINT8_MESSAGE(1, gRec.crashStreak, msg);
+    TEST_ASSERT_EQUAL_MESSAGE(cases[i].reason, gRec.lastCrash.resetReason, msg);
+  }
+}
+
+// An invalid note (bad CRC) carries no cause: wdt stays a crash.
+void test_wdt_with_invalid_note_struct_stays_crash(void) {
+  system_health_note_info_t n;
+  memset(&n, 0, sizeof(n));
+  n.valid = false;
+  n.cause = SYSTEM_RESTART_PLANNED;  // must not count: not valid
+  system_health_on_boot(&gRec, SYSTEM_RESET_WDT, &n, &gRec, &gDec);
+  TEST_ASSERT_EQUAL(SYSTEM_RESET_CLASS_CRASH, gDec.resetClass);
+  TEST_ASSERT_FALSE(gDec.restartRecovered);
 }
 
 void test_out_of_range_reason_is_unknown_other(void) {
@@ -937,6 +1022,22 @@ void test_cause_is_crash(void) {
   }
 }
 
+void test_cause_is_planned(void) {
+  TEST_ASSERT_TRUE(system_health_cause_is_planned(SYSTEM_RESTART_PLANNED));
+  TEST_ASSERT_TRUE(system_health_cause_is_planned(SYSTEM_RESTART_SAFE_MODE_RETRY));
+  TEST_ASSERT_TRUE(system_health_cause_is_planned(SYSTEM_RESTART_USER_NORMAL_BOOT));
+  TEST_ASSERT_FALSE(system_health_cause_is_planned(SYSTEM_RESTART_NONE));
+  TEST_ASSERT_FALSE(system_health_cause_is_planned(SYSTEM_RESTART_HEALTH_WATCHDOG));
+  TEST_ASSERT_FALSE(system_health_cause_is_planned(SYSTEM_RESTART_BOOT_OOM));
+  TEST_ASSERT_FALSE(system_health_cause_is_planned(SYSTEM_RESTART_CAUSE_COUNT));
+  TEST_ASSERT_FALSE(system_health_cause_is_planned((system_restart_cause_t)200));
+  // Same rule as the classification of a software reset with that note.
+  for (int c = 0; c < (int)SYSTEM_RESTART_CAUSE_COUNT; c++) {
+    bool planned = system_health_classify(SYSTEM_RESET_SW, (system_restart_cause_t)c) == SYSTEM_RESET_CLASS_PLANNED;
+    TEST_ASSERT_EQUAL(planned, system_health_cause_is_planned((system_restart_cause_t)c));
+  }
+}
+
 void test_restart_note_first_caller_always_writes(void) {
   for (int c = 0; c < (int)SYSTEM_RESTART_CAUSE_COUNT; c++) {
     TEST_ASSERT_TRUE(system_health_restart_note_replace(false, SYSTEM_RESTART_NONE, (system_restart_cause_t)c));
@@ -990,6 +1091,7 @@ void test_restart_race_planned_then_watchdog_counts_as_crash(void) {
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_cause_is_crash);
+  RUN_TEST(test_cause_is_planned);
   RUN_TEST(test_restart_note_first_caller_always_writes);
   RUN_TEST(test_restart_note_second_non_crash_keeps_first);
   RUN_TEST(test_restart_note_crash_replaces_planned);
@@ -1011,6 +1113,9 @@ int main(int, char**) {
   RUN_TEST(test_note_detail_without_nul_with_good_crc_rejected);
   RUN_TEST(test_classify_every_reason_and_cause);
   RUN_TEST(test_classify_without_note);
+  RUN_TEST(test_wdt_with_planned_note_is_planned_restart_recovered);
+  RUN_TEST(test_wdt_without_planned_note_and_other_crashes_stay_crash);
+  RUN_TEST(test_wdt_with_invalid_note_struct_stays_crash);
   RUN_TEST(test_out_of_range_reason_is_unknown_other);
   RUN_TEST(test_sw_with_garbage_note_is_other_not_crash);
   RUN_TEST(test_sw_with_invalid_note_struct_ignores_its_cause);

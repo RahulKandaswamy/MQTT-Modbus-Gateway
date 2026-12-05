@@ -19,12 +19,24 @@
  * note".
  *
  * Classification of the previous reset:
- *   CRASH    PANIC, INT_WDT, TASK_WDT, WDT, or SW with note HEALTH_WATCHDOG
- *            or BOOT_OOM
- *   PLANNED  SW with note PLANNED, SAFE_MODE_RETRY or USER_NORMAL_BOOT
+ *   CRASH    PANIC, INT_WDT, TASK_WDT (whatever the note says); WDT without a
+ *            planned note (no note, note NONE, HEALTH_WATCHDOG, BOOT_OOM); SW
+ *            with note HEALTH_WATCHDOG or BOOT_OOM
+ *   PLANNED  SW or WDT with note PLANNED, SAFE_MODE_RETRY or USER_NORMAL_BOOT
  *   POWER    POWERON, EXT
  *   BROWNOUT BROWNOUT
  *   OTHER    UNKNOWN, DEEPSLEEP, SDIO, SW without a valid note (or note NONE)
+ *
+ * WDT with a planned note (ISS-047, "restart recovered"): the note proves the
+ * firmware itself started a planned restart, and an RTC watchdog finished it:
+ * IDF's flash-boot watchdog after a ROM boot that failed after the CPU reset,
+ * or the 5 s fallback system_restart() arms when a shutdown handler hangs. No
+ * crash is counted (streak, crashCount and lastCrash unchanged), but the
+ * decision flags it (restartRecovered). PANIC, INT_WDT and TASK_WDT with a
+ * planned note stay crashes: they fire only while the app runs (a panic, or a
+ * task / interrupt that hung while or before restarting), never in the ROM.
+ * A crash during a restart that wins the note race is a HEALTH_WATCHDOG /
+ * BOOT_OOM note, so WDT with it stays a crash.
  *
  * Safe mode (B2, no "exit safe mode" flag): the previous reset is a CRASH and
  * the crash streak, after counting it, is >= SYSTEM_SAFE_MODE_CRASH_STREAK.
@@ -271,6 +283,17 @@ bool system_health_nvs_write_needed(system_health_nvs_read_t read,
 
 /* ------------------------------------------------------------- decision */
 
+/* True for the causes system_restart() writes for a restart that is not a
+ * crash: PLANNED, SAFE_MODE_RETRY, USER_NORMAL_BOOT. NONE (breadcrumb), the
+ * crash causes and anything out of range: false. */
+bool system_health_cause_is_planned(system_restart_cause_t cause);
+
+/* ISS-047: true if the previous reset is a planned restart that the RTC
+ * watchdog finished: reason WDT and a valid note with a planned cause
+ * (system_health_cause_is_planned). See "Classification" at the top. */
+bool system_health_restart_recovered(system_reset_reason_t reason,
+                                     system_restart_cause_t noteCause);
+
 /* Classifies the previous reset (rules at the top). noteCause is NONE when
  * there was no valid note. */
 system_reset_class_t system_health_classify(system_reset_reason_t reason,
@@ -278,6 +301,8 @@ system_reset_class_t system_health_classify(system_reset_reason_t reason,
 
 typedef struct {
   system_reset_class_t resetClass;
+  bool restartRecovered; /* system_health_restart_recovered(): planned restart
+                            that needed the RTC watchdog (class PLANNED) */
   bool safeMode;
   char reason[SYSTEM_HEALTH_REASON_LEN]; /* safe-mode reason, "" when not in safe mode */
 } system_health_decision_t;

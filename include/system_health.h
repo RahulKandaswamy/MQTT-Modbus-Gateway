@@ -45,6 +45,9 @@ typedef struct {
   bool initialized;                      /* system_health_boot() has run */
   system_reset_reason_t resetReason;     /* this boot's reset reason */
   system_reset_class_t resetClass;
+  bool restartRecovered;                 /* ISS-047: the previous reset was a planned
+                                            restart (planned note) finished by an RTC
+                                            watchdog (reason wdt); class PLANNED */
   system_health_note_info_t note;        /* restart-cause note read at this boot */
   system_health_record_t record;         /* as stored after this boot's update */
   system_health_source_t recordSource;   /* where the previous record came from */
@@ -90,11 +93,38 @@ void system_health_tick(uint64_t uptimeMs);
  * that keeps RTC memory), prints one line straight to Serial (not through the
  * logger: a hung task may hold the logger mutex forever; formatted on the
  * stack, no heap), flushes Serial (bounded by the USB-CDC TX timeout, about
- * 100 ms), then esp_restart(). It never sleeps otherwise: a caller that wants
- * a pause for the console (setup() only) waits before calling it.
+ * 100 ms), switches the flash/PSRAM bus (MSPI) to low speed, then
+ * esp_restart(). It never sleeps otherwise: a caller that wants a pause for
+ * the console (setup() only) waits before calling it.
+ * Low-speed switch (ISS-047): esp_restart() in this framework (ESP-IDF 4.4.7)
+ * ends in a CPU-only reset that keeps the tuned high-speed MSPI timing, and
+ * the ROM then often fails to load the bootloader ("Checksum failure",
+ * ets_main.c 329). IDF's flash-boot RTC watchdog recovers, but the next boot
+ * sees ESP_RST_WDT and would count a planned restart as a crash.
+ * spi_timing_change_speed_mode_cache_safe(true) removes the tuning first, so
+ * the ROM reads the bootloader correctly and the next boot sees ESP_RST_SW.
+ * The reset stays a CPU reset: a digital system reset would also reset the
+ * USB-Serial-JTAG and lose the host's USB console.
+ * esp_restart()'s shutdown handlers still run (here esp_wifi_stop), now with
+ * flash and PSRAM at 20 MHz: slower, bounded by the RTC watchdog fallback.
  * If esp_restart() hangs in a shutdown handler (e.g. esp_wifi_stop while a
- * task is wedged in Wi-Fi/lwIP), the RTC watchdog resets the chip: the next
- * boot sees ESP_RST_WDT, a crash, which is right for a restart that hung.
+ * task is wedged in Wi-Fi/lwIP), the RTC watchdog resets the chip, and if the
+ * ROM boot still fails now and then (1 in 10 restarts in the hardware test
+ * after the low-speed switch), IDF's flash-boot RTC watchdog resets it: either
+ * way the next boot sees ESP_RST_WDT. With this function's note that is
+ * classified by the note (system_health_classify, ISS-047): PLANNED,
+ * SAFE_MODE_RETRY and USER_NORMAL_BOOT stay planned, flagged as
+ * restartRecovered in the snapshot (no crash counted, crash streak and last
+ * crash unchanged); HEALTH_WATCHDOG and BOOT_OOM stay crashes.
+ * Not covered: the IDF panic handler and the hardware TWDT panic call
+ * esp_restart_noos() directly, without the low-speed switch (not ours to
+ * change). If that ROM boot fails, the flash-boot RTC watchdog recovers and
+ * the reason becomes ESP_RST_WDT instead of PANIC / TASK_WDT: still a crash
+ * (note NONE or a crash note), only the exact reason is lost. One case is
+ * lost: a panic inside a planned restart (e.g. in a shutdown handler), with
+ * the planned note already written, whose ROM boot then fails, reads as a
+ * recovered planned restart. That takes two faults in one restart, and the
+ * flag still shows it.
  * Concurrent calls (e.g. the monitor's HEALTH_WATCHDOG while the web reboot
  * timer's PLANNED restart runs): the first caller restarts; a later caller only
  * replaces the note if its cause is a crash and the noted one is not

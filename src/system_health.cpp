@@ -24,8 +24,10 @@
 
 /* Hardware fallback for system_restart(): if esp_restart() has not reset the
  * chip within this time (a shutdown handler such as esp_wifi_stop blocked by a
- * wedged task), the RTC watchdog resets it. Normal shutdown takes well under
- * a second; esp_restart_noos() reprograms the RTC watchdog itself (1 s). */
+ * wedged task, or slowed down by the low-speed MSPI, see
+ * restart_mspi_low_speed()), the RTC watchdog resets it. Normal shutdown takes
+ * well under a second; esp_restart_noos() reprograms the RTC watchdog itself
+ * (1 s). */
 #define HEALTH_RESTART_FALLBACK_MS 5000u
 
 static_assert(sizeof(system_health_snapshot_t) < 256, "snapshot size comments say < 256 B");
@@ -169,6 +171,7 @@ sys_status_t system_health_boot(void){
   system_health_on_boot(&cur, s.resetReason, &s.note, &cur, &dec);
   s.record = cur;
   s.resetClass = dec.resetClass;
+  s.restartRecovered = dec.restartRecovered;
   s.safeMode = dec.safeMode;
   memcpy(s.safeModeReason, dec.reason, sizeof(s.safeModeReason));
 
@@ -282,6 +285,46 @@ static void arm_restart_fallback(void){
   wdt_hal_write_protect_enable(&ctx);
 }
 
+/* Puts the MSPI (flash and PSRAM) into low-speed mode before esp_restart()
+ * (ISS-047). For the 80 MHz octal DDR PSRAM the startup code tunes the MSPI
+ * timing (core clock, RX delays, extra dummy cycles). esp_restart_noos()
+ * in this framework (ESP-IDF 4.4.7) switches the CPU to XTAL and does a
+ * CPU-only reset (RTC_SW_CPU_RST) without undoing that, so the ROM often reads
+ * the bootloader with the tuned delays and fails ("Checksum failure",
+ * ets_main.c 329); the flash-boot RTC watchdog then resets the chip and the
+ * next boot sees ESP_RST_WDT, a crash. spi_flash_os.h asks for exactly this
+ * call before the CPU clock goes from PLL to XTAL: it sets the MSPI to 20 MHz
+ * without delays, which the ROM reads correctly. A digital system reset would
+ * also reset the MSPI, but it resets the USB-Serial-JTAG too and broke the
+ * host's USB console (hardware test); the CPU reset keeps it, which is why
+ * IDF uses it.
+ * The function freezes both caches while it rewrites the MSPI registers and
+ * is in IRAM, as is everything it calls. Its IDF callers (light sleep, DFS,
+ * rtc_init) hold interrupts off: an interrupt on this core whose handler
+ * misses the frozen cache would stall this core for good. So it runs in a
+ * critical section here (a few microseconds; the other core only stalls on a
+ * cache miss meanwhile). Afterwards everything keeps working, only cache
+ * refills are slower (flash and PSRAM at 20 MHz): esp_restart()'s shutdown
+ * handlers (esp_wifi_stop) take longer, still bounded by the RTC watchdog
+ * fallback. Flash writes through SPI1 while SPI0 is in low-speed mode are what
+ * IDF's own DFS does (it switches the same way), so a late NVS or file write
+ * from another task stays safe. Nothing switches the MSPI back up before the
+ * reset (no DFS, no light sleep in this firmware). spi_flash_set_rom_required_regs()
+ * is not needed: it is for octal flash and compiled empty in this build. */
+static portMUX_TYPE gMspiMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Declared in esp_private/spi_flash_os.h (ESP-IDF 4.4.7, libspi_flash.a,
+ * IRAM). That header cannot be included from C++: the HAL LL headers it pulls
+ * in (gpspi_flash_ll.h) do not compile as C++. Keep this in step with it when
+ * the framework is bumped. */
+extern "C" void spi_timing_change_speed_mode_cache_safe(bool switch_down);
+
+static void restart_mspi_low_speed(void){
+  portENTER_CRITICAL(&gMspiMux);
+  spi_timing_change_speed_mode_cache_safe(true);
+  portEXIT_CRITICAL(&gMspiMux);
+}
+
 /* Writes one line straight to Serial, formatted on the stack. */
 static void restart_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void restart_line(const char* fmt, ...){
@@ -341,5 +384,6 @@ void system_restart(system_restart_cause_t cause, const char* detail){
                system_restart_cause_name((system_restart_cause_t)stored),
                shown[0] ? " (" : "", shown, shown[0] ? ")" : "", (unsigned long)up);
   Serial.flush(); // bounded by the USB-CDC TX timeout
+  restart_mspi_low_speed(); // so the ROM can read the bootloader after the CPU reset
   esp_restart();
 }
