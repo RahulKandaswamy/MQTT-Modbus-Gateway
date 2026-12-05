@@ -11,6 +11,8 @@
 #include "system_service.h"
 #include "config_service.h"
 #include "system_boot.h"
+#include "system_health.h"
+#include "system_monitor.h"
 #include "web_status.h"
 #include "web_portal.h"
 #include "web_auth.h"
@@ -40,10 +42,15 @@
 // differs from Content-Length (a NUL byte in it).
 #define WEB_CONFIG_MSG_BODY_INCOMPLETE "system_config.json: request body incomplete or contains NUL"
 
-// /api/system: budget for the fields other than "config"/"boot" (14 short
-// keys, numbers, IP string, fwVersion), plus the worst case of those two.
+// /api/system: budget for the fields built here (15 keys: numbers at their
+// widest, a float, "Acquiring IP...", fwVersion), the braces and the comma
+// before the web_status members: about 375 bytes with a 9-char fwVersion, so
+// a version string up to about 140 chars still fits. Plus the worst cases of
+// the web_status members ("config"/"boot", and "health"/"watchdog"/
+// "logDropped", both checked by test_web_status).
 #define SYSTEM_JSON_BASE_MAX_LEN 512
-#define SYSTEM_JSON_MAX_LEN (SYSTEM_JSON_BASE_MAX_LEN + WEB_STATUS_JSON_MAX_LEN)
+#define SYSTEM_JSON_MAX_LEN \
+  (SYSTEM_JSON_BASE_MAX_LEN + WEB_STATUS_JSON_MAX_LEN + WEB_STATUS_HEALTH_JSON_MAX_LEN)
 
 // Response buffers and the save result below are static (not on the httpd
 // task stack) and shared by the handlers. That is only safe because httpd
@@ -58,8 +65,11 @@
   ((SYSTEM_JSON_MAX_LEN) > (WEB_CONFIG_GET_JSON_MAX_LEN + 1) ? (SYSTEM_JSON_MAX_LEN) \
                                                              : (WEB_CONFIG_GET_JSON_MAX_LEN + 1))
 static char gGetJson[GET_JSON_BUF_LEN];
-// Serialized reply of POST /api/config, /api/upload-tags.
+// Serialized reply of POST /api/config, /api/upload-tags,
+// /api/system/normal-boot.
 static char gApiJson[WEB_CONFIG_API_JSON_MAX_LEN + 1];
+static_assert(sizeof(gApiJson) >= WEB_STATUS_NORMAL_BOOT_JSON_MAX_LEN,
+              "normal-boot replies are written to gApiJson");
 // Outcome of the last config save / tag upload (~530 bytes).
 static config_status_t gSaveResult;
 
@@ -88,9 +98,17 @@ static ClosingAuthMiddleware basicAuth;
 
 // ------------------------------------------------------------------ reboot
 
+// Cause and detail of the scheduled restart (restart note, ISS-005). Written
+// by the httpd task only while no reboot is pending, right before the timer
+// is armed; read by the timer callback on the esp_timer task.
+static volatile system_restart_cause_t gRebootCause = SYSTEM_RESTART_PLANNED;
+static const char* volatile gRebootDetail = "web";  // string literal
+
+// Every restart goes through system_restart() (the note tells the next boot
+// it was planned, not a crash). Allowed from the esp_timer task; never returns.
 static void reboot_timer_cb(void* arg) {
   (void)arg;
-  esp_restart();
+  system_restart(gRebootCause, gRebootDetail);
 }
 
 static sys_status_t reboot_timer_create(void) {
@@ -109,24 +127,31 @@ static sys_status_t reboot_timer_create(void) {
   return SYS_OK;
 }
 
-// Restarts the device delayMs from now, from the esp_timer task. Never
-// blocks. If a reboot is already scheduled, that one stands (SYS_OK).
-static sys_status_t web_schedule_reboot(uint32_t delayMs) {
+// True once a reboot is scheduled (the timer is only armed from httpd
+// handlers, so this cannot change during a handler).
+static bool reboot_pending(void) {
+  return gRebootTimer != NULL && esp_timer_is_active(gRebootTimer);
+}
+
+// Restarts the device delayMs from now, from the esp_timer task, through
+// system_restart(cause, detail) (detail: a string literal, at most
+// SYSTEM_HEALTH_DETAIL_LEN - 1 chars are kept). Never blocks. If a reboot is
+// already scheduled, that one stands with its own cause (SYS_OK).
+static sys_status_t web_schedule_reboot(uint32_t delayMs, system_restart_cause_t cause,
+                                        const char* detail) {
   if (reboot_timer_create() != SYS_OK) return SYS_ERR_NO_MEMORY;
+  if (reboot_pending()) return SYS_OK;  // already armed: keep its cause
+  gRebootCause = cause;
+  gRebootDetail = detail;
   esp_err_t err = esp_timer_start_once(gRebootTimer, (uint64_t)delayMs * 1000ULL);
   if (err == ESP_ERR_INVALID_STATE) return SYS_OK;  // already armed
   if (err != ESP_OK) {
     LOG_ERROR(MODULE, "Reboot not scheduled (%s)", esp_err_to_name(err));
     return SYS_ERR_FAIL;
   }
-  LOG_INFO(MODULE, "Rebooting in %lu ms", (unsigned long)delayMs);
+  LOG_INFO(MODULE, "Rebooting in %lu ms (%s: %s)", (unsigned long)delayMs,
+           system_restart_cause_name(cause), detail);
   return SYS_OK;
-}
-
-// True once a reboot is scheduled (the timer is only armed from httpd
-// handlers, so this cannot change during a handler).
-static bool reboot_pending(void) {
-  return gRebootTimer != NULL && esp_timer_is_active(gRebootTimer);
 }
 
 // ----------------------------------------------------------------- replies
@@ -163,10 +188,12 @@ static bool refused_while_rebooting(PsychicResponse* response, const char* what,
   return true;
 }
 
-// Schedules the reboot that applies a successful save. false: not scheduled
-// (the reply then tells the user to reboot).
-static bool reboot_after_save(sys_status_t rc) {
-  return rc == SYS_OK && web_schedule_reboot(WEB_REBOOT_DELAY_MS) == SYS_OK;
+// Schedules the reboot that applies a successful save (a planned restart,
+// detail: what was saved). false: not scheduled (the reply then tells the
+// user to reboot).
+static bool reboot_after_save(sys_status_t rc, const char* detail) {
+  return rc == SYS_OK &&
+         web_schedule_reboot(WEB_REBOOT_DELAY_MS, SYSTEM_RESTART_PLANNED, detail) == SYS_OK;
 }
 
 // ------------------------------------------------------- request bodies
@@ -394,7 +421,7 @@ class TagUploadHandler : public PsychicHandler {
       LOG_WARN(MODULE, "Tag upload not saved (%s): %s", web_status_error_name(rc),
                gSaveResult.faultCount > 0 ? gSaveResult.faults[0] : "-");
     }
-    bool rebooting = reboot_after_save(rc);
+    bool rebooting = reboot_after_save(rc, "web tags");
     return finish_reply(send_save_reply(response, op, rc, &gSaveResult, rebooting), contentLen,
                         got);
   }
@@ -511,7 +538,7 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
                              false);
     }
     sys_status_t rc = config_save_system(body, len, &gSaveResult);  // logs the outcome
-    bool rebooting = reboot_after_save(rc);
+    bool rebooting = reboot_after_save(rc, "web config");
     return send_save_reply(response, WEB_CONFIG_OP_SAVE, rc, &gSaveResult, rebooting);
   }))->addMiddleware(&basicAuth);
 
@@ -530,7 +557,7 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     (void)len;
     esp_err_t sent = ESP_OK;
     if (refused_while_rebooting(response, "Reboot", &sent)) return sent;
-    if (web_schedule_reboot(WEB_REBOOT_DELAY_MS) != SYS_OK) {
+    if (web_schedule_reboot(WEB_REBOOT_DELAY_MS, SYSTEM_RESTART_PLANNED, "web reboot") != SYS_OK) {
       return send_json(response, 500,
                        "{\"status\":\"error\",\"message\":\"Reboot could not be scheduled\"}", 0);
     }
@@ -577,6 +604,13 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     web_status_add_config(root, config_get_status());
     bool bootComplete = system_boot_is_complete();  // read before the status
     web_status_add_boot(root, system_get_boot_status(), bootComplete);
+    // ── Reset reason, boot counters, safe mode, watchdogs (ISS-005) ──
+    system_health_snapshot_t health;  // < 256 B (static_assert in system_health.cpp)
+    system_health_get(&health);
+    web_status_add_health(root, &health, (uint64_t)(esp_timer_get_time() / 1000));
+    system_monitor_status_t monitor;
+    system_monitor_get_status(&monitor);
+    web_status_add_watchdog(root, &monitor, logger_dropped_count());
 
     size_t jsonLen = measureJson(doc);
     if (doc.overflowed() || jsonLen >= sizeof(gGetJson) ||
@@ -593,7 +627,32 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     return response->send();
   }))->addMiddleware(&basicAuth);
 
-  // 7. Captive Portal Redirect rule: every unmatched path or method (no
+  // 7. POST API: leave safe mode for one normal attempt (ISS-005). No body
+  // (a small stray one is read and dropped). Only in safe mode: 409
+  // otherwise; 503 while a reboot is pending; 202 once the reboot timer is
+  // armed with cause USER_NORMAL_BOOT (decision: web_status_normal_boot_*).
+  server.on("/api/system/normal-boot", HTTP_POST,
+            new BodyRouteHandler(WEB_BODY_IGNORE, 0, "Normal boot",
+      [](PsychicRequest *request, PsychicResponse *response, const char *body,
+         size_t len) -> esp_err_t {
+    (void)request;
+    (void)body;
+    (void)len;
+    int code = web_status_normal_boot_gate(reboot_pending(), system_health_safe_mode(), gApiJson,
+                                           sizeof(gApiJson));
+    if (code != 0) {
+      LOG_WARN(MODULE, "Normal boot refused: %s",
+               code == 503 ? "reboot pending" : "not in safe mode");
+      return send_json(response, code, gApiJson, 0);
+    }
+    bool scheduled = web_schedule_reboot(WEB_REBOOT_DELAY_MS, SYSTEM_RESTART_USER_NORMAL_BOOT,
+                                         "web normal boot") == SYS_OK;
+    if (scheduled) LOG_WARN(MODULE, "Safe mode: normal boot requested from the portal");
+    code = web_status_normal_boot_reply(scheduled, gApiJson, sizeof(gApiJson));
+    return send_json(response, code, gApiJson, 0);
+  }))->addMiddleware(&basicAuth);
+
+  // 8. Captive Portal Redirect rule: every unmatched path or method (no
   // authentication). Not server.onNotFound(), which installs a
   // PsychicWebHandler (loadBody). The body is never read: a request with one
   // gets the redirect and the connection is closed.

@@ -164,6 +164,18 @@
 .fault-banner[hidden] { display: none; }
 .fault-banner p { margin: 6px 0 0; }
 .fault-banner ul { margin: 4px 0 0; padding-left: 18px; color: var(--text-primary); }
+.safe-mode-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  flex-wrap: wrap; margin-bottom: 24px; padding: 14px 18px; border-radius: var(--radius);
+  background: var(--error-muted); color: var(--error);
+  border: 1px solid rgba(248,81,73,0.5); font-size: 13px;
+}
+.safe-mode-banner[hidden] { display: none; }
+.safe-mode-banner strong { font-size: 15px; }
+.safe-mode-banner p { margin: 6px 0 0; color: var(--text-primary); }
+.safe-mode-text { flex: 1 1 280px; }
+.kpi-sub { margin-top: 6px; font-size: 11px; color: var(--text-secondary); word-break: break-word; }
+.kpi-sub:empty { display: none; }
 .dashboard-section-header {
   display: flex; align-items: center; gap: 10px;
   margin-bottom: 14px; padding-bottom: 10px;

@@ -10,9 +10,7 @@ import { registerPage, navigate, setConfigData } from './utils/router.js';
 import { validateRequired } from './utils/validation.js';
 import { icons } from './utils/icons.js';
 import { apiGet, apiPost, describeFailure } from './api/client.js';
-
-// The device restarts about 1.5 s after replying; reload once it is back.
-const RELOAD_AFTER_REBOOT_MS = 5000;
+import { RELOAD_AFTER_REBOOT_MS } from './api/system.js';
 
 import * as dashboardPage from './pages/dashboard.js';
 import * as wifiPage from './pages/wifi.js';
