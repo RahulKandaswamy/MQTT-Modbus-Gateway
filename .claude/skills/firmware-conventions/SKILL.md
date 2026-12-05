@@ -77,6 +77,16 @@ sys_status_t mod_stop(void) {    // stopping a stopped service is SYS_OK (no-op)
   go in static storage or are allocated in `init`, not on the task stack.
   Check headroom with `uxTaskGetStackHighWaterMark` when adding buffers.
 - Pin to core 1, priority 5 unless there is a reason; Wi-Fi/lwIP live on core 0.
+- Watch every long-running task (ADR 0012): `system_task_set_watch(&gTask, BUDGET_MS)`
+  once after `system_task_init()` in `mod_init`. `BUDGET_MS` (>= 3000) covers the longest
+  legitimate gap between two beats with a wide margin; define it next to `STOP_TIMEOUT_MS`
+  with a one-line reason and `static_assert`s against the waits it covers. Only the task's
+  own `system_task_should_run()`, `system_task_wait()` and `system_task_beat()` beat it;
+  add `system_task_beat()` after a known long call. A missed budget restarts the gateway.
+  Never subscribe a service task to the hardware TWDT (`esp_task_wdt_add`): only the monitor
+  is on it.
+- A lock another task may hold is taken with a bounded wait (1 s, `SYS_ERR_TIMEOUT`), so a
+  hung holder is caught by its own watchdog and the waiter is not blamed.
 
 ## 3. Callbacks and event handlers must not block
 
@@ -136,8 +146,12 @@ responses, DNS/HTTP downloads.
 
 - Recoverable error: log, count it, retry with backoff. Unrecoverable (out of memory at
   init): log the reason, persist it (NVS / RTC memory) and restart.
-- Long-running tasks should be watched by the task watchdog (`esp_task_wdt_add`) once the
-  watchdog work lands; feed it from the task's main loop only.
+- Every firmware-initiated restart goes through `system_restart(cause, detail)`
+  (`system_health.h`): it records why, so the next boot can tell a crash from a planned
+  reboot. Never call `esp_restart()` directly; not from an ISR or a critical section.
+- Crash loops are handled by the boot record and safe mode (ADR 0012): code in a FIELD boot
+  step or service may assume it is not started in safe mode; RECOVERY steps run in safe mode
+  too and must never crash on bad input.
 
 ## 8. Logging
 

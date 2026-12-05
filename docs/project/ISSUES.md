@@ -68,7 +68,7 @@ Done when: a host-tested validator rejects/skips each remaining case with a logg
 `tag_find_by_id(uint16_t)` while `tagId` is `uint32_t` (`include/tag_registry.h`): IDs above
 65535 never match.
 
-### ISS-005 · system · critical · open
+### ISS-005 · system · critical · fixed (`fix/iss-005-watchdog-safe-mode`)
 **No watchdog, no reset-reason or boot-loop tracking.** Tasks are not on the task
 watchdog; `fault_handler` (`src/main.cpp:29`) only logs for most errors and leaves the device
 half-initialised forever.
@@ -76,6 +76,19 @@ Done when: long-running tasks are watched, the reset reason and a boot counter a
 and exposed in `/api/system`, repeated boot failures enter a safe mode with portal only.
 Note: the LittleFS format at boot calls `enableCore0WDT()`, which re-adds IDLE0 to the task
 watchdog unconditionally (`src/config_service.cpp`); account for it when configuring the TWDT.
+Fixed (ADR 0012): a monitor task keeps one software watchdog per task (supervisor 15 s,
+mqtt 90 s, subscriber 30 s, Wi-Fi 15 s, publisher, acquisition, dispatcher 10 s, boot 60 s);
+only the monitor, IDLE0 and IDLE1 are on the hardware TWDT (10 s); `loop()` deletes the
+Arduino loop task. Each boot records the reset reason and class, counters and the crash
+streak (NVS + RTC mirror); 3 crashes in a row → safe mode (recovery steps only), one normal
+attempt after any planned restart, automatic retry after 60 min, stable after 10 min. All
+firmware restarts go through `system_restart()`. `/api/system` `health`, `watchdog`,
+`logDropped`; `POST /api/system/normal-boot`; dashboard banner and Device Health card.
+Verified: host tests (`test_system_health_record`, `test_system_watch`, `test_system_task`,
+`test_system_boot*`, `test_web_status`, `test_tag_runtime_limit`), firmware builds, a review
+per step. **Not verified on hardware**: `hardware-test` checklist tests 14-20 with the
+fault-injection build (`esp32-s3-relay-1ch-faultinject`), and the on-target test
+`test_system_task_target`.
 
 ### ISS-006 · mqtt, acquisition, network, system · high · fixed (`fix/iss-006-task-lifecycle`)
 **Task stop/start race in every service.** `*_stop()` only sets a flag and returns. A stop
@@ -96,8 +109,8 @@ the on-target stress test (`pio test -e esp32-s3-relay-1ch -f test_system_task_t
 checklist tests 3 and 4 (log lines to look for: supervisor "Starting/Stopping <svc>", one
 "[MQTT-CLIENT] Task started" per "Starting mqtt", no duplicate telemetry, a command works after
 the last reconnect), and that portal clients stay connected while the STA is switched off.
-Not converted, both unused at runtime: `http_client_service` (waits for Q-005, ISS-023) and
-`protocol_dispatcher_stop` (`vTaskDelete` of its task); tracked in ISS-041.
+Not converted, unused at runtime: `http_client_service` (waits for Q-005, ISS-023); tracked in
+ISS-041. The protocol dispatcher was converted with ISS-005.
 
 ### ISS-007 · modbus · high · open
 **FLOAT32 read ignores word order; BADC/DCBA not decoded.** `on_modbus_data` reads floats
@@ -284,7 +297,7 @@ released); `curl -F` must show the 415 hint. Leftovers: ISS-039.
 
 ### ISS-035 · network · medium · open
 `src/http_client_service.cpp` tag download (dead code today, see ISS-023) still overwrites
-`/tag_config.json` in place and calls `vTaskDelay` + `esp_restart`. Before it is wired in it
+`/tag_config.json` in place (its restart goes through `system_restart()` since ISS-005). Before it is wired in it
 must use `config_begin_tags_upload` / `config_tags_upload_write` / `config_commit_tags_upload`
 and the web reboot scheduler (or an equivalent system-level one).
 
@@ -337,8 +350,8 @@ the supervisor builds its facts from them each pass (events only wake it); host-
 Leftovers from ISS-006.
 - `http_client_service` still has its own task (`portMAX_DELAY` receive, flag-only stop,
   2 s `vTaskDelay` retries); convert to `system_task` when it is wired in (Q-005, ISS-023).
-- `protocol_dispatcher_stop` calls `vTaskDelete` on a task that may hold the Modbus mutex
-  (`src/protocol_dispatcher.cpp`); not called at runtime.
+- ~~`protocol_dispatcher_stop` calls `vTaskDelete`~~: fixed in `fix/iss-005-watchdog-safe-mode`
+  (dispatcher on `system_task`, bounded stop, 10 s watchdog).
 - Wi-Fi state machine (`src/wifi_service.cpp`): with `autoReconnect=false` a DISCONNECTED in
   CONNECTING/CONNECTED does nothing and in GOT_IP posts DOWN but stays GOT_IP; a failed
   `xTimerReset` leaves the state unchanged with no retry; GOT_IP in RETRY_WAIT is dropped and
@@ -346,9 +359,73 @@ Leftovers from ISS-006.
 - MQTT: `forceStop()` hides its result, so the client is stopped twice (1.1 s, one console
   error line); `mqtt_msg_t` (~650 B) on task stacks; INFO log per publish;
   `tag_get_at()` not NULL-checked in the subscriber; the 23 s stop budget does not cover a slow
-  TCP connect plus a full CONNACK wait (retryable timeout).
+  TCP connect plus a full CONNACK wait, nor DNS beyond 5 s or a connect that succeeds during
+  the stop (~27 s; retryable timeout); `PUBLISHER_STOP_TIMEOUT_MS` (2 s) is just below the
+  publisher's worst gap plus its exit line (`src/publisher.cpp`).
 - Acquisition: the stop-bound comment overstates the margin (two 500 ms waits can add up);
   first scan waits a full interval after boot; `scanIntervalMs` < 500 ms is not honoured.
+
+### ISS-042 · system, config, web, network · high · open
+**Safe mode cannot stop a crash loop inside a recovery step.** Safe mode (ADR 0012) skips only
+the FIELD boot steps; config load, the web server, the hotspot and the Wi-Fi station still run.
+A file or input that crashes one of them (e.g. a config parse crash after a hand edit or an
+OTA) keeps the gateway restarting at boot rate with the portal unreachable; the crash streak
+just grows. Options: (a) after N crashes in safe mode, ignore the config files and boot with
+built-in defaults (portal login `admin`/`admin`, files untouched, a portal save fixes them);
+(b) skip "wifi start" in safe mode and keep only the hotspot; (c) accept it. Also: a crash
+before the "health record" step (logger init, before `setup()`) is not counted.
+Done when: an owner decision, and a crash injected into config load ends in a reachable portal.
+
+### ISS-043 · acquisition, modbus, mqtt, web · high · open
+**Library tasks are not watched; stale values stay valid.** The eModbus worker, the esp-mqtt
+task, the httpd task and the Arduino event task have no watchdog (a task blocked on a socket
+or lock does not starve an idle task). If the eModbus worker hangs, no response or error
+arrives, acquisition and the publisher keep beating, and every tag keeps its last good value
+marked valid, published forever (`src/acquisition.cpp`, `src/modbus_service.cpp`). An
+esp-mqtt task stuck while reconnecting is not noticed either (mqtt_task only calls it while
+connected). A dead slave is fine (eModbus reports a timeout). Done when: acquisition counts
+accepted requests against responses and restarts (through `system_restart`) after K scans
+without any; tags older than N × scan interval are marked invalid; the supervisor acts on
+"network up, broker not connected for M minutes"; an httpd liveness check (ISS-039).
+
+### ISS-044 · network · medium · open
+**`WiFi.begin()` result ignored: the station may never retry.** `src/wifi_service.cpp`
+(START and RETRY_TIMEOUT paths) moves to CONNECTING whatever `WiFi.begin()` returns. If it
+fails at once (empty or over-long SSID accepted at boot from a hand-edited file, a
+`esp_wifi_set_config` / `esp_wifi_connect` error), no STA event arrives and the station
+never retries until a reboot; the watchdog cannot see it (the task keeps beating). Done
+when: a failed begin schedules the normal retry, and an empty SSID at boot disables the
+station with a config fault instead of trying.
+
+### ISS-045 · web · medium · open
+**Tags page adds its listeners on every visit.** `portal/src/pages/tags.js` `init()` adds the
+upload-zone, file-input and upload-button listeners each time the page is opened
+(`router.js` calls `init()` on every navigation): after N visits one click runs N handlers
+(N confirm dialogs, up to N uploads; the firmware answers the extra ones with 409/503). An
+accepted tag upload also does not call `markRebootPending()` (`portal/src/utils/reboot.js`),
+and the topbar and dashboard poll `/api/system` separately. Done when: listeners are added
+once and the upload marks the reboot pending.
+
+### ISS-046 · system, modbus, acquisition · low · open
+Hot-path logging and leftovers found during ISS-005.
+- Log floods: `system_service_read_request` (`src/system_service.cpp`) WARNs "Unknown system
+  tag" once per scan per system tag; a CAN tag logs INFO "Dispatching CAN request" every scan
+  (`src/protocol_dispatcher.cpp`); acquisition logs ERROR for every failed read and failed
+  dispatch with no rate limit (`src/acquisition.cpp`); `tag_runtime_get*` log ERROR per call
+  when not initialised.
+- `on_modbus_data` / `on_modbus_error` run on the eModbus worker but call `event_post` (up to
+  500 ms) and log per error (firmware-conventions §3, related to ISS-010); `%u` for a
+  `uint32_t` token.
+- The log rate limiter `tag_runtime_limit` (acquisition) is also used by `modbus_service`:
+  move it to a system helper. The Modbus mutex adds nothing (`addRequest` is thread-safe and
+  the dispatcher is its only caller).
+- `tag_runtime_init` sets `gInitialized` twice and frees a NULL pointer on a mutex failure.
+- `loopTaskHandle` in the Arduino core dangles after `loop()` deletes the task: never call
+  `enableLoopWDT()` / `disableLoopWDT()`.
+- A second concurrent `system_restart()` caller parks forever; if it were the esp_timer task
+  and a shutdown handler needed esp_timer, the RTC watchdog would reset after 5 s (counted as a
+  crash). Unverified (`src/system_health.cpp` `restart_park()`).
+- Deprecated ArduinoJson in `src/publisher.cpp` and `src/subscriber.cpp` (see ISS-025).
 
 ---
 

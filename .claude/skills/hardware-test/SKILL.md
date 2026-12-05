@@ -32,6 +32,17 @@ With esptool (`~/.platformio/packages/tool-esptoolpy/esptool.py`, chip esp32s3):
 
 On Windows `pio` may be at `~/.platformio/penv/Scripts/pio.exe`.
 
+### Fault-injection build (watchdog and safe-mode tests only)
+
+`pio run -e esp32-s3-relay-1ch-faultinject -t upload` flashes a test firmware with a serial
+console (115200, type a line and Enter). It never goes to production: flash the normal env
+afterwards. Timings are shortened: stable after 60 s (clears the crash streak), safe-mode
+retry after 120 s. Commands: `fault help`, `fault status` (reset record, safe mode, watched
+tasks and budgets), `fault hang <task>` (suspends it: its watchdog must fire; `monitor` → the
+hardware TWDT must fire), `fault spin <0|1>` (busy loop on that core → TWDT), `fault panic`
+(abort), `fault restart` (planned restart). Compare `fault status` with `GET /api/system`
+(`health`, `watchdog`).
+
 ## Serial log
 
 `pio device monitor -b 115200` is interactive. To capture for analysis, run it in the
@@ -65,6 +76,13 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 11 | LittleFS blank (erase_region) | Boots, portal loads, defaults; fault "LittleFS empty, formatted (first boot)", `fsFormatted: false` |
 | 12 | LittleFS corrupt (random bytes) | Boots, portal loads, settings form loads; `fsFormatted: true`, "formatted (config lost)" banner; a portal save works afterwards |
 | 13 | Upgrade from firmware that served the portal from LittleFS | Old config kept, portal loads, `/index.html` removed (INFO log) |
+| 14 | Fault build: `fault hang <task>` for acquisition, publisher, subscriber, mqtt_task, wifi, supervisor, protocol_dispatcher | WARN at half the budget, restart within budget + 1 s with "health_watchdog (<task>)"; next boot `resetClass` crash, `lastCrash.detail` = task |
+| 15 | Fault build: `fault hang monitor`, `fault spin 0`, `fault spin 1` | Hardware TWDT panic within ~10 s; next boot class crash (reason task_wdt or panic) |
+| 16 | Fault build: `fault panic` ×3, each within 60 s of boot | Third boot in safe mode: banner with reason and retry countdown, portal on hotspot and LAN, no Modbus/MQTT; `crashStreak` 3 |
+| 17 | Fault build: safe mode, wait 120 s; then once crash again within 60 s, once let it run 60 s | Normal attempt (`safe_mode_retry`); a crash goes straight back to safe mode; 60 s running logs "Stable ... cleared", streak 0 |
+| 18 | Safe mode: "Restart normally" on the dashboard; portal save; power cycle | Each gives one normal boot (class planned / power), counters kept; a power cycle keeps the streak |
+| 19 | Fault build: `fault restart`; portal Reboot | Class planned, `crashCount` unchanged |
+| 20 | 24 h soak (normal build), Wi-Fi and broker flaps, USB with and without terminal | No `health_watchdog` restart, no half-budget WARN; `watchdog.stackMinFreeBytes` > 1 KB; `logDropped` explained |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.
