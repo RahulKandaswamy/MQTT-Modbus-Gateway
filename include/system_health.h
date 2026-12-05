@@ -95,6 +95,12 @@ void system_health_tick(uint64_t uptimeMs);
  * If esp_restart() hangs in a shutdown handler (e.g. esp_wifi_stop while a
  * task is wedged in Wi-Fi/lwIP), the RTC watchdog resets the chip: the next
  * boot sees ESP_RST_WDT, a crash, which is right for a restart that hung.
+ * Concurrent calls (e.g. the monitor's HEALTH_WATCHDOG while the web reboot
+ * timer's PLANNED restart runs): the first caller restarts; a later caller only
+ * replaces the note if its cause is a crash and the noted one is not
+ * (system_health_restart_note_replace: a crash is never recorded as planned),
+ * prints one line, and then blocks forever without arming the RTC watchdog
+ * again or running the shutdown handlers a second time.
  * Allowed from any task, including the esp_timer task (web reboot timer) and
  * event handlers, since it never returns. NOT from an ISR (esp_restart runs
  * shutdown handlers and suspends the scheduler) and not from inside a

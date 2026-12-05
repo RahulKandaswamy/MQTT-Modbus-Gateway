@@ -260,8 +260,54 @@ void test_budget_ok_range(void) {
   TEST_ASSERT_EQUAL_UINT32(3000u, SYSTEM_WATCH_MIN_BUDGET_MS);
 }
 
+// ------------------------------------------------------------ diagnostics lookups
+
+void test_find_owner_returns_first_entry_of_owner(void) {
+  reg("anon", 5000u, 0u);
+  reg("a", 10000u, 100u, &ownerA);
+  reg("a2", 20000u, 0u, &ownerA);
+  system_watch_report_t r;
+  TEST_ASSERT_TRUE(system_watch_find_owner(&t, &ownerA, 400u, &r));
+  TEST_ASSERT_EQUAL_STRING("a", r.name);
+  TEST_ASSERT_EQUAL_UINT32(10000u, r.budgetMs);
+  TEST_ASSERT_EQUAL_UINT64(300u, r.elapsedMs);
+  TEST_ASSERT_EQUAL_UINT64(0u, r.lateMs);
+  TEST_ASSERT_TRUE(system_watch_find_owner(&t, &ownerA, 400u, NULL));
+}
+
+void test_find_owner_misses_unknown_null_and_removed(void) {
+  reg("anon", 5000u, 0u);
+  system_watch_report_t r;
+  TEST_ASSERT_FALSE(system_watch_find_owner(&t, NULL, 0u, &r));     // anonymous entries are not owned by NULL
+  TEST_ASSERT_FALSE(system_watch_find_owner(&t, &ownerB, 0u, &r));
+  reg("a", 100u, 0u, &ownerA);
+  TEST_ASSERT_EQUAL(1, system_watch_unregister_owner(&t, &ownerA));
+  TEST_ASSERT_FALSE(system_watch_find_owner(&t, &ownerA, 0u, &r));
+  TEST_ASSERT_FALSE(system_watch_find_owner(NULL, &ownerA, 0u, &r));
+}
+
+void test_entry_at_reports_active_slots_only(void) {
+  system_watch_id_t a = reg("a", 100u, 0u);
+  reg("b", 200u, 50u, &ownerB);
+  TEST_ASSERT_EQUAL(SYS_OK, system_watch_unregister(&t, a));
+  system_watch_report_t r;
+  TEST_ASSERT_FALSE(system_watch_entry_at(&t, 0u, 300u, &r));  // removed
+  TEST_ASSERT_TRUE(system_watch_entry_at(&t, 1u, 300u, &r));
+  TEST_ASSERT_EQUAL_STRING("b", r.name);
+  TEST_ASSERT_EQUAL_UINT64(250u, r.elapsedMs);
+  TEST_ASSERT_EQUAL_UINT64(50u, r.lateMs);
+  TEST_ASSERT_FALSE(system_watch_entry_at(&t, 2u, 300u, &r));  // never used
+  TEST_ASSERT_FALSE(system_watch_entry_at(&t, (uint8_t)SYSTEM_WATCH_MAX_ENTRIES, 300u, &r));
+  TEST_ASSERT_FALSE(system_watch_entry_at(&t, 255u, 300u, &r));
+  TEST_ASSERT_FALSE(system_watch_entry_at(NULL, 1u, 300u, &r));
+  TEST_ASSERT_TRUE(system_watch_entry_at(&t, 1u, 300u, NULL));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_find_owner_returns_first_entry_of_owner);
+  RUN_TEST(test_find_owner_misses_unknown_null_and_removed);
+  RUN_TEST(test_entry_at_reports_active_slots_only);
   RUN_TEST(test_budget_ok_range);
   RUN_TEST(test_zero_initialised_table_is_empty_and_usable);
   RUN_TEST(test_register_rejects_bad_params);

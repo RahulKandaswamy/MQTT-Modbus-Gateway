@@ -46,8 +46,22 @@ extern "C" {
 /* ------------------------------------------------------------- constants */
 
 #define SYSTEM_SAFE_MODE_CRASH_STREAK 3u
+
+/* The two times below may be overridden with -D only in the fault-injection
+ * build (platformio.ini env:esp32-s3-relay-1ch-faultinject: 1 min / 2 min), so
+ * hardware tests of stable / retry do not take hours. Production and the host
+ * tests use the values here; an override without GATEWAY_FAULT_INJECTION is a
+ * build error. Pass them as unsigned long long (e.g. 60000ULL). */
+#if !defined(GATEWAY_FAULT_INJECTION) && \
+    (defined(SYSTEM_STABLE_UPTIME_MS) || defined(SYSTEM_SAFE_MODE_RETRY_MS))
+#error "SYSTEM_STABLE_UPTIME_MS / SYSTEM_SAFE_MODE_RETRY_MS may only be overridden in the fault-injection build"
+#endif
+#ifndef SYSTEM_STABLE_UPTIME_MS
 #define SYSTEM_STABLE_UPTIME_MS (10ULL * 60ULL * 1000ULL)     /* 10 min */
+#endif
+#ifndef SYSTEM_SAFE_MODE_RETRY_MS
 #define SYSTEM_SAFE_MODE_RETRY_MS (60ULL * 60ULL * 1000ULL)   /* 60 min */
+#endif
 
 /* Detail of a note / crash (task or boot step name): at most 23 chars + NUL. */
 #define SYSTEM_HEALTH_DETAIL_LEN 24
@@ -145,6 +159,22 @@ void system_health_note_make(system_health_note_t* note, system_restart_cause_t 
  * range, detail not NUL-terminated) gives valid=false, cause NONE, uptime 0,
  * detail "". Non-printable bytes in a valid detail become '?'. */
 void system_health_note_read(const system_health_note_t* note, system_health_note_info_t* out);
+
+/* True for the causes that make a software reset a crash: HEALTH_WATCHDOG and
+ * BOOT_OOM (the same rule as system_health_classify() for SW). Anything else,
+ * out of range included: false. */
+bool system_health_cause_is_crash(system_restart_cause_t cause);
+
+/* Two system_restart() calls can overlap (e.g. the monitor's watchdog restart
+ * and the web reboot timer on the esp_timer task). Decides whether the
+ * incoming call writes its note. restarting false (first caller): always true.
+ * restarting true (a restart is already in progress, current = the cause it
+ * noted): only a crash cause replaces a non-crash one, so a crash is never
+ * recorded as planned and always counts toward the crash streak; otherwise the
+ * first note stays (between two crashes the first one is the root cause).
+ * incoming out of range: false while restarting. */
+bool system_health_restart_note_replace(bool restarting, system_restart_cause_t current,
+                                        system_restart_cause_t incoming);
 
 /* --------------------------------------------------------------- record */
 

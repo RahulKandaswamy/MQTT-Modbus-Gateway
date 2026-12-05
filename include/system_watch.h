@@ -121,6 +121,18 @@ bool system_watch_take_slow(system_watch_table_t* t, uint64_t nowMs, system_watc
 /* Number of active entries (0 for NULL). */
 uint8_t system_watch_count(const system_watch_table_t* t);
 
+/* Diagnostics (fault-injection console, logs); change nothing. */
+
+/* True if owner (not NULL) has an active entry; *out gets the one in the
+ * lowest slot. out may be NULL. */
+bool system_watch_find_owner(const system_watch_table_t* t, const void* owner, uint64_t nowMs,
+                             system_watch_report_t* out);
+
+/* True if slot (0 .. SYSTEM_WATCH_MAX_ENTRIES - 1) holds an active entry;
+ * *out gets it. Out of range or NULL table: false. out may be NULL. */
+bool system_watch_entry_at(const system_watch_table_t* t, uint8_t slot, uint64_t nowMs,
+                           system_watch_report_t* out);
+
 #ifdef __cplusplus
 }
 #endif

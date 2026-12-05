@@ -7,6 +7,7 @@
 #include <hal/wdt_hal.h>
 #include <nvs.h>
 #include <soc/rtc.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -37,7 +38,8 @@ static RTC_NOINIT_ATTR system_health_blob_t sMirror;
 /* Guards gSnap, gRestarting and sNote. Critical sections only copy memory. */
 static portMUX_TYPE gMux = portMUX_INITIALIZER_UNLOCKED;
 static system_health_snapshot_t gSnap;
-/* Set by system_restart(): the tick must not overwrite its note. */
+/* Set by the first system_restart() call: the tick must not overwrite its
+ * note, and later calls only may replace the note (crash over planned) and park. */
 static bool gRestarting = false;
 
 /* What NVS holds, for the write policy (system_health_nvs_write_needed).
@@ -280,32 +282,64 @@ static void arm_restart_fallback(void){
   wdt_hal_write_protect_enable(&ctx);
 }
 
+/* Writes one line straight to Serial, formatted on the stack. */
+static void restart_line(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void restart_line(const char* fmt, ...){
+  char line[128];
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  if(n <= 0) return;
+  size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+  Serial.write((const uint8_t*)line, len);
+}
+
+/* A later caller while a restart is in progress: its note may replace the
+ * first one (crash over planned, system_health_restart_note_replace), but it
+ * does nothing else. It must not arm the RTC watchdog again (that would push
+ * the first caller's deadline out, and two cores would program it at once) nor
+ * run esp_restart()'s shutdown handlers a second time. It waits for the first
+ * caller's reset; if that hangs, the RTC watchdog the first caller arms resets
+ * the chip (if the first caller is stuck before arming it: the hardware TWDT,
+ * since the monitor stops feeding it once it parks here, or the monitor's own
+ * restart of a watched first caller, which also parks here). */
+static void restart_park(void) __attribute__((noreturn));
+static void restart_park(void){
+  for(;;) vTaskDelay(portMAX_DELAY);
+}
+
 void system_restart(system_restart_cause_t cause, const char* detail){
   uint32_t up = uptime_sec_now();
   char shown[SYSTEM_HEALTH_DETAIL_LEN];
 
   portENTER_CRITICAL(&gMux);
+  bool first = !gRestarting;
+  bool replace = system_health_restart_note_replace(!first, (system_restart_cause_t)sNote.cause, cause);
   gRestarting = true;
-  system_health_note_make(&sNote, cause, detail, up);
+  if(replace) system_health_note_make(&sNote, cause, detail, up);
   memcpy(shown, sNote.detail, sizeof(shown)); // truncated, printable
   uint8_t stored = sNote.cause;
   portEXIT_CRITICAL(&gMux);
+
+  if(!first){
+    restart_line("[WARN] [%s] Restart already in progress: %s %s, note %s%s%s%s\n", MODULE,
+                 system_restart_cause_name(cause), replace ? "replaces the note" : "ignored",
+                 system_restart_cause_name((system_restart_cause_t)stored),
+                 shown[0] ? " (" : "", shown, shown[0] ? ")" : "");
+    restart_park();
+  }
 
   arm_restart_fallback(); // everything below is bounded by it
 
   // One line straight to Serial (not the logger: a hung task may hold its
   // mutex). Formatted on the stack: Print::printf would allocate on the heap
   // for a line over 64 bytes.
-  bool crash = (stored == SYSTEM_RESTART_HEALTH_WATCHDOG || stored == SYSTEM_RESTART_BOOT_OOM);
-  char line[128];
-  int n = snprintf(line, sizeof(line), "[%s] [%s] Restarting: %s%s%s%s (uptime %lu s)\n",
-                   crash ? "ERROR" : "WARN", MODULE,
-                   system_restart_cause_name((system_restart_cause_t)stored),
-                   shown[0] ? " (" : "", shown, shown[0] ? ")" : "", (unsigned long)up);
-  if(n > 0){
-    size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
-    Serial.write((const uint8_t*)line, len);
-    Serial.flush(); // bounded by the USB-CDC TX timeout
-  }
+  bool crash = system_health_cause_is_crash((system_restart_cause_t)stored);
+  restart_line("[%s] [%s] Restarting: %s%s%s%s (uptime %lu s)\n",
+               crash ? "ERROR" : "WARN", MODULE,
+               system_restart_cause_name((system_restart_cause_t)stored),
+               shown[0] ? " (" : "", shown, shown[0] ? ")" : "", (unsigned long)up);
+  Serial.flush(); // bounded by the USB-CDC TX timeout
   esp_restart();
 }

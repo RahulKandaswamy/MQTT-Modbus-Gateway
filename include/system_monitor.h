@@ -114,6 +114,13 @@ void system_monitor_unwatch_self(void);
 /* Snapshot for diagnostics (/api/system). No-op if out is NULL. */
 void system_monitor_get_status(system_monitor_status_t* out);
 
+/* Diagnostics (fault-injection console). Any task; change nothing.
+ * find_task: true if the task with this handle (owner) has an entry; *out gets
+ * it (elapsed = time since its last beat). entry_at: true if registry slot
+ * 0 .. SYSTEM_WATCH_MAX_ENTRIES - 1 is in use. out may be NULL. */
+bool system_monitor_find_task(const void* owner, system_watch_report_t* out);
+bool system_monitor_entry_at(uint8_t slot, system_watch_report_t* out);
+
 #ifdef __cplusplus
 }
 #endif

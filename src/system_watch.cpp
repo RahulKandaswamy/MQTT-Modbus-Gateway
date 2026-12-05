@@ -158,3 +158,24 @@ uint8_t system_watch_count(const system_watch_table_t* t) {
   }
   return n;
 }
+
+bool system_watch_find_owner(const system_watch_table_t* t, const void* owner, uint64_t nowMs,
+                             system_watch_report_t* out) {
+  if (t == NULL || owner == NULL) return false;
+  for (uint32_t i = 0; i < SYSTEM_WATCH_MAX_ENTRIES; i++) {
+    const system_watch_entry_t* e = &t->e[i];
+    if (!e->active || e->owner != owner) continue;
+    fill_report(e, i, nowMs, out);
+    return true;
+  }
+  return false;
+}
+
+bool system_watch_entry_at(const system_watch_table_t* t, uint8_t slot, uint64_t nowMs,
+                           system_watch_report_t* out) {
+  if (t == NULL || slot >= SYSTEM_WATCH_MAX_ENTRIES) return false;
+  const system_watch_entry_t* e = &t->e[slot];
+  if (!e->active) return false;
+  fill_report(e, slot, nowMs, out);
+  return true;
+}

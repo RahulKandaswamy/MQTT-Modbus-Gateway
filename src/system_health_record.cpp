@@ -131,6 +131,16 @@ void system_health_note_read(const system_health_note_t* note, system_health_not
   copy_printable(out->detail, sizeof(out->detail), note->detail, sizeof(note->detail));
 }
 
+bool system_health_cause_is_crash(system_restart_cause_t cause) {
+  return cause == SYSTEM_RESTART_HEALTH_WATCHDOG || cause == SYSTEM_RESTART_BOOT_OOM;
+}
+
+bool system_health_restart_note_replace(bool restarting, system_restart_cause_t current,
+                                        system_restart_cause_t incoming) {
+  if (!restarting) return true;
+  return system_health_cause_is_crash(incoming) && !system_health_cause_is_crash(current);
+}
+
 /* ----------------------------------------------------------------- record */
 
 void system_health_blob_encode(const system_health_record_t* rec, system_health_blob_t* out) {

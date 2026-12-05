@@ -919,8 +919,83 @@ void test_tick_action(void) {
   TEST_ASSERT_EQUAL(SYSTEM_HEALTH_TICK_RETRY, system_health_tick_action(true, true, SYSTEM_SAFE_MODE_RETRY_MS));
 }
 
+// ------------------------------------------------------------ concurrent restarts
+
+void test_cause_is_crash(void) {
+  TEST_ASSERT_TRUE(system_health_cause_is_crash(SYSTEM_RESTART_HEALTH_WATCHDOG));
+  TEST_ASSERT_TRUE(system_health_cause_is_crash(SYSTEM_RESTART_BOOT_OOM));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash(SYSTEM_RESTART_NONE));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash(SYSTEM_RESTART_PLANNED));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash(SYSTEM_RESTART_SAFE_MODE_RETRY));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash(SYSTEM_RESTART_USER_NORMAL_BOOT));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash(SYSTEM_RESTART_CAUSE_COUNT));
+  TEST_ASSERT_FALSE(system_health_cause_is_crash((system_restart_cause_t)200));
+  // Same rule as the classification of a software reset with that note.
+  for (int c = 0; c < (int)SYSTEM_RESTART_CAUSE_COUNT; c++) {
+    bool crash = system_health_classify(SYSTEM_RESET_SW, (system_restart_cause_t)c) == SYSTEM_RESET_CLASS_CRASH;
+    TEST_ASSERT_EQUAL(crash, system_health_cause_is_crash((system_restart_cause_t)c));
+  }
+}
+
+void test_restart_note_first_caller_always_writes(void) {
+  for (int c = 0; c < (int)SYSTEM_RESTART_CAUSE_COUNT; c++) {
+    TEST_ASSERT_TRUE(system_health_restart_note_replace(false, SYSTEM_RESTART_NONE, (system_restart_cause_t)c));
+    // whatever an earlier boot / the breadcrumb left in the note
+    TEST_ASSERT_TRUE(system_health_restart_note_replace(false, SYSTEM_RESTART_HEALTH_WATCHDOG, (system_restart_cause_t)c));
+  }
+}
+
+void test_restart_note_second_non_crash_keeps_first(void) {
+  // web reboot timer second: the note of the first caller stays
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_HEALTH_WATCHDOG, SYSTEM_RESTART_PLANNED));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_BOOT_OOM, SYSTEM_RESTART_USER_NORMAL_BOOT));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_PLANNED, SYSTEM_RESTART_SAFE_MODE_RETRY));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_SAFE_MODE_RETRY, SYSTEM_RESTART_PLANNED));
+}
+
+void test_restart_note_crash_replaces_planned(void) {
+  // monitor second: the crash must not be recorded as planned
+  TEST_ASSERT_TRUE(system_health_restart_note_replace(true, SYSTEM_RESTART_PLANNED, SYSTEM_RESTART_HEALTH_WATCHDOG));
+  TEST_ASSERT_TRUE(system_health_restart_note_replace(true, SYSTEM_RESTART_USER_NORMAL_BOOT, SYSTEM_RESTART_HEALTH_WATCHDOG));
+  TEST_ASSERT_TRUE(system_health_restart_note_replace(true, SYSTEM_RESTART_SAFE_MODE_RETRY, SYSTEM_RESTART_BOOT_OOM));
+}
+
+void test_restart_note_first_crash_wins_over_second_crash(void) {
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_HEALTH_WATCHDOG, SYSTEM_RESTART_HEALTH_WATCHDOG));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_HEALTH_WATCHDOG, SYSTEM_RESTART_BOOT_OOM));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_BOOT_OOM, SYSTEM_RESTART_HEALTH_WATCHDOG));
+}
+
+void test_restart_note_out_of_range_incoming_never_replaces(void) {
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_PLANNED, SYSTEM_RESTART_CAUSE_COUNT));
+  TEST_ASSERT_FALSE(system_health_restart_note_replace(true, SYSTEM_RESTART_PLANNED, (system_restart_cause_t)200));
+}
+
+// The race from the review: planned first, watchdog second. The note that
+// survives must classify the next boot as a crash and count it in the streak.
+void test_restart_race_planned_then_watchdog_counts_as_crash(void) {
+  system_health_note_t raw;
+  system_health_note_make(&raw, SYSTEM_RESTART_PLANNED, "web", 100u);
+  if (system_health_restart_note_replace(true, SYSTEM_RESTART_PLANNED, SYSTEM_RESTART_HEALTH_WATCHDOG)) {
+    system_health_note_make(&raw, SYSTEM_RESTART_HEALTH_WATCHDOG, "acquisition", 100u);
+  }
+  system_health_note_info_t info;
+  system_health_note_read(&raw, &info);
+  system_health_on_boot(&gRec, SYSTEM_RESET_SW, &info, &gRec, &gDec);
+  TEST_ASSERT_EQUAL(SYSTEM_RESET_CLASS_CRASH, gDec.resetClass);
+  TEST_ASSERT_EQUAL_UINT8(1, gRec.crashStreak);
+  TEST_ASSERT_EQUAL_STRING("acquisition", gRec.lastCrash.detail);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_cause_is_crash);
+  RUN_TEST(test_restart_note_first_caller_always_writes);
+  RUN_TEST(test_restart_note_second_non_crash_keeps_first);
+  RUN_TEST(test_restart_note_crash_replaces_planned);
+  RUN_TEST(test_restart_note_first_crash_wins_over_second_crash);
+  RUN_TEST(test_restart_note_out_of_range_incoming_never_replaces);
+  RUN_TEST(test_restart_race_planned_then_watchdog_counts_as_crash);
   RUN_TEST(test_crc32_check_value);
   RUN_TEST(test_reset_reason_names);
   RUN_TEST(test_restart_cause_names);

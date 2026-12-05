@@ -106,6 +106,22 @@ void system_monitor_get_status(system_monitor_status_t* out){
   portEXIT_CRITICAL(&gMux);
 }
 
+bool system_monitor_find_task(const void* owner, system_watch_report_t* out){
+  uint64_t now = now_ms();
+  portENTER_CRITICAL(&gMux);
+  bool found = system_watch_find_owner(&gTable, owner, now, out);
+  portEXIT_CRITICAL(&gMux);
+  return found;
+}
+
+bool system_monitor_entry_at(uint8_t slot, system_watch_report_t* out){
+  uint64_t now = now_ms();
+  portENTER_CRITICAL(&gMux);
+  bool found = system_watch_entry_at(&gTable, slot, now, out);
+  portEXIT_CRITICAL(&gMux);
+  return found;
+}
+
 /* ------------------------------------------------------------ task */
 
 /* Overdue entry: one line straight to Serial (not the logger: the stuck task

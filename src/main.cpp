@@ -55,6 +55,7 @@
 #include "system_health.h"
 #include "system_supervisor.h"
 #include "system_monitor.h"
+#include "system_fault_inject.h"
 
 #define MODULE "APP"
 
@@ -383,6 +384,10 @@ void setup(){
     (void)system_monitor_unwatch(gBootWatch);
     gBootWatch = SYSTEM_WATCH_ID_NONE;
   }
+
+  // Serial fault console for hardware tests (normal and safe mode). An empty
+  // inline function unless built with GATEWAY_FAULT_INJECTION (fault env only).
+  system_fault_inject_start();
 }
 
 /**
