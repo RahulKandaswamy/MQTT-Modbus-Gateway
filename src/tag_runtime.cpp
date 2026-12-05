@@ -1,4 +1,5 @@
 #include "tag_runtime.h"
+#include "tag_runtime_limit.h"
 #include "logger.h"
 #include <stdlib.h>
 
@@ -7,6 +8,10 @@
 static tag_runtime_t* gTagRuntime = NULL;
 static SemaphoreHandle_t gRuntimeMutex = NULL;
 static bool gInitialized = false;
+
+/* Rate limit of the lock-timeout log line; written under gLockLogMux. */
+static tag_runtime_limit_t gLockLogLimit;
+static portMUX_TYPE gLockLogMux = portMUX_INITIALIZER_UNLOCKED;
 
 sys_status_t tag_runtime_init(){
   if(gInitialized){
@@ -54,13 +59,32 @@ sys_status_t tag_runtime_init(){
 
 sys_status_t tag_runtime_lock(void){
   if(!gInitialized) return SYS_ERR_INVALID_STATE;
-  if(xSemaphoreTake(gRuntimeMutex, portMAX_DELAY) != pdTRUE) return SYS_ERR_FAIL;
-  
-  return SYS_OK;
+  if(xSemaphoreTake(gRuntimeMutex, pdMS_TO_TICKS(TAG_RUNTIME_LOCK_TIMEOUT_MS)) == pdTRUE){
+    return SYS_OK;
+  }
+
+  // Not holding the mutex here, so logging is allowed; the limiter is shared
+  // by all waiting tasks (spinlock for the few compares only).
+  uint32_t now = millis();
+  uint32_t suppressed = 0;
+  portENTER_CRITICAL(&gLockLogMux);
+  bool report = tag_runtime_limit_take(&gLockLogLimit, now, TAG_RUNTIME_LOCK_LOG_INTERVAL_MS,
+                                       &suppressed);
+  portEXIT_CRITICAL(&gLockLogMux);
+  if(report){
+    LOG_ERROR(MODULE, "Lock not free after %lu ms, skipped (%lu more since last report)",
+              (unsigned long)TAG_RUNTIME_LOCK_TIMEOUT_MS, (unsigned long)suppressed);
+  }
+  return SYS_ERR_TIMEOUT;
 }
 
 sys_status_t tag_runtime_unlock(void){
   if(!gInitialized) return SYS_ERR_INVALID_STATE;
+  // Giving a FreeRTOS mutex the caller does not hold trips a configASSERT
+  // (priority disinheritance): refuse instead.
+  if(xSemaphoreGetMutexHolder(gRuntimeMutex) != xTaskGetCurrentTaskHandle()){
+    return SYS_ERR_INVALID_STATE;
+  }
   xSemaphoreGive(gRuntimeMutex);
   return SYS_OK;
 }
