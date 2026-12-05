@@ -8,6 +8,7 @@
  */
 #include "acquisition.h"
 #include "logger.h"
+#include "protocol_dispatcher.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
 #include "system_task.h"
@@ -21,28 +22,9 @@
 #define ACQ_RESPONSE_WAIT_MS 500u
 
 /* protocol_dispatcher_post() blocks up to this long when the dispatcher queue
- * is full (literal 500 ticks in protocol_dispatcher.cpp; 1 tick = 1 ms on this
- * target). */
-#define ACQ_DISPATCH_WAIT_MS 500u
-
-/* Bound for acquisition_stop(). The run flag is checked before every tag of a
- * scan and before every response wait, so after a stop request the task blocks
- * for at most one of:
- *  - one protocol_dispatcher_post(): ACQ_DISPATCH_WAIT_MS = 500 ms, or
- *  - one response wait (ACQ_RESPONSE_WAIT_MS = 500 ms) plus handling that one
- *    response (tag_runtime lock, held for microseconds by its users).
- * 500 ms + 4x margin for logging and scheduling on a busy core 1 = 2 s. Not
- * covered: a log line blocked on a full USB-CDC buffer (ISS-024); stop() then
- * returns SYS_ERR_TIMEOUT and can be called again. A tag_runtime lock that
- * is not free (holder hung, TAG_RUNTIME_LOCK_TIMEOUT_MS) still fits. */
-#define ACQ_STOP_TIMEOUT_MS 2000u
-
-static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_DISPATCH_WAIT_MS,
-              "acquisition stop timeout must cover one blocked dispatcher post");
-static_assert(ACQ_STOP_TIMEOUT_MS >= 2 * ACQ_RESPONSE_WAIT_MS,
-              "acquisition stop timeout must cover one response wait");
-static_assert(ACQ_STOP_TIMEOUT_MS >= ACQ_RESPONSE_WAIT_MS + TAG_RUNTIME_LOCK_TIMEOUT_MS,
-              "acquisition stop timeout must cover one response wait plus a lock timeout");
+ * is full. Taken from the dispatcher, so raising its wait grows the gap, stop
+ * and watchdog math below (and the static_asserts fail if they no longer fit). */
+#define ACQ_DISPATCH_WAIT_MS PROTOCOL_DISPATCHER_POST_WAIT_MS
 
 /* Log lines in the longest gap below (dispatcher "Queue full" + "Failed to
  * dispatch" for the last tag, then a lock-timeout or read-error line), each
@@ -58,6 +40,20 @@ static_assert(ACQ_STOP_TIMEOUT_MS >= ACQ_RESPONSE_WAIT_MS + TAG_RUNTIME_LOCK_TIM
 #define ACQ_LONGEST_GAP_MS (ACQ_DISPATCH_WAIT_MS + ACQ_RESPONSE_WAIT_MS + \
                             TAG_RUNTIME_LOCK_TIMEOUT_MS +                    \
                             ACQ_LOG_LINES_PER_GAP * 2u * LOGGER_LOCK_TIMEOUT_MS)
+
+/* Bound for acquisition_stop(). The run flag is checked before every tag of a
+ * scan and before every response wait, so a stop request is seen within one
+ * gap (ACQ_LONGEST_GAP_MS, 2.6 s). Then the task logs "Task stopped" (one
+ * more log line) and exits; the remaining 1 s covers scheduling on a busy
+ * core 1: 2.6 + 0.2 + 1 = 3.8 s. Not covered: a log line blocked on a full
+ * USB-CDC buffer for longer than the HWCDC tx timeout (ISS-024); stop() then
+ * returns SYS_ERR_TIMEOUT and can be called again. */
+#define ACQ_STOP_TIMEOUT_MS (ACQ_LONGEST_GAP_MS + 2u * LOGGER_LOCK_TIMEOUT_MS + 1000u)
+
+static_assert(ACQ_STOP_TIMEOUT_MS > ACQ_LONGEST_GAP_MS,
+              "acquisition stop timeout must cover the longest gap between run flag checks");
+static_assert(ACQ_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
+              "system_task_stop clamps longer timeouts");
 
 /* Software watchdog (ISS-005): 10 s, about 4x the longest gap (2.6 s, all
  * bounded waits; normally ~0.5 s). Restarts on a hang in a library call
@@ -161,7 +157,9 @@ static void acquisition_task(void* pvParameters){
         else {
           runtime_tag->valid = false;
         }
-        tag_runtime_unlock();
+        // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task
+        // (initialised, and this task holds the mutex).
+        (void)tag_runtime_unlock();
 
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
