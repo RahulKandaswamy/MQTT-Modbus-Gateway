@@ -5,6 +5,7 @@
 #include "mqtt_service.h"
 #include "logger.h"
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "PUBLISHER"
 
@@ -18,6 +19,20 @@
 
 static_assert(PUBLISHER_STOP_TIMEOUT_MS >= 2 * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
               "publisher stop timeout must cover one blocked mqtt_publish()");
+
+/* Software watchdog (ISS-005): beats per tag and per 1 s wait slice; longest
+ * gap is one tag (tag_runtime lock, normally us, + JSON + one 500 ms
+ * mqtt_publish() + a log line), < 1 s. 10 s = 10x that; a tag_runtime lock
+ * that never returns (portMAX_DELAY) restarts the device. */
+#define PUBLISHER_WATCH_BUDGET_MS 10000u
+
+static_assert(PUBLISHER_WATCH_BUDGET_MS >= 10u * MQTT_PUBLISH_QUEUE_TIMEOUT_MS,
+              "publisher watchdog budget must leave a wide margin over one blocked mqtt_publish()");
+static_assert(PUBLISHER_WATCH_BUDGET_MS > PUBLISHER_STOP_TIMEOUT_MS,
+              "a stop that publisher_stop() still waits for must not trip the watchdog");
+static_assert(PUBLISHER_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              PUBLISHER_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static publisher_config_t gConfig;
 static publisher_state_t gState = PUBLISHER_STATE_DEINITIALIZED;
@@ -165,6 +180,10 @@ sys_status_t publisher_init(const publisher_config_t *cfg){
   if (st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, PUBLISHER_WATCH_BUDGET_MS);
+  if (st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(gConfig));

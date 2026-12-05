@@ -7,6 +7,7 @@
 #include "system_events.h"
 #include "event_service.h"
 #include "system_task.h"
+#include "system_watch.h"
 
 #define MODULE "MQTT-CLIENT"
 #define MAX_URI_LENGTH 64
@@ -48,6 +49,29 @@ static_assert(MQTT_STOP_TIMEOUT_MS > MQTT_TX_RECEIVE_TIMEOUT_MS + MQTT_NETWORK_T
               "mqtt stop timeout must cover the failed-DISCONNECT path (B)");
 static_assert(MQTT_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
               "system_task_stop clamps longer timeouts");
+
+/* Longest single esp-mqtt call of mqtt_task: a forceStop() (or a publish) that
+ * waits on the esp-mqtt API lock while a TLS connect holds it (DNS + TCP connect
+ * + TLS handshake + CONNACK, each bounded by the network timeout), then waits
+ * <= MQTT_RECONNECT_TIMEOUT_MS / 2 for the esp-mqtt task to exit: 40 s. This is
+ * the case MQTT_STOP_TIMEOUT_MS leaves to a stop retry. Estimate, not measured. */
+#define MQTT_LONGEST_CALL_MS (MQTT_DNS_ALLOWANCE_MS + 3u * MQTT_NETWORK_TIMEOUT_MS + \
+                              MQTT_RECONNECT_TIMEOUT_MS / 2u)
+
+/* Software watchdog (ISS-005): longest gap between two beats is one
+ * MQTT_LONGEST_CALL_MS (40 s; stop_client() beats between its two stops) plus
+ * a 1 s queue wait; 60 s leaves 20 s for the unmeasured DNS allowance (lwIP
+ * retries ~7 s per unreachable server) and still restarts on a real hang. */
+#define MQTT_WATCH_BUDGET_MS 60000u
+
+static_assert(MQTT_WATCH_BUDGET_MS >= MQTT_LONGEST_CALL_MS + MQTT_TX_RECEIVE_TIMEOUT_MS +
+                                      MQTT_NETWORK_TIMEOUT_MS,
+              "mqtt watchdog budget must cover the longest esp-mqtt call plus a network timeout of margin");
+static_assert(MQTT_WATCH_BUDGET_MS > MQTT_STOP_TIMEOUT_MS + MQTT_STOP_MARGIN_MS,
+              "a stop that mqtt_stop() still waits for must not trip the watchdog");
+static_assert(MQTT_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
+              MQTT_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
+              "system_task_set_watch rejects this budget");
 
 static QueueHandle_t gTxQueue = NULL;
 static system_task_t gTask;
@@ -186,13 +210,17 @@ sys_status_t mqtt_publish(const mqtt_msg_t *msg){
  * returns no status, so if it was connected, wait until the esp-mqtt task has
  * seen the broken link (left CONNECTED) and stop again. When the first stop
  * worked, the second one only logs "Client asked to stop, but was not started"
- * plus an ESP_ERROR_CHECK line: harmless. */
+ * plus an ESP_ERROR_CHECK line: harmless.
+ * Runs on mqtt_task: beats its watchdog after each stop, so the budget has to
+ * cover one forceStop(), not both (MQTT_WATCH_BUDGET_MS). */
 static void stop_client(void){
   bool wasConnected = gClient.connected();
   gClient.forceStop();
+  system_task_beat(&gTask);
   if(wasConnected){
     vTaskDelay(pdMS_TO_TICKS(MQTT_FORCE_STOP_RETRY_DELAY_MS));
     gClient.forceStop();
+    system_task_beat(&gTask);
   }
 }
 
@@ -252,6 +280,10 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   if(st != SYS_OK && st != SYS_ERR_INVALID_STATE){
     LOG_ERROR(MODULE, "Task init failed (%d)", (int)st);
     return st;
+  }
+  st = system_task_set_watch(&gTask, MQTT_WATCH_BUDGET_MS);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);
   }
 
   memcpy(&gConfig, cfg, sizeof(mqtt_config_t));
