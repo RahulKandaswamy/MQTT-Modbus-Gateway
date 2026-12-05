@@ -10,7 +10,13 @@
  * (boot_step_id_t) and runs the result with system_boot_run().
  *
  * Ordering rules (test/test_system_boot_table):
- *  - logger first, then config, then the event loop and the app handler.
+ *  - logger first, then "health record" (ISS-005: counts the boot, classifies
+ *    the previous reset and decides safe mode), then config, then the event
+ *    loop and the app handler. "health record" is RECOVERY, depends on
+ *    nothing, always succeeds, and comes before every FIELD step: in safe mode
+ *    main.cpp's field gate keeps every FIELD step from running
+ *    (system_boot_run_gated), so only the RECOVERY steps (hotspot, portal,
+ *    Wi-Fi station) come up.
  *  - "wifi init" brings up the setup hotspot (SoftAP); "web server start"
  *    follows, so the portal is reachable before any field service runs.
  *  - "wifi start" (STA connection FSM) comes after every FIELD init, in
@@ -39,6 +45,7 @@ extern "C" {
 /* Index into the table == id (checked by the host tests). */
 typedef enum {
   BOOT_STEP_LOGGER_INIT = 0,
+  BOOT_STEP_HEALTH_RECORD,
   BOOT_STEP_CONFIG_INIT,
   BOOT_STEP_EVENT_INIT,
   BOOT_STEP_EVENT_REGISTER,

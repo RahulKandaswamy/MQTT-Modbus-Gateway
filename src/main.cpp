@@ -14,6 +14,13 @@
  * Faults are readable via system_get_boot_status() (system_boot.h);
  * system_boot_is_complete() turns true once the list is final.
  *
+ * Safe mode (ISS-005): the "health record" step (right after the logger)
+ * counts the boot and classifies the previous reset (system_health.h). After
+ * SYSTEM_SAFE_MODE_CRASH_STREAK crashes in a row it decides safe mode, and the
+ * field gate below keeps every FIELD step from running: only the RECOVERY
+ * steps (hotspot, portal, Wi-Fi station) come up. Every restart this firmware
+ * initiates goes through system_restart().
+ *
  * After boot, the supervisor task (system_supervisor.h, ADR 0010) is the only
  * caller of MQTT/publisher/subscriber start/stop; app_event_handler only
  * forwards network and broker state changes to it.
@@ -39,6 +46,7 @@
 #include "system_service.h"
 #include "system_boot.h"
 #include "system_boot_table.h"
+#include "system_health.h"
 #include "system_supervisor.h"
 
 #define MODULE "APP"
@@ -108,6 +116,55 @@ static sys_status_t step_logger_init(void){
   return status;
 }
 
+/**
+ * @brief "health record" step: counts this boot, classifies the previous
+ * reset, decides safe mode, and logs the outcome. Always SYS_OK: a storage
+ * problem is reported (storageOk), it must not mark recovery as failed.
+ */
+static sys_status_t step_health_record(void){
+  sys_status_t status = system_health_boot();
+  if(status != SYS_OK){ // documented as always SYS_OK; log, never fail the step
+    boot_log(LOG_LEVEL_WARN, "Health record returned %d", (int)status);
+  }
+
+  static system_health_snapshot_t h; // < 256 B (static_assert in system_health.cpp), off the loop task stack
+  system_health_get(&h);
+  const system_health_record_t* r = &h.record;
+  boot_log(LOG_LEVEL_INFO, "Reset reason %s (%s), note %s; boot %lu, crashes %lu (streak %u), brownouts %lu, record from %s",
+           system_reset_reason_name(h.resetReason), system_reset_class_name(h.resetClass),
+           h.note.valid ? system_restart_cause_name(h.note.cause) : "-",
+           (unsigned long)r->bootCount, (unsigned long)r->crashCount, (unsigned)r->crashStreak,
+           (unsigned long)r->brownoutCount, system_health_source_name(h.recordSource));
+
+  if(h.resetClass == SYSTEM_RESET_CLASS_CRASH){
+    char what[SYSTEM_HEALTH_REASON_LEN];
+    system_health_describe_crash(&r->lastCrash, what, sizeof(what));
+    if(r->lastCrash.uptimeSec > 0){
+      boot_log(LOG_LEVEL_WARN, "Previous boot crashed: %s, after about %lu s", what, (unsigned long)r->lastCrash.uptimeSec);
+    } else {
+      boot_log(LOG_LEVEL_WARN, "Previous boot crashed: %s", what);
+    }
+  }
+  if(h.recordReset){
+    boot_log(LOG_LEVEL_WARN, "Health record started from zero (first boot, or no valid stored record)");
+  }
+  if(!h.storageOk){
+    boot_log(LOG_LEVEL_WARN, "Health record NVS error (%s): this boot's record is in RTC memory only (lost at power-off)",
+             esp_err_to_name((esp_err_t)h.storageErr));
+  }
+  if(h.safeMode){
+    boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %s; field services not started; normal boot retry in %lu min",
+             h.safeModeReason, (unsigned long)(SYSTEM_SAFE_MODE_RETRY_MS / 60000ULL));
+  }
+  return SYS_OK;
+}
+
+/**
+ * @brief Field gate for the runner: FIELD steps run unless this boot is in
+ * safe mode (decided by the "health record" step, before any FIELD step).
+ */
+static bool boot_field_enabled(void){ return !system_health_safe_mode(); }
+
 static sys_status_t step_config_init(void){ return config_init(); }
 static sys_status_t step_event_init(void){ return event_init(); }
 
@@ -147,6 +204,7 @@ static sys_status_t step_supervisor_start(void){ return system_supervisor_start(
 static boot_step_fn_t boot_step_fn(boot_step_id_t id){
   switch(id){
     case BOOT_STEP_LOGGER_INIT:       return step_logger_init;
+    case BOOT_STEP_HEALTH_RECORD:     return step_health_record;
     case BOOT_STEP_CONFIG_INIT:       return step_config_init;
     case BOOT_STEP_EVENT_INIT:        return step_event_init;
     case BOOT_STEP_EVENT_REGISTER:    return step_event_register;
@@ -193,7 +251,8 @@ static size_t boot_build_steps(void){
 /**
  * @brief Called by the runner after each step. Logs failures; restarts if a
  * RECOVERY step ran out of memory (the portal cannot run without it).
- * Runs in setup() context, so the delay is acceptable here.
+ * Runs in setup() context, so the delay is acceptable here. The restart is
+ * noted as BOOT_OOM, which counts as a crash for safe mode.
  */
 static void boot_step_result(const boot_step_t* step, sys_status_t status, bool skipped){
   if(status == SYS_OK) return;
@@ -209,7 +268,7 @@ static void boot_step_result(const boot_step_t* step, sys_status_t status, bool 
     boot_log(LOG_LEVEL_ERROR, "Out of heap memory in '%s': portal cannot run", step->name);
     boot_log(LOG_LEVEL_ERROR, "Restarting in %lu ms", BOOT_OOM_RESTART_DELAY_MS);
     delay(BOOT_OOM_RESTART_DELAY_MS);
-    esp_restart();
+    system_restart(SYSTEM_RESTART_BOOT_OOM, step->name);
   }
 }
 
@@ -245,7 +304,7 @@ static void boot_log_fault_summary(const system_boot_status_t* bs){
 void setup(){
   system_boot_reset();
   size_t stepCount = boot_build_steps();
-  bool recoveryFailed = system_boot_run(gBootSteps, stepCount, boot_step_result);
+  bool recoveryFailed = system_boot_run_gated(gBootSteps, stepCount, boot_step_result, boot_field_enabled);
 
   const config_status_t* cs = config_get_status();
   if(cs != NULL && config_has_faults(cs)){
@@ -257,8 +316,12 @@ void setup(){
   }
 
   const system_boot_status_t* bs = system_get_boot_status();
+  if(bs->safeMode){
+    boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %u field steps not run; hotspot, portal and Wi-Fi only",
+             (unsigned)bs->notRunTotal);
+  }
   if(!bs->degraded){
-    boot_log(LOG_LEVEL_INFO, "Boot complete");
+    boot_log(LOG_LEVEL_INFO, "Boot complete%s", bs->safeMode ? " (safe mode)" : "");
     system_boot_mark_complete();
     return;
   }
@@ -271,7 +334,8 @@ void setup(){
   if(status != SYS_OK){
     boot_log(LOG_LEVEL_WARN, "System fault event not posted (%d)", (int)status);
   }
-  boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults)", (unsigned)bs->faultTotal);
+  boot_log(LOG_LEVEL_WARN, "Boot complete (degraded: %u faults%s)", (unsigned)bs->faultTotal,
+           bs->safeMode ? ", safe mode" : "");
   system_boot_mark_complete();
 }
 

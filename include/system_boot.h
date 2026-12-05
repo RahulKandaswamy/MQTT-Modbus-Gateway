@@ -23,6 +23,13 @@
  *    name, the first one (lowest index) decides.
  *  - A failed or skipped BOOT_GROUP_RECOVERY step sets recoveryFailed.
  *  - A step with fn == NULL is a failure with SYS_ERR_INVALID_PARAM.
+ *  - Field gate (system_boot_run_gated, safe mode ISS-005): when it returns
+ *    false at a BOOT_GROUP_FIELD step, that step is not run and NOT recorded
+ *    as a fault (the fault list stays meaningful); safeMode is set and
+ *    notRunTotal counted instead, the hook is not called, and the step counts
+ *    as not OK for its dependents (which are FIELD steps too, so also not
+ *    run). RECOVERY steps are never gated. The gate is evaluated at each FIELD
+ *    step, so an earlier RECOVERY step can decide it.
  */
 
 #include <stdbool.h>
@@ -52,6 +59,12 @@ typedef struct {
   uint8_t faultCount;     /* stored, <= SYSTEM_MAX_BOOT_FAULTS */
   uint8_t faultTotal;     /* all, saturating at 255 */
   system_boot_fault_t faults[SYSTEM_MAX_BOOT_FAULTS]; /* first faultCount entries, in boot order */
+  bool safeMode;          /* only records that the runner's field gate kept FIELD
+                             steps from running (ISS-005). The authoritative safe-mode
+                             state (decision, reason, retry) is the health snapshot
+                             (system_health_get(), system_health.h); /api/system
+                             reports that, not this flag. */
+  uint8_t notRunTotal;    /* FIELD steps not run because of the gate, saturating at 255 */
 } system_boot_status_t;
 
 /* Boot status of this run. Never NULL; the pointer stays valid forever.
@@ -104,6 +117,15 @@ void system_boot_reset(void);
  * steps == NULL with count > 0 runs nothing, marks the status degraded and
  * recoveryFailed (no fault entry) and returns true. */
 bool system_boot_run(const boot_step_t* steps, size_t count, boot_step_hook_t hook);
+
+/* Field gate: true = FIELD steps may run. Called once per FIELD step, from
+ * system_boot_run_gated() (setup() context). */
+typedef bool (*boot_field_enabled_fn_t)(void);
+
+/* system_boot_run() with a field gate (rules above). fieldEnabled NULL = every
+ * FIELD step enabled (same as system_boot_run()). */
+bool system_boot_run_gated(const boot_step_t* steps, size_t count, boot_step_hook_t hook,
+                           boot_field_enabled_fn_t fieldEnabled);
 
 #ifdef __cplusplus
 }

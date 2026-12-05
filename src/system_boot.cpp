@@ -49,6 +49,11 @@ static bool dependency_met(const char* dep, const boot_step_t* steps, size_t upT
 }
 
 bool system_boot_run(const boot_step_t* steps, size_t count, boot_step_hook_t hook) {
+  return system_boot_run_gated(steps, count, hook, NULL);
+}
+
+bool system_boot_run_gated(const boot_step_t* steps, size_t count, boot_step_hook_t hook,
+                           boot_field_enabled_fn_t fieldEnabled) {
   if (steps == NULL) {
     if (count == 0) return false;
     gStatus.degraded = true;
@@ -61,6 +66,14 @@ bool system_boot_run(const boot_step_t* steps, size_t count, boot_step_hook_t ho
 
   for (size_t i = 0; i < count; i++) {
     const boot_step_t* step = &steps[i];
+
+    // Safe mode: a gated FIELD step is neither run nor a fault. It stays
+    // "not OK" (ok[i] false) so anything depending on it is not run either.
+    if (step->group == BOOT_GROUP_FIELD && fieldEnabled != NULL && !fieldEnabled()) {
+      gStatus.safeMode = true;
+      if (gStatus.notRunTotal < UINT8_MAX) gStatus.notRunTotal++;
+      continue;
+    }
 
     bool depsMet = true;
     for (size_t d = 0; d < BOOT_MAX_DEPS; d++) {

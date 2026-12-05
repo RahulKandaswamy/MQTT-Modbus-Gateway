@@ -13,7 +13,8 @@ static size_t gCount = 0;
 
 // Every module started by the old app_init()/app_start(), as step names.
 static const char* const kExpectedSteps[] = {
-    "logger init",      "config init",     "event init",       "event handler register",
+    "logger init",      "health record",
+    "config init",      "event init",       "event handler register",
     "wifi init",        "web server init", "web server start", "wifi start",
     "tag runtime init", "modbus init",     "dispatcher init",  "acquisition init",
     "publisher init",   "subscriber init", "mqtt init",        "dispatcher start",
@@ -149,7 +150,7 @@ void test_every_field_init_before_wifi_start(void) {
 }
 
 void test_groups(void) {
-  const char* recovery[] = {"logger init", "config init", "event init", "event handler register",
+  const char* recovery[] = {"logger init", "health record", "config init", "event init", "event handler register",
                             "wifi init", "web server init", "web server start", "wifi start"};
   for (size_t i = 0; i < sizeof(recovery) / sizeof(recovery[0]); i++) {
     TEST_ASSERT_EQUAL_MESSAGE(BOOT_GROUP_RECOVERY, gTable[index_of(recovery[i])].group, recovery[i]);
@@ -280,8 +281,70 @@ void test_real_table_supervisor_failing_skips_nothing(void) {
   TEST_ASSERT_FALSE(s->faults[0].skipped);
 }
 
+// ------------------------------------------------------------ health record / safe mode (ISS-005)
+
+void test_health_record_right_after_logger(void) {
+  TEST_ASSERT_EQUAL(1, index_of("health record"));
+  TEST_ASSERT_EQUAL(BOOT_STEP_HEALTH_RECORD, gTable[index_of("health record")].id);
+  TEST_ASSERT_EQUAL(BOOT_GROUP_RECOVERY, gTable[index_of("health record")].group);
+}
+
+void test_health_record_before_every_field_step(void) {
+  int h = index_of("health record");
+  for (size_t i = 0; i < gCount; i++) {
+    if (gTable[i].group != BOOT_GROUP_FIELD) continue;
+    TEST_ASSERT_TRUE_MESSAGE(h < (int)i, gTable[i].name);
+  }
+}
+
+void test_health_record_depends_on_nothing_and_nothing_on_it(void) {
+  int h = index_of("health record");
+  for (size_t d = 0; d < BOOT_MAX_DEPS; d++) TEST_ASSERT_NULL(gTable[h].dependsOn[d]);
+  for (size_t s = 0; s < gCount; s++) {
+    TEST_ASSERT_FALSE_MESSAGE(depends_on(gTable[s].name, "health record"), gTable[s].name);
+  }
+}
+
+static bool gate_closed(void) { return false; }
+
+void test_real_table_safe_mode_runs_every_recovery_step_and_no_field_step(void) {
+  boot_step_t steps[BOOT_STEP_COUNT];
+  bind(steps, fake_ok, fake_fail);  // a FIELD step that ran would show up as a fault
+  gHookCount = 0;
+  TEST_ASSERT_FALSE(system_boot_run_gated(steps, gCount, hook, gate_closed));
+
+  const system_boot_status_t* s = system_get_boot_status();
+  TEST_ASSERT_TRUE(s->safeMode);
+  TEST_ASSERT_FALSE(s->degraded);
+  TEST_ASSERT_FALSE(s->recoveryFailed);
+  TEST_ASSERT_EQUAL(0, s->faultTotal);
+
+  int recovery = 0;
+  for (size_t i = 0; i < gCount; i++) {
+    if (gTable[i].group == BOOT_GROUP_RECOVERY) recovery++;
+  }
+  TEST_ASSERT_EQUAL(recovery, gHookCount);  // only RECOVERY steps ran
+  TEST_ASSERT_EQUAL((int)gCount - recovery, s->notRunTotal);
+  for (int i = 0; i < gHookCount && i < (int)BOOT_STEP_COUNT; i++) {
+    TEST_ASSERT_EQUAL(BOOT_GROUP_RECOVERY, gTable[index_of(gHookName[i])].group);
+    TEST_ASSERT_EQUAL(SYS_OK, gHookStatus[i]);
+  }
+  // The portal and the STA are among them.
+  bool sawWeb = false, sawSta = false;
+  for (int i = 0; i < gHookCount; i++) {
+    if (strcmp(gHookName[i], "web server start") == 0) sawWeb = true;
+    if (strcmp(gHookName[i], "wifi start") == 0) sawSta = true;
+  }
+  TEST_ASSERT_TRUE(sawWeb);
+  TEST_ASSERT_TRUE(sawSta);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_health_record_right_after_logger);
+  RUN_TEST(test_health_record_before_every_field_step);
+  RUN_TEST(test_health_record_depends_on_nothing_and_nothing_on_it);
+  RUN_TEST(test_real_table_safe_mode_runs_every_recovery_step_and_no_field_step);
   RUN_TEST(test_table_has_one_entry_per_id_in_id_order);
   RUN_TEST(test_every_old_module_step_present_exactly_once);
   RUN_TEST(test_names_fit_the_fault_field);
