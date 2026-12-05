@@ -57,6 +57,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - The logger, the tag value store and the Modbus client no longer wait forever for their
   locks (100 ms, 1 s, 1 s); a log line that cannot be written in time is dropped and counted
   (`logDropped`) (ISS-005).
+- A planned restart (portal save, Reboot, safe-mode retry) no longer fails to boot in the chip's
+  ROM ("Checksum failure") and no longer counts as a crash when the watchdog had to finish it;
+  before, three such reboots in a row could have put a healthy gateway in safe mode
+  (ISS-047, ADR 0013).
 - Stopping the Modbus request dispatcher no longer deletes its task while it may hold the
   Modbus lock (ISS-041).
 - An empty portal username or password in `system_config.json` no longer turns off the portal
