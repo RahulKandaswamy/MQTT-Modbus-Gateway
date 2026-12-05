@@ -102,8 +102,9 @@ static void cmd_status(void){
   if(!h.initialized){
     out("health record not initialised");
   } else {
-    out("reset %s (%s), note %s%s%s%s, record from %s%s, storage %s",
+    out("reset %s (%s%s), note %s%s%s%s, record from %s%s, storage %s",
         system_reset_reason_name(h.resetReason), system_reset_class_name(h.resetClass),
+        h.restartRecovered ? ", restart finished by the RTC watchdog" : "",
         h.note.valid ? system_restart_cause_name(h.note.cause) : "-",
         h.note.detail[0] ? " (" : "", h.note.detail, h.note.detail[0] ? ")" : "",
         system_health_source_name(h.recordSource), h.recordReset ? " (started from zero)" : "",

@@ -155,6 +155,12 @@ static sys_status_t step_health_record(void){
            (unsigned long)r->bootCount, (unsigned long)r->crashCount, (unsigned)r->crashStreak,
            (unsigned long)r->brownoutCount, system_health_source_name(h.recordSource));
 
+  if(h.restartRecovered){
+    // ISS-047: counted as planned, but the reset needed the RTC watchdog.
+    boot_log(LOG_LEVEL_WARN, "Previous planned restart (%s%s%s) was finished by the RTC watchdog "
+             "(failed ROM boot or hung shutdown): not counted as a crash",
+             system_restart_cause_name(h.note.cause), h.note.detail[0] ? ", " : "", h.note.detail);
+  }
   if(h.resetClass == SYSTEM_RESET_CLASS_CRASH){
     char what[SYSTEM_HEALTH_REASON_LEN];
     system_health_describe_crash(&r->lastCrash, what, sizeof(what));

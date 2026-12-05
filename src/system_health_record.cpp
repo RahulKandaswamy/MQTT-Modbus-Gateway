@@ -213,14 +213,32 @@ bool system_health_nvs_write_needed(system_health_nvs_read_t read,
 
 /* --------------------------------------------------------------- decision */
 
+bool system_health_cause_is_planned(system_restart_cause_t cause) {
+  return cause == SYSTEM_RESTART_PLANNED || cause == SYSTEM_RESTART_SAFE_MODE_RETRY ||
+         cause == SYSTEM_RESTART_USER_NORMAL_BOOT;
+}
+
+bool system_health_restart_recovered(system_reset_reason_t reason,
+                                     system_restart_cause_t noteCause) {
+  return reason == SYSTEM_RESET_WDT && system_health_cause_is_planned(noteCause);
+}
+
 system_reset_class_t system_health_classify(system_reset_reason_t reason,
                                             system_restart_cause_t noteCause) {
   switch (reason) {
     case SYSTEM_RESET_PANIC:
     case SYSTEM_RESET_INT_WDT:
     case SYSTEM_RESET_TASK_WDT:
-    case SYSTEM_RESET_WDT:
+      /* The app was running when it crashed, also during a restart: a crash
+       * whatever the note says. */
       return SYSTEM_RESET_CLASS_CRASH;
+    case SYSTEM_RESET_WDT:
+      /* ISS-047: the RTC watchdog (our 5 s restart fallback, or IDF's
+       * flash-boot watchdog after a failed ROM boot) finished a restart the
+       * firmware started for a planned reason: planned. With a crash note, the
+       * breadcrumb or no note it is a crash. */
+      return system_health_restart_recovered(reason, noteCause) ? SYSTEM_RESET_CLASS_PLANNED
+                                                                 : SYSTEM_RESET_CLASS_CRASH;
     case SYSTEM_RESET_POWERON:
     case SYSTEM_RESET_EXT:
       return SYSTEM_RESET_CLASS_POWER;
@@ -298,6 +316,7 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
 
   system_reset_class_t cls = system_health_classify(reason, cause);
   decision->resetClass = cls;
+  decision->restartRecovered = system_health_restart_recovered(reason, cause);
 
   uint32_t crashedBoot = rec.bootCount;
   rec.bootCount = sat_inc_u32(rec.bootCount);
