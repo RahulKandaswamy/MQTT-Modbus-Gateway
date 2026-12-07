@@ -28,6 +28,12 @@ static portMUX_TYPE gLockLogMux = portMUX_INITIALIZER_UNLOCKED;
 static tag_runtime_limit_t gDecodeLogLimit;
 static portMUX_TYPE gDecodeLogMux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Rate limit of the "read refused: not a read function code" line (one limiter
+ * for all tags); written under gReadFcLogMux. */
+#define MODBUS_READ_FC_LOG_INTERVAL_MS 10000u
+static tag_runtime_limit_t gReadFcLogLimit;
+static portMUX_TYPE gReadFcLogMux = portMUX_INITIALIZER_UNLOCKED;
+
 /* Copies the reply into a bounded buffer and decodes it with the host-tested
  * modbus_decode_read() (all checks and word orders live there). noinline keeps
  * the 253-byte buffer out of the caller's frame while it logs (the eModbus
@@ -193,7 +199,25 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   }
 
   const tag_modbus_config_t* cfg = &request->tag->sourceConfig.modbus;
-  
+
+  // A read must use a read code: addRequest(fc 06, address, quantity) would
+  // write `quantity` into the register on every scan. Refused before the
+  // lock; logged rate-limited because acquisition asks again every scan.
+  if(!modbus_is_read_fc(cfg->functionCode)){
+    uint32_t now = millis();
+    uint32_t suppressed = 0;
+    portENTER_CRITICAL(&gReadFcLogMux);
+    bool report = tag_runtime_limit_take(&gReadFcLogLimit, now, MODBUS_READ_FC_LOG_INTERVAL_MS,
+                                         &suppressed);
+    portEXIT_CRITICAL(&gReadFcLogMux);
+    if(report){
+      LOG_ERROR(MODULE, "Read refused for tag %s: function code %02X is not a read code (01-04) "
+                "(%lu more since last report)",
+                request->tag->name, (unsigned)cfg->functionCode, (unsigned long)suppressed);
+    }
+    return SYS_ERR_INVALID_PARAM;
+  }
+
   Error err;
   sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
   if(lockSt != SYS_OK) return lockSt;
@@ -226,6 +250,17 @@ sys_status_t modbus_write_request(const protocol_request_t* request){
 
   if(cfg->quantity == 0 || cfg->quantity > 2) {
     LOG_ERROR(MODULE, "Invalid quantity");
+    return SYS_ERR_INVALID_PARAM;
+  }
+
+  // The function code must carry exactly this type: FC06 would write only one
+  // half of a 32-bit value, BOOL through FC06/10 is never encoded (always 0),
+  // FC05 for a numeric tag would switch the coil from a byte of the number.
+  // Commands are not periodic, so this is logged every time.
+  if(!modbus_write_fc_fits(cfg->functionCode, request->tag->dataType, cfg->quantity)){
+    LOG_ERROR(MODULE, "Write refused for tag %s: function code %02X cannot write data type %d "
+              "with quantity %u", request->tag->name, (unsigned)cfg->functionCode,
+              (int)request->tag->dataType, (unsigned)cfg->quantity);
     return SYS_ERR_INVALID_PARAM;
   }
 

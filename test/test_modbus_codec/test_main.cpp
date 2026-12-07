@@ -565,6 +565,66 @@ void test_read_null_params(void) {
                     modbus_decode_read(f, sizeof(f), 0x03, 1, TAG_UINT16, WORD_CDAB, NULL));
 }
 
+// ---------------------------------------------------------------- request function codes
+
+void test_is_read_fc_only_01_to_04(void) {
+  for (unsigned fc = 0; fc <= 0xFF; fc++) {
+    const bool expected = fc >= 0x01 && fc <= 0x04;
+    TEST_ASSERT_EQUAL_MESSAGE(expected, modbus_is_read_fc((uint8_t)fc), "fc");
+  }
+}
+
+// Unintended actuator write: a read with FC05/06/0F/10 must be refused.
+void test_is_read_fc_refuses_write_codes(void) {
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x05));
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x06));
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x0F));
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x10));
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x00));
+  TEST_ASSERT_FALSE(modbus_is_read_fc(0x83));
+}
+
+void test_write_fc_fits_valid_combinations(void) {
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x05, TAG_BOOL, 1));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x06, TAG_UINT16, 1));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x06, TAG_INT16, 1));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x10, TAG_UINT16, 1));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x10, TAG_INT16, 1));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x10, TAG_UINT32, 2));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x10, TAG_INT32, 2));
+  TEST_ASSERT_TRUE(modbus_write_fc_fits(0x10, TAG_FLOAT32, 2));
+}
+
+void test_write_fc_fits_refuses_read_codes(void) {
+  const tag_type_t types[] = {TAG_BOOL, TAG_UINT16, TAG_INT16, TAG_UINT32, TAG_INT32, TAG_FLOAT32};
+  for (uint8_t fc = 0x01; fc <= 0x04; fc++) {
+    for (unsigned t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+      TEST_ASSERT_FALSE(modbus_write_fc_fits(fc, types[t], 1));
+      TEST_ASSERT_FALSE(modbus_write_fc_fits(fc, types[t], 2));
+    }
+  }
+}
+
+void test_write_fc_fits_refuses_type_mismatch(void) {
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x05, TAG_UINT16, 1));   // coil from a number
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x06, TAG_BOOL, 1));     // BOOL never encoded
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x10, TAG_BOOL, 1));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x06, TAG_UINT32, 2));   // half a 32-bit value
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x06, TAG_FLOAT32, 2));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x06, TAG_INT32, 2));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x10, TAG_STRING, 1));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x0F, TAG_BOOL, 1));     // FC0F not implemented
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x00, TAG_UINT16, 1));
+}
+
+void test_write_fc_fits_refuses_quantity_mismatch(void) {
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x05, TAG_BOOL, 2));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x06, TAG_UINT16, 2));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x10, TAG_UINT16, 2));   // second register = 0
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x10, TAG_FLOAT32, 1));
+  TEST_ASSERT_FALSE(modbus_write_fc_fits(0x10, TAG_UINT32, 0));
+}
+
 void test_result_names(void) {
   TEST_ASSERT_EQUAL_STRING("OK", modbus_decode_result_name(MODBUS_DECODE_OK));
   TEST_ASSERT_EQUAL_STRING("WRITE_ECHO", modbus_decode_result_name(MODBUS_DECODE_WRITE_ECHO));
@@ -650,6 +710,12 @@ int main(int, char**) {
   RUN_TEST(test_read_string_bad_type);
   RUN_TEST(test_read_unknown_order_32bit);
   RUN_TEST(test_read_null_params);
+  RUN_TEST(test_is_read_fc_only_01_to_04);
+  RUN_TEST(test_is_read_fc_refuses_write_codes);
+  RUN_TEST(test_write_fc_fits_valid_combinations);
+  RUN_TEST(test_write_fc_fits_refuses_read_codes);
+  RUN_TEST(test_write_fc_fits_refuses_type_mismatch);
+  RUN_TEST(test_write_fc_fits_refuses_quantity_mismatch);
   RUN_TEST(test_result_names);
   return UNITY_END();
 }

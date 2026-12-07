@@ -40,6 +40,23 @@ bool encode_uint32(const tag_value_t *value, word_order_t order, uint16_t *regs)
 bool encode_int32(const tag_value_t *value, word_order_t order, uint16_t *regs);
 bool encode_float32(const tag_value_t *value, word_order_t order, uint16_t *regs);
 
+/* ------------------------------------------------------------ requests */
+
+/* true for the read function codes 01, 02, 03, 04. A read request must never
+ * be sent with any other code: addRequest(fc 06, address, quantity) would
+ * write `quantity` into the register. */
+bool modbus_is_read_fc(uint8_t fc);
+
+/* true if a write with `fc` carries exactly a value of `type` and `quantity`
+ * as modbus_write_request() builds it:
+ *   FC05 (single coil):       BOOL, quantity 1
+ *   FC06 (single register):   UINT16 / INT16, quantity 1
+ *   FC10 (multiple registers): UINT16 / INT16 with quantity 1,
+ *                              UINT32 / INT32 / FLOAT32 with quantity 2
+ * Anything else (read codes, FC0F, BOOL to a register, a 32-bit value through
+ * FC06, a quantity that is not the type's size) is false. */
+bool modbus_write_fc_fits(uint8_t fc, tag_type_t type, uint16_t quantity);
+
 /* ------------------------------------------------------------ responses */
 
 typedef enum {

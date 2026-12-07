@@ -92,7 +92,7 @@ bool encode_float32(const tag_value_t *value, word_order_t order, uint16_t *regs
   return u32_to_regs(bits, order, regs);
 }
 
-/* ------------------------------------------------------------ responses */
+/* ------------------------------------------------------------ requests */
 
 static bool is_write_fc(uint8_t fc) {
   return fc == 0x05 || fc == 0x06 || fc == 0x0F || fc == 0x10;
@@ -100,6 +100,10 @@ static bool is_write_fc(uint8_t fc) {
 
 static bool is_bit_read_fc(uint8_t fc) { return fc == 0x01 || fc == 0x02; }
 static bool is_reg_read_fc(uint8_t fc) { return fc == 0x03 || fc == 0x04; }
+
+bool modbus_is_read_fc(uint8_t fc) {
+  return is_bit_read_fc(fc) || is_reg_read_fc(fc);
+}
 
 /* Registers a type needs from FC03/04; 0 = not decodable from registers. */
 static uint16_t regs_needed(tag_type_t type) {
@@ -116,6 +120,22 @@ static uint16_t regs_needed(tag_type_t type) {
       return 0;  // TAG_STRING and anything unknown
   }
 }
+
+bool modbus_write_fc_fits(uint8_t fc, tag_type_t type, uint16_t quantity) {
+  switch (fc) {
+    case 0x05:
+      return type == TAG_BOOL && quantity == 1;
+    case 0x06:
+      return (type == TAG_UINT16 || type == TAG_INT16) && quantity == 1;
+    case 0x10:
+      // BOOL is not encoded into a register by the write path.
+      return type != TAG_BOOL && regs_needed(type) != 0 && quantity == regs_needed(type);
+    default:
+      return false;  // read codes, FC0F (not implemented), anything else
+  }
+}
+
+/* ------------------------------------------------------------ responses */
 
 /* Request vs. type checks (independent of the frame contents). */
 static modbus_decode_result_t check_request(uint8_t fc, uint16_t quantity, tag_type_t type,
@@ -142,7 +162,7 @@ modbus_decode_result_t modbus_decode_read(const uint8_t* frame, size_t len, uint
   const uint8_t fc = frame[1];
   if (fc & 0x80) return MODBUS_DECODE_EXCEPTION;
   if (is_write_fc(fc)) return MODBUS_DECODE_WRITE_ECHO;
-  if (!(is_bit_read_fc(requestFc) || is_reg_read_fc(requestFc)) || fc != requestFc)
+  if (!modbus_is_read_fc(requestFc) || fc != requestFc)
     return MODBUS_DECODE_BAD_FC;
 
   const modbus_decode_result_t req = check_request(fc, quantity, type, order);
