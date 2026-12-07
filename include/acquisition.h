@@ -8,7 +8,15 @@
 
 typedef struct {
   uint32_t scanIntervalMs;
+  /* Modbus response timeout (modbus_config_t.timeoutMs), for the value age
+   * limit (ISS-043, acquisition_age.h). 0 = not given: acquisition_init()
+   * assumes ACQ_DEFAULT_MODBUS_TIMEOUT_MS and logs a warning. */
+  uint16_t modbusTimeoutMs;
 } acquisition_config_t;
+
+/* Modbus timeout assumed when acquisition_config_t.modbusTimeoutMs is 0 (the
+ * config default of modbus.timeoutMs). */
+#define ACQ_DEFAULT_MODBUS_TIMEOUT_MS 2000u
 
 typedef enum {
   ACQ_STATE_DEINITIALIZED = 300,

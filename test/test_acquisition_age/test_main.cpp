@@ -1,0 +1,136 @@
+// Host-side tests for the acquisition value age limit (acquisition_age, ISS-043).
+// Run with:  pio test -e native -f test_acquisition_age
+
+#include <stdint.h>
+#include <unity.h>
+
+#include "acquisition_age.h"
+
+void setUp(void) {}
+void tearDown(void) {}
+
+/* ---------------------------------------------------------- max age */
+
+void test_max_age_default_scan_is_three_intervals(void) {
+  // Default config: 10 s scan, 2 s Modbus timeout, a few tags.
+  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 4u, 2000u));
+  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 0u, 2000u));
+}
+
+void test_max_age_small_interval_uses_floor(void) {
+  TEST_ASSERT_EQUAL_UINT32(10000u, acquisition_max_age_ms(1000u, 2u, 2000u));
+  TEST_ASSERT_EQUAL_UINT32(10000u, acquisition_max_age_ms(1u, 0u, 0u));
+  TEST_ASSERT_EQUAL_UINT32(10000u, acquisition_max_age_ms(0u, 0u, 0u));
+}
+
+void test_max_age_floor_boundary(void) {
+  // 3 x 3333 = 9999 -> floor; 3 x 3334 = 10002 -> three intervals.
+  TEST_ASSERT_EQUAL_UINT32(10000u, acquisition_max_age_ms(3333u, 0u, 0u));
+  TEST_ASSERT_EQUAL_UINT32(10002u, acquisition_max_age_ms(3334u, 0u, 0u));
+}
+
+void test_max_age_many_tags_busy_bus_term_wins(void) {
+  // 20 tags x 2 s timeout + 1 s scan = 41 s > 3 s and > 10 s.
+  TEST_ASSERT_EQUAL_UINT32(41000u, acquisition_max_age_ms(1000u, 20u, 2000u));
+}
+
+void test_max_age_slow_timeout_busy_bus_term_wins(void) {
+  // 10 tags x 5 s + 10 s = 60 s > 30 s.
+  TEST_ASSERT_EQUAL_UINT32(60000u, acquisition_max_age_ms(10000u, 10u, 5000u));
+}
+
+void test_max_age_terms_equal(void) {
+  // 3 x 5 s = 15 s = 5 x 2 s + 5 s.
+  TEST_ASSERT_EQUAL_UINT32(15000u, acquisition_max_age_ms(5000u, 5u, 2000u));
+  // One more tag: the busy-bus term is 1 timeout longer.
+  TEST_ASSERT_EQUAL_UINT32(17000u, acquisition_max_age_ms(5000u, 6u, 2000u));
+}
+
+void test_max_age_zero_timeout_or_no_tags_is_interval_term_only(void) {
+  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 100u, 0u));
+  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 0u, 65535u));
+}
+
+void test_max_age_three_intervals_beyond_uint32_saturates(void) {
+  // 3 x 1.5e9 = 4.5e9: a 32-bit product would wrap to 205032704.
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1500000000u, 0u, 0u));
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(UINT32_MAX, 0u, 0u));
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS,
+                           acquisition_max_age_ms(UINT32_MAX, UINT16_MAX, UINT32_MAX));
+}
+
+void test_max_age_limit_boundary(void) {
+  // 3 x 715827882 = 2147483646, just below the limit: kept.
+  TEST_ASSERT_EQUAL_UINT32(2147483646u, acquisition_max_age_ms(715827882u, 0u, 0u));
+  // 3 x 715827883 = 2147483649: clamped.
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(715827883u, 0u, 0u));
+}
+
+void test_max_age_busy_bus_term_beyond_uint32_saturates(void) {
+  // 65535 x 65535 + 1000 = 4294837225: fits in uint32 but above the limit.
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1000u, 65535u, 65535u));
+  // 65535 x 100000 = 6.5e9: a 32-bit product would wrap.
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1000u, 65535u, 100000u));
+  // Just below the limit through the busy-bus term: kept.
+  TEST_ASSERT_EQUAL_UINT32(2147483000u, acquisition_max_age_ms(1000u, 1u, 2147482000u));
+}
+
+/* ---------------------------------------------------------- stale */
+
+void test_stale_exact_boundary_is_not_stale(void) {
+  TEST_ASSERT_FALSE(acquisition_value_stale(40000u, 10000u, 30000u));  // exactly 30 s
+  TEST_ASSERT_TRUE(acquisition_value_stale(40001u, 10000u, 30000u));   // 30 s + 1 ms
+}
+
+void test_stale_fresh_value_is_not_stale(void) {
+  TEST_ASSERT_FALSE(acquisition_value_stale(5000u, 5000u, 30000u));  // age 0
+  TEST_ASSERT_FALSE(acquisition_value_stale(15000u, 5000u, 30000u));
+}
+
+void test_stale_across_millis_wrap(void) {
+  uint32_t last = 0xFFFFF000u;  // 4096 ms before the wrap
+  TEST_ASSERT_FALSE(acquisition_value_stale(0x00001000u, last, 10000u));  // age 8192 ms
+  TEST_ASSERT_FALSE(acquisition_value_stale(last + 10000u, last, 10000u));  // wrapped, exactly max
+  TEST_ASSERT_TRUE(acquisition_value_stale(last + 10001u, last, 10000u));   // wrapped, max + 1
+  TEST_ASSERT_TRUE(acquisition_value_stale(0x00100000u, last, 30000u));     // ~1 min after wrap
+}
+
+void test_stale_last_good_at_zero(void) {
+  TEST_ASSERT_FALSE(acquisition_value_stale(10000u, 0u, 10000u));
+  TEST_ASSERT_TRUE(acquisition_value_stale(10001u, 0u, 10000u));
+}
+
+void test_stale_with_limit_age(void) {
+  TEST_ASSERT_FALSE(acquisition_value_stale(ACQUISITION_MAX_AGE_LIMIT_MS, 0u, ACQUISITION_MAX_AGE_LIMIT_MS));
+  TEST_ASSERT_TRUE(acquisition_value_stale(ACQUISITION_MAX_AGE_LIMIT_MS + 1u, 0u,
+                                           ACQUISITION_MAX_AGE_LIMIT_MS));
+  // Same across a wrap.
+  TEST_ASSERT_TRUE(acquisition_value_stale(100u, 100u - ACQUISITION_MAX_AGE_LIMIT_MS - 1u,
+                                           ACQUISITION_MAX_AGE_LIMIT_MS));
+}
+
+void test_stale_last_good_after_now_reads_as_stale(void) {
+  // Not expected (one task writes both), documented: reads as ~2^32 ms old.
+  TEST_ASSERT_TRUE(acquisition_value_stale(1000u, 1001u, ACQUISITION_MAX_AGE_LIMIT_MS));
+}
+
+int main(int, char**) {
+  UNITY_BEGIN();
+  RUN_TEST(test_max_age_default_scan_is_three_intervals);
+  RUN_TEST(test_max_age_small_interval_uses_floor);
+  RUN_TEST(test_max_age_floor_boundary);
+  RUN_TEST(test_max_age_many_tags_busy_bus_term_wins);
+  RUN_TEST(test_max_age_slow_timeout_busy_bus_term_wins);
+  RUN_TEST(test_max_age_terms_equal);
+  RUN_TEST(test_max_age_zero_timeout_or_no_tags_is_interval_term_only);
+  RUN_TEST(test_max_age_three_intervals_beyond_uint32_saturates);
+  RUN_TEST(test_max_age_limit_boundary);
+  RUN_TEST(test_max_age_busy_bus_term_beyond_uint32_saturates);
+  RUN_TEST(test_stale_exact_boundary_is_not_stale);
+  RUN_TEST(test_stale_fresh_value_is_not_stale);
+  RUN_TEST(test_stale_across_millis_wrap);
+  RUN_TEST(test_stale_last_good_at_zero);
+  RUN_TEST(test_stale_with_limit_age);
+  RUN_TEST(test_stale_last_good_after_now_reads_as_stale);
+  return UNITY_END();
+}
