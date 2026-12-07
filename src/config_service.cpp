@@ -86,6 +86,7 @@ static void apply_system_config(void) {
   gModbusConfig.timeoutMs = gSystem.modbus.timeoutMs;
 
   gAcqConfig.scanIntervalMs = gSystem.scanIntervalMs;
+  gAcqConfig.modbusTimeoutMs = gSystem.modbus.timeoutMs; // value age limit (ISS-043)
   gPubConfig.publishIntervalMs = gSystem.publishIntervalMs;
 
   gPortalConfig.username = gSystem.portalUsername;
