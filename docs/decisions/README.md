@@ -17,6 +17,7 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0008](0008-configuration-persistence.md) | Configuration persistence: atomic saves, strict save, tolerant load | Accepted |
 | [0009](0009-bounded-request-body-receive.md) | Own bounded receive loop for request bodies, no multipart uploads | Accepted |
 | [0010](0010-task-lifecycle-and-supervisor.md) | Shared task lifecycle helper and a supervisor task | Accepted (supervisor mechanism amended by 0011) |
-| [0011](0011-supervisor-level-triggered-facts.md) | Supervisor reconciles level-triggered facts instead of an event queue | Accepted |
+| [0011](0011-supervisor-level-triggered-facts.md) | Supervisor reconciles level-triggered facts instead of an event queue | Accepted (one rule added by 0014) |
 | [0012](0012-watchdog-reset-record-safe-mode.md) | Software watchdog per task, reset record and crash-loop safe mode | Accepted (restart path and classification amended by 0013) |
 | [0013](0013-restart-mspi-low-speed-and-recovered-restarts.md) | Restarts switch the flash interface to low speed; a watchdog-finished planned restart is planned | Accepted |
+| [0014](0014-stale-values-and-library-liveness.md) | Values expire, a hung Modbus worker restarts, MQTT reconnects with the user's settings | Accepted |

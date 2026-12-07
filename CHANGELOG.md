@@ -70,6 +70,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   tag's value (ISS-008, part of ISS-009).
 - A read tag configured with a write function code (e.g. 6) no longer writes to the device
   on every scan: the read is refused and logged.
+- A tag no longer keeps an old value marked valid when replies stop arriving (request never
+  sent, reply lost, Modbus library stuck): a value older than its maximum age (3 scan
+  intervals, at least 10 s, longer on a busy bus) is marked invalid and no longer published;
+  a read that cannot be sent invalidates its tag at once (ISS-043, ADR 0014).
+- A Modbus library that stops answering while requests wait now restarts the gateway
+  ("health_watchdog (modbus)") instead of freezing all values (ISS-043).
+- With MQTT auto-reconnect on, a broker connection that has not come back for 5 minutes is
+  restarted with the same settings (ISS-043).
 - A FLOAT32 reading of NaN or infinity (often a meter's "no reading") now marks the tag
   invalid instead of publishing `null` as a good value.
 - Stopping the Modbus request dispatcher no longer deletes its task while it may hold the

@@ -153,7 +153,8 @@ reported (see Q-003 for the ack topic).
 Partly fixed with ISS-008: write echoes are recognised and no longer decoded as values. Still
 open: a failed write (`on_modbus_error`, same token) marks the tag invalid; results are not
 reported; READ_WRITE tags can never be written (the subscriber accepts only WRITE_ONLY tags and
-a tag has one `functionCode`, see Q-002).
+a tag has one `functionCode`, see Q-002). Since ISS-043 a failed write also logs "Tag X: read
+failed" in acquisition, because the shared token makes it look like a read failure.
 
 ### ISS-010 · modbus, acquisition · high · open
 **One dead slave marks the whole bus down; no backpressure.** Any single error posts
@@ -162,6 +163,10 @@ slaves). The scan queues every tag every interval regardless of pending requests
 `tags × timeout > scanInterval` the eModbus queue (limit 100) fills.
 Done when: health per slave with backoff for dead slaves, a tag is not re-queued while its
 previous request is pending, the scan always finishes within its interval.
+Since ISS-043: on such an overloaded bus the tags at the end of the list get "eModbus queue
+full" on most scans and are marked invalid at once (before they kept a lagging value), and a
+reply that waited in the backlog still gets a fresh timestamp, which the age limit cannot see.
+
 
 ### ISS-011 · modbus · medium · open
 RS485 DE/RE (RTS) pin hardcoded to 21 (`src/modbus_service.cpp:15`); not configurable.
@@ -355,6 +360,10 @@ catch it (a task blocked in `recv()` does not starve IDLE; consider in ISS-005).
 `web_server_init` registers its routes on every call: a second call would add duplicate
 endpoints (not done today). `ClosingAuthMiddleware::run` checks the credentials twice on a
 refused request (harmless for basic auth).
+Moved here from ISS-043: the httpd task has no liveness check; a hung web server (not only a
+slow header) is never noticed. A periodic self-check by the monitor (e.g. the web server
+records the time of its last served request and an idle-safe probe) is needed. The Arduino
+event task (Wi-Fi events) has no liveness check either.
 
 ### ISS-040 · mqtt, network, system · medium · open
 **A lost connection event is never corrected.** The supervisor (ADR 0011) learns "network
@@ -374,7 +383,8 @@ Leftovers from ISS-006.
 - ~~`protocol_dispatcher_stop` calls `vTaskDelete`~~: fixed in `fix/iss-005-watchdog-safe-mode`
   (dispatcher on `system_task`, bounded stop, 10 s watchdog).
 - Wi-Fi state machine (`src/wifi_service.cpp`): with `autoReconnect=false` a DISCONNECTED in
-  CONNECTING/CONNECTED does nothing and in GOT_IP posts DOWN but stays GOT_IP; a failed
+  CONNECTING/CONNECTED does nothing (intended: the owner decided that auto-reconnect off means
+  no reconnect, ADR 0014) but in GOT_IP posts DOWN and stays GOT_IP (a state bug); a failed
   `xTimerReset` leaves the state unchanged with no retry; GOT_IP in RETRY_WAIT is dropped and
   RETRY_TIMEOUT with a live link goes to CONNECTED without NETWORK_UP.
 - MQTT: `forceStop()` hides its result, so the client is stopped twice (1.1 s, one console
@@ -397,7 +407,7 @@ built-in defaults (portal login `admin`/`admin`, files untouched, a portal save 
 before the "health record" step (logger init, before `setup()`) is not counted.
 Done when: an owner decision, and a crash injected into config load ends in a reachable portal.
 
-### ISS-043 · acquisition, modbus, mqtt, web · high · open
+### ISS-043 · acquisition, modbus, mqtt, web · high · fixed (`fix/iss-043-stale-values`)
 **Library tasks are not watched; stale values stay valid.** The eModbus worker, the esp-mqtt
 task, the httpd task and the Arduino event task have no watchdog (a task blocked on a socket
 or lock does not starve an idle task). If the eModbus worker hangs, no response or error
@@ -412,6 +422,13 @@ Same effect: when a read request cannot be sent (refused function code, Modbus l
 eModbus queue full), `dispatch_request()` (`src/protocol_dispatcher.cpp`) only logs it
 (unthrottled, on top of the module's own line) and never tells acquisition, so the tag keeps
 its last state; a failed dispatch should post a failure response.
+Fixed (ADR 0014): max value age in acquisition (`src/acquisition_age.cpp`), failure response
+for reads that fail in the dispatcher, eModbus worker liveness check (`src/modbus_liveness.cpp`,
+restart "health_watchdog (modbus)"), supervisor restarts MQTT after 5 min without broker when
+auto-reconnect is on. The httpd part moved to ISS-039. Verified: host tests, firmware build,
+review. **Not verified on hardware** (`hardware-test` tests 22-24). Left: values stay valid if
+acquisition is ever stopped at runtime (not done today); a reply that waited in a long eModbus
+backlog gets a fresh timestamp (ISS-010); no counter of MQTT restarts in `/api/system`.
 
 ### ISS-044 · network · medium · open
 **`WiFi.begin()` result ignored: the station may never retry.** `src/wifi_service.cpp`
