@@ -45,11 +45,12 @@
  * one tag of a scan whose request is not sent (a dispatcher post that waits
  * its full time, then the tag_runtime lock that marks the tag invalid, bounded
  * to TAG_RUNTIME_LOCK_TIMEOUT_MS), plus the log lines: 2.1 s. The other gaps
- * are shorter (static_asserts below): the stale check before a scan (one lock
- * + one line) and the response wait (one wait + one lock + one line). The run
- * flag is checked before every tag, after the scan and before every response
- * wait, so these never add up. There is no long sleep: the scan interval is
- * polled through the response wait. */
+ * are shorter (static_asserts below): the stale check at the top of a loop
+ * pass (one lock + one line) and the response wait (one wait + one lock + one
+ * line). The run flag is checked after the stale check, before every tag,
+ * after the scan and before every response wait, so these never add up.
+ * There is no long sleep: the scan interval is polled through the response
+ * wait. */
 #define ACQ_LONGEST_GAP_MS (ACQ_DISPATCH_WAIT_MS + TAG_RUNTIME_LOCK_TIMEOUT_MS + \
                             ACQ_LOG_LINES_PER_GAP * ACQ_LOG_LINE_MS)
 #define ACQ_STALE_CHECK_GAP_MS (TAG_RUNTIME_LOCK_TIMEOUT_MS + ACQ_LOG_LINE_MS)
@@ -108,6 +109,10 @@ static tag_runtime_limit_t gStaleLogLimit;
 static tag_runtime_limit_t gReadFailLogLimit;
 static uint32_t gStaleNotNamed;  // tags gone stale and not named in a log line (saturating)
 
+/* Oldest valid value (acquisition_age.h), acquisition task only: the full
+ * stale check runs only on passes where some value can be stale. */
+static acquisition_expiry_t gExpiry;
+
 // Called by Modbus (or other protocols) to deliver the raw result
 sys_status_t acquisition_post_response(const protocol_response_t* response){
   if(response == NULL) return SYS_ERR_INVALID_PARAM;
@@ -146,17 +151,26 @@ static uint32_t add_saturating(uint32_t a, uint32_t n){
  * (ISS-043): a tag whose request was never sent, whose reply was dropped, or
  * whose reply never came (hung eModbus worker) is no longer published.
  *
- * Once per scan pass, before the requests. Bounded: one tag_runtime lock (on a
- * timeout, logged by tag_runtime, the check is skipped until the next scan),
- * microseconds per tag under it, then at most one log line, rate-limited, for
- * tags that went stale (a tag that stays invalid is not logged again).
- * The timestamp is kept: it stays the time of the last good read.
+ * Runs on every loop pass where gExpiry says a value can be stale (and once
+ * when the task starts), so a value is invalid at most one pass (~0.5 s, or
+ * one scan's dispatch time) after its max age. Bounded: one tag_runtime lock
+ * (on a timeout, logged by tag_runtime, gExpiry is left as it is and the next
+ * pass tries again), microseconds per tag under it, then at most one log line,
+ * rate-limited, for tags that went stale (a tag that stays invalid is not
+ * logged again). The timestamp is kept: it stays the time of the last good read.
+ *
+ * @return false if the runtime lock was not taken (nothing checked).
  */
-static void acquisition_expire_stale(uint32_t now){
+static bool acquisition_expire_stale(uint32_t now){
   uint16_t count = tag_count();
-  if(count == 0) return;                     // no runtime storage: nothing to check
-  if(tag_runtime_lock() != SYS_OK) return;
+  if(count == 0){                            // no runtime storage: nothing to check
+    acquisition_expiry_clear(&gExpiry);
+    return true;
+  }
+  if(tag_runtime_lock() != SYS_OK) return false;
 
+  // Rebuilt from the values still valid after this check (task-only state).
+  acquisition_expiry_clear(&gExpiry);
   uint32_t expired = 0;
   const char* firstName = NULL;
   uint32_t firstAgeMs = 0;
@@ -165,7 +179,10 @@ static void acquisition_expire_stale(uint32_t now){
     tag_runtime_t* rt = tag_runtime_get_at(i);
     if(rt == NULL || !rt->valid) continue;
     // `now` was read before the lock, after every timestamp this task wrote.
-    if(!acquisition_value_stale(now, rt->timestamp, gMaxAgeMs)) continue;
+    if(!acquisition_value_stale(now, rt->timestamp, gMaxAgeMs)){
+      acquisition_expiry_note(&gExpiry, rt->timestamp, now);
+      continue;
+    }
     rt->valid = false;
     if(expired == 0){
       // config and its name are set at init and never change.
@@ -177,13 +194,14 @@ static void acquisition_expire_stale(uint32_t now){
   // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task.
   (void)tag_runtime_unlock();
 
-  if(expired == 0) return;
+  if(expired == 0) return true;
   gStaleNotNamed = add_saturating(gStaleNotNamed, expired);
   if(tag_runtime_limit_take(&gStaleLogLimit, now, ACQ_LOG_INTERVAL_MS, NULL)){
     LOG_ERROR(MODULE, "Tag %s: no reply for %lu s, value invalid (%lu more tags since last report)",
               firstName, (unsigned long)(firstAgeMs / 1000u), (unsigned long)(gStaleNotNamed - 1u));
     gStaleNotNamed = 0;
   }
+  return true;
 }
 
 /**
@@ -253,12 +271,24 @@ static void acquisition_task(void* pvParameters){
   LOG_INFO(MODULE, "Task started");
   uint32_t lastScanTime = 0;
   protocol_response_t response;
+  // gExpiry may not cover values left valid before this task started (a
+  // previous run): check every tag once before trusting it.
+  bool checkAll = true;
 
   while(system_task_should_run(&gTask)){
     uint32_t now = millis();
+    // Values past their max age become invalid on every pass, not only at scan
+    // start (ADR 0014: never valid longer than the max age, give or take one
+    // pass). Usually skipped without the lock: no tracked value is old enough.
+    if(checkAll || acquisition_expiry_due(&gExpiry, now, gMaxAgeMs)){
+      if(acquisition_expire_stale(now)) checkAll = false;
+      // Ends the stale check gap (ACQ_STALE_CHECK_GAP_MS) before the scan or
+      // the response wait starts a new one; also beats the watchdog.
+      if(!system_task_should_run(&gTask)) break;
+    }
+
     // Trigger periodic Modbus scan
     if(now - lastScanTime >= gAcqScanInterval){
-      acquisition_expire_stale(now);
       if(!acquisition_scan()) break;
       lastScanTime = now;
       // Ends the gap of the last tag before the response wait starts a new
@@ -275,10 +305,11 @@ static void acquisition_task(void* pvParameters){
       // nothing is written; the next scan reads the tag again.
       if(runtime_tag != NULL && tag_runtime_lock() == SYS_OK){
         bool wasValid = runtime_tag->valid;
+        uint32_t readMs = millis();
         if(response.status == SYS_OK){
           runtime_tag->value = response.value;
           runtime_tag->valid = true;
-          runtime_tag->timestamp = millis();
+          runtime_tag->timestamp = readMs;
           runtime_tag->changed = true;
         }
         else {
@@ -288,11 +319,18 @@ static void acquisition_task(void* pvParameters){
         // (initialised, and this task holds the mutex).
         (void)tag_runtime_unlock();
 
+        // Task-only state: arms the stale check if no value was tracked (a
+        // newer read never replaces the tracked oldest one).
+        if(response.status == SYS_OK) acquisition_expiry_note(&gExpiry, readMs, readMs);
+
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
         // Failure responses come every scan for a refused tag or a dead slave
-        // (ISS-043): only a valid -> invalid change is logged, rate-limited; the
-        // cause itself is logged (rate-limited) by the protocol service.
+        // (ISS-043): only a valid -> invalid change is logged, rate-limited. The
+        // cause is logged by the protocol service: refused reads, rejected
+        // replies, lock timeouts and a full eModbus queue rate-limited; Modbus
+        // timeouts and exceptions (on_modbus_error) still once per failure, not
+        // rate-limited (ISS-046).
         if(response.status != SYS_OK && wasValid){
           uint32_t suppressed = 0;
           if(tag_runtime_limit_take(&gReadFailLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){

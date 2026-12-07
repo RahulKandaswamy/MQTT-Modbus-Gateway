@@ -53,6 +53,37 @@ uint32_t acquisition_max_age_ms(uint32_t scanIntervalMs, uint16_t readTagCount,
  * reads as an age of almost 2^32 ms (stale). */
 bool acquisition_value_stale(uint32_t nowMs, uint32_t lastGoodMs, uint32_t maxAgeMs);
 
+/* Oldest-value tracker: lets the acquisition task skip the full stale check
+ * (runtime lock + every tag) on loop passes where no value can be stale yet.
+ *
+ * Invariant kept by the caller: if no value is valid, or `armed` is true and
+ * oldestMs is at least as old as every valid value's last good read. Then
+ * "some valid value is stale" implies acquisition_expiry_due() (never a missed
+ * expiry; a due check that finds nothing is only wasted work).
+ *  - A good read at tsMs: acquisition_expiry_note(e, tsMs, tsMs). Keeps an
+ *    older oldestMs; arms the tracker at tsMs if it was empty.
+ *  - A value becoming invalid: nothing to do (the invariant still holds).
+ *  - After a full check: acquisition_expiry_clear(), then
+ *    acquisition_expiry_note(e, ts, now) for every value still valid.
+ * Single-task use (no locking inside). A zero-initialised tracker is empty. */
+typedef struct {
+  uint32_t oldestMs; /* last good read of the oldest tracked value */
+  bool armed;        /* false: no valid value tracked */
+} acquisition_expiry_t;
+
+/* Forgets every tracked value. NULL is ignored. */
+void acquisition_expiry_clear(acquisition_expiry_t* e);
+
+/* Tracks a valid value last read good at tsMs; nowMs is the time of the call
+ * (ages are compared as nowMs - tsMs, wrap-safe). Keeps the older of tsMs and
+ * the tracked oldestMs. NULL is ignored. */
+void acquisition_expiry_note(acquisition_expiry_t* e, uint32_t tsMs, uint32_t nowMs);
+
+/* True if the oldest tracked value is stale at nowMs
+ * (acquisition_value_stale(nowMs, oldestMs, maxAgeMs)); false when empty.
+ * NULL returns true (check, rather than miss an expiry). */
+bool acquisition_expiry_due(const acquisition_expiry_t* e, uint32_t nowMs, uint32_t maxAgeMs);
+
 #ifdef __cplusplus
 }
 #endif

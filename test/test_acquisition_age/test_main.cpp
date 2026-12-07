@@ -1,6 +1,7 @@
 // Host-side tests for the acquisition value age limit (acquisition_age, ISS-043).
 // Run with:  pio test -e native -f test_acquisition_age
 
+#include <stddef.h>
 #include <stdint.h>
 #include <unity.h>
 
@@ -123,6 +124,73 @@ void test_stale_last_good_after_now_reads_as_stale(void) {
   TEST_ASSERT_TRUE(acquisition_value_stale(1000u, 1001u, ACQUISITION_MAX_AGE_LIMIT_MS));
 }
 
+/* ---------------------------------------------------------- expiry tracker */
+
+void test_expiry_empty_is_never_due(void) {
+  static acquisition_expiry_t z;  // static: zero-initialised = empty
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&z, 0u, 0u));
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&z, UINT32_MAX, 10000u));
+}
+
+void test_expiry_first_good_read_arms_at_its_time(void) {
+  acquisition_expiry_t e = {};
+  acquisition_expiry_note(&e, 5000u, 5000u);
+  TEST_ASSERT_TRUE(e.armed);
+  TEST_ASSERT_EQUAL_UINT32(5000u, e.oldestMs);
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&e, 35000u, 30000u));  // exactly max age
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&e, 35001u, 30000u));
+}
+
+void test_expiry_newer_good_read_keeps_oldest(void) {
+  acquisition_expiry_t e = {};
+  acquisition_expiry_note(&e, 5000u, 5000u);
+  acquisition_expiry_note(&e, 9000u, 9000u);
+  TEST_ASSERT_EQUAL_UINT32(5000u, e.oldestMs);
+  // Due when the oldest could be stale (the check then rebuilds the tracker).
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&e, 35001u, 30000u));
+}
+
+void test_expiry_rebuild_takes_the_oldest_in_any_order(void) {
+  acquisition_expiry_t e = {};
+  acquisition_expiry_note(&e, 1000u, 1000u);
+  // Full check at 20000: clear, then note the still-valid values out of order.
+  acquisition_expiry_clear(&e);
+  TEST_ASSERT_FALSE(e.armed);
+  acquisition_expiry_note(&e, 15000u, 20000u);
+  acquisition_expiry_note(&e, 8000u, 20000u);
+  acquisition_expiry_note(&e, 12000u, 20000u);
+  TEST_ASSERT_EQUAL_UINT32(8000u, e.oldestMs);
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&e, 38000u, 30000u));
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&e, 38001u, 30000u));
+}
+
+void test_expiry_cleared_with_no_valid_value_is_not_due(void) {
+  acquisition_expiry_t e = {};
+  acquisition_expiry_note(&e, 1000u, 1000u);
+  acquisition_expiry_clear(&e);  // full check found every value stale or invalid
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&e, 1000000u, 30000u));
+  acquisition_expiry_note(&e, 2000000u, 2000000u);  // next good read re-arms
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&e, 2030001u, 30000u));
+}
+
+void test_expiry_across_millis_wrap(void) {
+  acquisition_expiry_t e = {};
+  uint32_t old = 0xFFFFF000u;  // before the wrap
+  acquisition_expiry_note(&e, 0x00000800u, 0x00001000u);  // after the wrap, younger
+  acquisition_expiry_note(&e, old, 0x00001000u);          // older across the wrap
+  TEST_ASSERT_EQUAL_HEX32(old, e.oldestMs);
+  acquisition_expiry_note(&e, 0x00000F00u, 0x00001000u);  // younger: kept old
+  TEST_ASSERT_EQUAL_HEX32(old, e.oldestMs);
+  TEST_ASSERT_FALSE(acquisition_expiry_due(&e, old + 10000u, 10000u));
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&e, old + 10001u, 10000u));
+}
+
+void test_expiry_null_is_safe_and_due(void) {
+  acquisition_expiry_clear(NULL);
+  acquisition_expiry_note(NULL, 1u, 1u);
+  TEST_ASSERT_TRUE(acquisition_expiry_due(NULL, 0u, 30000u));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_max_age_default_scan_is_three_intervals);
@@ -142,5 +210,12 @@ int main(int, char**) {
   RUN_TEST(test_stale_last_good_at_zero);
   RUN_TEST(test_stale_with_limit_age);
   RUN_TEST(test_stale_last_good_after_now_reads_as_stale);
+  RUN_TEST(test_expiry_empty_is_never_due);
+  RUN_TEST(test_expiry_first_good_read_arms_at_its_time);
+  RUN_TEST(test_expiry_newer_good_read_keeps_oldest);
+  RUN_TEST(test_expiry_rebuild_takes_the_oldest_in_any_order);
+  RUN_TEST(test_expiry_cleared_with_no_valid_value_is_not_due);
+  RUN_TEST(test_expiry_across_millis_wrap);
+  RUN_TEST(test_expiry_null_is_safe_and_due);
   return UNITY_END();
 }
