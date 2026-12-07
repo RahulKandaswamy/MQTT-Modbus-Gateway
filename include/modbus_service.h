@@ -33,7 +33,7 @@ sys_status_t modbus_write_request(const protocol_request_t* request);
  * pending and no reply of any kind (onData / onError) came for longer than
  * modbus_liveness_limit_ms(timeoutMs, baudrate) = max(3 x timeout + frame
  * time at the baud rate + callback 1.8 s + idle stamp age 3 s, 10 s)
- * (modbus_liveness.h; 11983 ms at 9600 baud, timeout 2000). Logs one
+ * (modbus_liveness.h; 14362 ms at 9600 baud, timeout 2000). Logs one
  * ERROR line, then system_restart(SYSTEM_RESTART_HEALTH_WATCHDOG, "modbus")
  * (does not return; counted as a crash, safe mode stops a loop).
  * No-op before modbus_init() succeeded. With nothing pending it records the

@@ -32,8 +32,9 @@
  *   L = max(3 x T + F + C + I, MODBUS_LIVENESS_MIN_MS)
  * which is W plus a margin of 2 x T + min(C, I) (at least 1.8 s, for
  * scheduling: the worker shares core 0 with Wi-Fi), or the floor.
- * F is an upper bound for a babbling line at a slow baud rate (11-bit
- * characters, a 512-byte reply); a real reply is much shorter.
+ * F is an upper bound for a noisy line at a slow baud rate (11-bit
+ * characters, a 512-byte request and a 512-byte reply whose bytes arrive just
+ * before eModbus would end the frame); a real exchange is much shorter.
  *
  * Time is uint32 milliseconds (millis()); the silence uses unsigned
  * subtraction, so a millis() wrap (every 49.7 days) is handled.
@@ -53,20 +54,35 @@ extern "C" {
 #define MODBUS_LIVENESS_MIN_MS 10000u
 /* Upper bound of the limit (2^31 - 1 ms): keeps it far from the out-of-order
  * window below. Not reached with config values (timeout <= 65535 ms, baud
- * rate >= 1: at most about 3.2 h). */
+ * rate >= 1: at most about 8.2 h). */
 #define MODBUS_LIVENESS_LIMIT_MAX_MS 0x7FFFFFFFu
-/* A progress stamp up to this far AFTER nowMs is out of order (the check read
- * its time before a callback wrote a newer stamp), not a silence of almost
- * 2^32 ms: not stuck. */
+/* A progress stamp up to this far AFTER nowMs is out of order, not a silence
+ * of almost 2^32 ms: not stuck. Defensive: modbus_check_liveness() reads the
+ * stamp before the time, so it never passes one. */
 #define MODBUS_LIVENESS_MAX_SKEW_MS 60000u
 
-/* F: characters on the wire for one request: the longest request and the
- * longest reply eModbus reads (its receive buffer, BUFBLOCKSIZE 512 in
- * RTUutils::receive, ends a reply there), plus the 3.5-character silent
- * intervals before sending and after the reply (8 in all, rounded up). */
-#define MODBUS_LIVENESS_FRAME_CHARS (2u * 512u + 8u)
+/* F, the time on the wire for one request (eModbus 1.7.6 RTUutils):
+ *   - send: the longest request plus the 3.5-character silent intervals
+ *     around it (8 characters in all, rounded up);
+ *   - receive: up to MODBUS_LIVENESS_REPLY_BYTES bytes (its buffer,
+ *     BUFBLOCKSIZE; it stops there). It keeps reading while the gap after a
+ *     byte is shorter than its silent interval (35 bit times, at least
+ *     1750 us: calculateInterval) and polls with delay(1) between checks, so
+ *     on a sparse noisy line each byte can take one character + one silent
+ *     interval + one poll tick (1 ms at the 1000 Hz FreeRTOS tick).
+ *   F = REQUEST_CHARS x 11 bits / baud
+ *     + REPLY_BYTES x (11 bits / baud + max(35 bits / baud, 1750 us) + 1 ms)
+ * The 35-bit interval mirrors eModbus (3.5 x 10-bit characters); the
+ * characters themselves are counted at 11 bits. */
+#define MODBUS_LIVENESS_REQUEST_CHARS (512u + 8u)
+#define MODBUS_LIVENESS_REPLY_BYTES 512u
 /* Bits per character, worst case of 8N1 (10), 8E1 / 8O1 / 8N2 (11). */
 #define MODBUS_LIVENESS_BITS_PER_CHAR 11u
+/* eModbus silent interval between frames: 35 bit times, at least 1750 us. */
+#define MODBUS_LIVENESS_SILENT_BITS 35u
+#define MODBUS_LIVENESS_SILENT_MIN_US 1750u
+/* One delay(1) poll per received byte. */
+#define MODBUS_LIVENESS_POLL_US 1000u
 /* Baud rate assumed when 0 is given (not a valid config value): the slowest
  * rate in common use. Other values are used as they are: a rate below this
  * only makes the limit longer (a later restart, never a false one). */
@@ -89,9 +105,10 @@ extern "C" {
  * passes must stay within this (static_assert in protocol_dispatcher.cpp). */
 #define MODBUS_LIVENESS_IDLE_STAMP_MAX_AGE_MS 3000u
 
-/* F in ms: MODBUS_LIVENESS_FRAME_CHARS x MODBUS_LIVENESS_BITS_PER_CHAR x 1000
- * / baudrate, rounded up (baudrate 0: MODBUS_LIVENESS_DEFAULT_SLOW_BAUD).
- * 9600 baud: 1183 ms; 1200: 9460 ms; 300: 37840 ms; 1: 11352000 ms. */
+/* F in ms (formula above), rounded up; baudrate 0:
+ * MODBUS_LIVENESS_DEFAULT_SLOW_BAUD. 64-bit, no overflow for any input.
+ * 115200 baud: 1507 ms; 19200: 2037; 9600: 3562; 1200: 24906; 300: 98086;
+ * 1: 29272512 (8.1 h). */
 uint32_t modbus_liveness_frame_ms(uint32_t baudrate);
 
 /* Longest silence allowed while requests are pending:
@@ -99,7 +116,7 @@ uint32_t modbus_liveness_frame_ms(uint32_t baudrate);
  *       + MODBUS_LIVENESS_CALLBACK_MS + MODBUS_LIVENESS_IDLE_STAMP_MAX_AGE_MS,
  *       MODBUS_LIVENESS_MIN_MS)
  * clamped to MODBUS_LIVENESS_LIMIT_MAX_MS. 64-bit, saturating: no overflow.
- * 9600 baud, timeout 2000: 11983 ms. */
+ * 9600 baud, timeout 2000: 14362 ms. */
 uint32_t modbus_liveness_limit_ms(uint32_t timeoutMs, uint32_t baudrate);
 
 /* True if the worker is stuck: pendingCount > 0 and the silence

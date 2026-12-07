@@ -251,8 +251,10 @@ sys_status_t modbus_init(const modbus_config_t* cfg){
 void modbus_check_liveness(void){
   if(!gInitialized) return;
 
-  // Order matters: the stamp is read before the time, so a callback that
-  // stamps in between can only make the silence look shorter, never wrap it.
+  // Order matters: the stamp is read before the time, so last <= now and
+  // now - last never wraps. A callback that stamps in between is not seen
+  // this pass: the silence then looks longer by the read gap (microseconds,
+  // far inside the limit's margin).
   const uint32_t last = last_progress();
   // Unlocked std::queue::size() in eModbus (see modbus_service.h): may be
   // off while the worker pops; the rule tolerates one wrong read.

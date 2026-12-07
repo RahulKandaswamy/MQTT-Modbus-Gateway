@@ -2,10 +2,23 @@
 
 uint32_t modbus_liveness_frame_ms(uint32_t baudrate) {
   if (baudrate == 0) baudrate = MODBUS_LIVENESS_DEFAULT_SLOW_BAUD;
-  const uint64_t bitMs =
-      (uint64_t)MODBUS_LIVENESS_FRAME_CHARS * MODBUS_LIVENESS_BITS_PER_CHAR * 1000u;
-  // At most 11352000 (baud rate 1): always fits.
-  return (uint32_t)((bitMs + baudrate - 1u) / baudrate);
+  const uint64_t baud = baudrate;
+
+  // Everything in microseconds x baud, so one division rounds it all:
+  // characters: bits x 1e6; silent interval: max(35 bits x 1e6, 1750 us x baud);
+  // poll: 1000 us x baud. Largest at baud = UINT32_MAX: about 6e15, fits.
+  const uint64_t chars =
+      (uint64_t)(MODBUS_LIVENESS_REQUEST_CHARS + MODBUS_LIVENESS_REPLY_BYTES) *
+      MODBUS_LIVENESS_BITS_PER_CHAR * 1000000u;
+  uint64_t silent = (uint64_t)MODBUS_LIVENESS_SILENT_BITS * 1000000u;
+  const uint64_t silentMin = (uint64_t)MODBUS_LIVENESS_SILENT_MIN_US * baud;
+  if (silent < silentMin) silent = silentMin;
+  const uint64_t usTimesBaud = chars + (uint64_t)MODBUS_LIVENESS_REPLY_BYTES * silent +
+                               (uint64_t)MODBUS_LIVENESS_REPLY_BYTES * MODBUS_LIVENESS_POLL_US * baud;
+
+  const uint64_t div = 1000u * baud;  // us x baud -> ms
+  // At most 29272512 (baud rate 1): always fits.
+  return (uint32_t)((usTimesBaud + div - 1u) / div);
 }
 
 uint32_t modbus_liveness_limit_ms(uint32_t timeoutMs, uint32_t baudrate) {

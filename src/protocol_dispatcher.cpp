@@ -170,8 +170,11 @@ static sys_status_t dispatch_request(const protocol_request_t *request){
         // own, rate-limited where it repeats every scan (refused reads, lock
         // timeouts). A second unthrottled line per tag per scan would undo that.
         if(modbus_read_request(request) != SYS_OK){
-          // Only reads: a failed write is a command (ISS-009) and must not
-          // touch the tag's value or valid flag.
+          // Only reads: the dispatcher posts nothing for a failed write (a
+          // command, ISS-009). Note: a write that fails on the bus still
+          // invalidates the tag, because on_modbus_error posts SYS_ERR_FAIL
+          // under the same token (tagId) for reads and writes; that stays
+          // until tokens encode the operation (ISS-009).
           post_read_failure(request->tag);
           return SYS_ERR_FAIL;
         }
