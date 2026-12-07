@@ -21,6 +21,31 @@ static bool gModbusCommHealthy = true;
 static tag_runtime_limit_t gLockLogLimit;
 static portMUX_TYPE gLockLogMux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Rate limit of the "bad reply" log line (ISS-008): one limiter for all tags,
+ * so a misconfigured bus logs one line per interval with the number left out;
+ * written under gDecodeLogMux. */
+#define MODBUS_DECODE_LOG_INTERVAL_MS 10000u
+static tag_runtime_limit_t gDecodeLogLimit;
+static portMUX_TYPE gDecodeLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Copies the reply into a bounded buffer and decodes it with the host-tested
+ * modbus_decode_read() (all checks and word orders live there). noinline keeps
+ * the 253-byte buffer out of the caller's frame while it logs (the eModbus
+ * worker has a 4 KB stack). */
+static __attribute__((noinline)) modbus_decode_result_t decode_reply(ModbusMessage& response,
+                                                                    const tag_config_t* tag,
+                                                                    tag_value_t* out){
+  uint8_t frame[MODBUS_READ_RESPONSE_MAX];
+  const size_t len = response.size();
+  // Longer than any valid read reply: an error, never a buffer overflow.
+  if(len > sizeof(frame)) return MODBUS_DECODE_LONG;
+  if(len > 0) memcpy(frame, response.data(), len);
+  const tag_modbus_config_t* mb = &tag->sourceConfig.modbus;
+  return modbus_decode_read(frame, len, mb->functionCode, mb->quantity, tag->dataType,
+                            mb->wordOrder, out);
+}
+
+/* eModbus worker task (a callback: no blocking beyond the bounded logger). */
 void on_modbus_data(ModbusMessage response, uint32_t token){
   const tag_config_t* tag = tag_find_by_id(token);
   if(tag == NULL){
@@ -28,61 +53,50 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
     return;
   }
 
+  // Any reply, even one that does not decode, means the bus is alive.
   if(!gModbusCommHealthy) {
     gModbusCommHealthy = true;
     event_post(APP_EVENTS, APP_EVENT_MODBUS_NETWORK_UP, NULL, 0);
   }
 
-  tag_value_t temp_value;
-  switch(tag->dataType){
-    case TAG_BOOL:{
-      uint8_t byteData;
-      response.get(3, byteData);
-      temp_value.bv = (byteData & 0x01);
-      break;
-    } 
-    case TAG_UINT16:{
-      uint16_t reg;
-      response.get(3, reg);
-      temp_value.u16v = reg;
-      break;
-    }
-    case TAG_INT16:{
-      uint16_t reg;
-      response.get(3, reg);
-      temp_value.i16v = (int16_t)reg;
-      break;
-    }
-    case TAG_UINT32:{
-      uint16_t regs[2];
-      response.get(3, regs[0]);
-      response.get(5, regs[1]);
-      decode_uint32(regs, tag->sourceConfig.modbus.wordOrder, &temp_value);
-      break;
-    }
-    case TAG_INT32:{
-      uint16_t regs[2];
-      response.get(3, regs[0]);
-      response.get(5, regs[1]);
-      decode_int32(regs, tag->sourceConfig.modbus.wordOrder, &temp_value);
-      break;
-    }
-    case TAG_FLOAT32:{
-      float reg;
-      response.get(3, reg);
-      temp_value.f32v = reg;
-      break;
-    }
-    default:
-      LOG_ERROR(MODULE, "Unhandled source dtype for %s", tag->name);
-      return;
+  tag_value_t value;
+  const modbus_decode_result_t res = decode_reply(response, tag, &value);
+
+  if(res == MODBUS_DECODE_WRITE_ECHO){
+    // A write reply (FC05/06/0F/10) is not a read value: post nothing, the
+    // tag keeps its value and valid flag. Write results are still not
+    // reported to the requester (ISS-009).
+    return;
   }
 
   protocol_response_t p_resp;
+  memset(&p_resp, 0, sizeof(p_resp));
   p_resp.tagId = token;
-  p_resp.value = temp_value;
-  p_resp.status = SYS_OK;
-  acquisition_post_response(&p_resp);
+  if(res == MODBUS_DECODE_OK){
+    p_resp.value = value;
+    p_resp.status = SYS_OK;
+  }
+  else {
+    p_resp.status = SYS_ERR_FAIL;  // acquisition marks the tag invalid
+  }
+  // Failures (queue full: logged there; acquisition stopping) only drop this
+  // one reply; the next scan reads the tag again.
+  (void)acquisition_post_response(&p_resp);
+
+  if(res != MODBUS_DECODE_OK){
+    uint32_t now = millis();
+    uint32_t suppressed = 0;
+    portENTER_CRITICAL(&gDecodeLogMux);
+    bool report = tag_runtime_limit_take(&gDecodeLogLimit, now, MODBUS_DECODE_LOG_INTERVAL_MS,
+                                         &suppressed);
+    portEXIT_CRITICAL(&gDecodeLogMux);
+    if(report){
+      LOG_ERROR(MODULE, "Bad reply for tag %s (%s, %u bytes, fc %02X), value invalid "
+                "(%lu more since last report)",
+                tag->name, modbus_decode_result_name(res), (unsigned)response.size(),
+                (unsigned)(response.size() >= 2 ? response[1] : 0), (unsigned long)suppressed);
+    }
+  }
 }
 
 void on_modbus_error(Error error, uint32_t token) {
@@ -215,14 +229,21 @@ sys_status_t modbus_write_request(const protocol_request_t* request){
     return SYS_ERR_INVALID_PARAM;
   }
 
+  // The 32-bit encoders refuse an unknown word order (never a silent ABCD).
+  bool encoded = true;
   switch(request->tag->dataType){
     case TAG_UINT16: encode_uint16(&request->value, regs); break;
     case TAG_INT16:  encode_int16(&request->value, regs); break;
-    case TAG_UINT32: encode_uint32(&request->value, cfg->wordOrder, regs); break;
-    case TAG_INT32:  encode_int32(&request->value, cfg->wordOrder, regs); break;
-    case TAG_FLOAT32: encode_float32(&request->value, cfg->wordOrder, regs); break;
+    case TAG_UINT32: encoded = encode_uint32(&request->value, cfg->wordOrder, regs); break;
+    case TAG_INT32:  encoded = encode_int32(&request->value, cfg->wordOrder, regs); break;
+    case TAG_FLOAT32: encoded = encode_float32(&request->value, cfg->wordOrder, regs); break;
     case TAG_BOOL: break; // Handled below
     default: return SYS_ERR_FAIL;
+  }
+  if(!encoded){
+    LOG_ERROR(MODULE, "Write refused for tag %s: unknown word order %d",
+              request->tag->name, (int)cfg->wordOrder);
+    return SYS_ERR_INVALID_PARAM;
   }
 
   Error err;
