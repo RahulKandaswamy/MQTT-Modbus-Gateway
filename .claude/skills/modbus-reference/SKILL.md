@@ -57,9 +57,12 @@ Value `0x11223344` (bytes A=11 B=22 C=33 D=44) in two registers:
 | DCBA (little-endian) | `0x4433` | `0x2211` | Rare |
 
 FLOAT32 uses the same reordering on the raw IEEE-754 bits, then reinterprets them via a
-`union`/`memcpy` (never a pointer cast). Reads and writes must use the same order. In the
-current code FLOAT32 reads ignore the order and BADC/DCBA fall back to ABCD: both are known
-bugs. `test/test_modbus_codec` has reference vectors for all four orders.
+`union`/`memcpy` (never a pointer cast). Reads and writes must use the same order: both go
+through the reorder helpers in `src/modbus_codec.cpp`. Every read reply is decoded by
+`modbus_decode_read()` (frame checks, then type and order); do not add another decode path.
+Read requests only use FC01-04 (`modbus_is_read_fc()`) and readable types
+(`modbus_read_type_supported()`); writes only the combinations in `modbus_write_fc_fits()`.
+A non-finite FLOAT32 (NaN, Inf) is not a value: the tag is marked invalid. `test/test_modbus_codec` has reference vectors for all four orders.
 
 Quantity per type: BOOL = 1 bit (FC01/02) or 1 register; UINT16/INT16 = 1; UINT32/INT32/FLOAT32 = 2.
 A tag whose `quantity` does not match its type is a config error; reject it at load time.

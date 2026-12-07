@@ -63,6 +63,9 @@ portal credentials as faults). (Empty portal username/password: fixed by ISS-030
 Also: control characters (< 0x20) are accepted in config strings such as the SSID and
 passwords (`GET /api/config` escapes them since ISS-029, but rejecting them is cleaner).
 Done when: a host-tested validator rejects/skips each remaining case with a logged reason.
+The runtime now refuses such reads and mismatched writes (ISS-008); the load-time check should
+use the same rules (`modbus_is_read_fc`, `modbus_write_fc_fits` in `src/modbus_codec.cpp`) so
+the tag is reported as a config fault instead.
 
 ### ISS-004 · config · low · open
 `tag_find_by_id(uint16_t)` while `tagId` is `uint32_t` (`include/tag_registry.h`): IDs above
@@ -119,20 +122,27 @@ the last reconnect), and that portal clients stay connected while the STA is swi
 Not converted, unused at runtime: `http_client_service` (waits for Q-005, ISS-023); tracked in
 ISS-041. The protocol dispatcher was converted with ISS-005.
 
-### ISS-007 · modbus · high · open
+### ISS-007 · modbus · high · fixed (`fix/iss-007-008-modbus-decode`)
 **FLOAT32 read ignores word order; BADC/DCBA not decoded.** `on_modbus_data` reads floats
 with `response.get(3, float)` (`src/modbus_service.cpp:65`) while writes apply the
 configured order. Project default is CDAB, so CDAB float devices read garbage. BADC and
 DCBA fall back to ABCD in `modbus_codec` (tests already skipped for them).
 Done when: one host-tested decode path handles all four orders for UINT32/INT32/FLOAT32;
 the skipped tests pass.
+Fixed: `modbus_decode_read()` and shared reorder helpers in `src/modbus_codec.cpp`; encoders
+handle all four orders too. The two skipped tests pass (`test_modbus_codec`, 73 tests).
+**Not verified on hardware** (Modbus simulator, see `hardware-test`).
 
-### ISS-008 · modbus · high · open
+### ISS-008 · modbus · high · fixed (`fix/iss-007-008-modbus-decode`)
 **Modbus responses are not length-checked.** eModbus `get()` returns 0 when the value does
 not fit, so a short frame or a tag whose `quantity` does not match its type publishes 0 as a
 valid value. BOOL from FC03/04 takes `byte & 1` of the high byte.
 Done when: decode checks `size()` and `byteCount` against the request and marks the tag
 invalid on mismatch; BOOL from registers is `reg != 0`; host tests with truncated frames.
+Fixed: the decoder checks function code, byteCount and length against the request; a bad
+reply posts a failure (tag invalid) with a rate-limited reason. Reads with a write function
+code are refused (`modbus_is_read_fc`), writes that do not fit type and quantity too
+(`modbus_write_fc_fits`). **Not verified on hardware.**
 
 ### ISS-009 · modbus · high · open
 **Write responses are treated as reads.** FC05/06/10 echoes go through `on_modbus_data` and
@@ -140,6 +150,10 @@ are decoded as values (wrong value, marked valid). Write success/failure is neve
 Read and write requests use the same token (`tagId`), so replies can't be told apart.
 Done when: tokens encode operation + sequence, write results are routed separately and
 reported (see Q-003 for the ack topic).
+Partly fixed with ISS-008: write echoes are recognised and no longer decoded as values. Still
+open: a failed write (`on_modbus_error`, same token) marks the tag invalid; results are not
+reported; READ_WRITE tags can never be written (the subscriber accepts only WRITE_ONLY tags and
+a tag has one `functionCode`, see Q-002).
 
 ### ISS-010 · modbus, acquisition · high · open
 **One dead slave marks the whole bus down; no backpressure.** Any single error posts
@@ -394,6 +408,10 @@ connected). A dead slave is fine (eModbus reports a timeout). Done when: acquisi
 accepted requests against responses and restarts (through `system_restart`) after K scans
 without any; tags older than N × scan interval are marked invalid; the supervisor acts on
 "network up, broker not connected for M minutes"; an httpd liveness check (ISS-039).
+Same effect: when a read request cannot be sent (refused function code, Modbus lock timeout,
+eModbus queue full), `dispatch_request()` (`src/protocol_dispatcher.cpp`) only logs it
+(unthrottled, on top of the module's own line) and never tells acquisition, so the tag keeps
+its last state; a failed dispatch should post a failure response.
 
 ### ISS-044 · network · medium · open
 **`WiFi.begin()` result ignored: the station may never retry.** `src/wifi_service.cpp`

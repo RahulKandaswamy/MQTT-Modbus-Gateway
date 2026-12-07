@@ -83,6 +83,7 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 18 | Safe mode: "Restart normally" on the dashboard; portal save; power cycle | Each gives one normal boot (class planned / power), counters kept; a power cycle keeps the streak |
 | 19 | Fault build: `fault restart`; portal Reboot | Class planned, `crashCount` unchanged |
 | 20 | 24 h soak (normal build), Wi-Fi and broker flaps, USB with and without terminal | No `health_watchdog` restart, no half-budget WARN; `watchdog.stackMinFreeBytes` > 1 KB; `logDropped` explained |
+| 21 | Simulator holds 25.0 as FLOAT32 and 0x11223344 as UINT32 in each word order, an INT32 -2, a coil, a register 0x0001 read as BOOL; tags configured to match | Every tag publishes the expected value; a wrong address, a stopped simulator or a tag with FC06 as read code gives an invalid tag and a log reason, never 0 and never a bus write |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.
