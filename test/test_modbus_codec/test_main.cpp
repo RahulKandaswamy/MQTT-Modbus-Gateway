@@ -472,6 +472,21 @@ void test_read_write_echo_short_frame(void) {
   decode_expect(MODBUS_DECODE_WRITE_ECHO, f, sizeof(f), 0x06, 1, TAG_UINT16, WORD_CDAB);
 }
 
+// A write code answering a read request is a wrong reply, not an echo.
+void test_read_write_fc_reply_to_read_is_bad_fc(void) {
+  const uint8_t f[] = {0x01, 0x06, 0x00, 0x10, 0x12, 0x34};
+  decode_expect(MODBUS_DECODE_BAD_FC, f, sizeof(f), 0x03, 1, TAG_UINT16, WORD_CDAB);
+  const uint8_t c[] = {0x01, 0x05, 0x00, 0x10, 0xFF, 0x00};
+  decode_expect(MODBUS_DECODE_BAD_FC, c, sizeof(c), 0x01, 1, TAG_BOOL, WORD_CDAB);
+}
+
+void test_read_write_request_other_fc_reply_is_bad_fc(void) {
+  const uint8_t f[] = {0x01, 0x10, 0x00, 0x10, 0x00, 0x01};  // FC10 reply to an FC06 write
+  decode_expect(MODBUS_DECODE_BAD_FC, f, sizeof(f), 0x06, 1, TAG_UINT16, WORD_CDAB);
+  const uint8_t r[] = {0x01, 0x03, 0x02, 0x12, 0x34};  // read reply to an FC06 write
+  decode_expect(MODBUS_DECODE_BAD_FC, r, sizeof(r), 0x06, 1, TAG_UINT16, WORD_CDAB);
+}
+
 void test_read_fc_mismatch(void) {
   const uint8_t f[] = {0x01, 0x04, 0x02, 0x12, 0x34};
   decode_expect(MODBUS_DECODE_BAD_FC, f, sizeof(f), 0x03, 1, TAG_UINT16, WORD_CDAB);
@@ -565,6 +580,102 @@ void test_read_null_params(void) {
                     modbus_decode_read(f, sizeof(f), 0x03, 1, TAG_UINT16, WORD_CDAB, NULL));
 }
 
+// An empty eModbus message may hand over data() == NULL with size() 0.
+void test_read_null_empty_frame_short(void) {
+  decode_expect(MODBUS_DECODE_SHORT, NULL, 0, 0x03, 1, TAG_UINT16, WORD_CDAB);
+}
+
+// ---------------------------------------------------------------- FLOAT32 not finite
+
+static void expect_float_bits(modbus_decode_result_t expected, uint32_t bits, word_order_t order) {
+  tag_value_t in = value_u32(bits);
+  uint16_t regs[2];
+  TEST_ASSERT_TRUE(encode_uint32(&in, order, regs));  // same bit layout as a float
+  uint8_t f[16];
+  size_t n = reg_frame(0x03, regs, 2, f);
+  decode_expect(expected, f, n, 0x03, 2, TAG_FLOAT32, order);
+}
+
+void test_read_float32_nan_not_finite(void) {
+  expect_float_bits(MODBUS_DECODE_NOT_FINITE, 0x7FC00000UL, WORD_CDAB);  // quiet NaN
+  expect_float_bits(MODBUS_DECODE_NOT_FINITE, 0xFFC00000UL, WORD_BADC);  // negative NaN
+  expect_float_bits(MODBUS_DECODE_NOT_FINITE, 0x7F800001UL, WORD_DCBA);  // signalling NaN
+}
+
+void test_read_float32_inf_not_finite(void) {
+  expect_float_bits(MODBUS_DECODE_NOT_FINITE, 0x7F800000UL, WORD_CDAB);  // +Inf
+  expect_float_bits(MODBUS_DECODE_NOT_FINITE, 0xFF800000UL, WORD_DCBA);  // -Inf
+}
+
+// Literal CDAB frame of NaN 0x7FC00000: regs {0x0000, 0x7FC0}.
+void test_read_float32_nan_cdab_literal_frame(void) {
+  const uint8_t f[] = {0x01, 0x03, 0x04, 0x00, 0x00, 0x7F, 0xC0};
+  decode_expect(MODBUS_DECODE_NOT_FINITE, f, sizeof(f), 0x03, 2, TAG_FLOAT32, WORD_CDAB);
+}
+
+void test_read_float32_zero_and_limits_are_ok(void) {
+  const uint32_t ok[] = {0x00000000UL,   // 0.0
+                         0x80000000UL,   // -0.0
+                         0x00000001UL,   // smallest subnormal
+                         0x7F7FFFFFUL,   // FLT_MAX
+                         0xFF7FFFFFUL};  // -FLT_MAX
+  for (unsigned i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+    for (int o = 0; o < 4; o++) {
+      tag_value_t in = value_u32(ok[i]);
+      uint16_t regs[2];
+      TEST_ASSERT_TRUE(encode_uint32(&in, ORDERS[o], regs));
+      uint8_t f[16];
+      size_t n = reg_frame(0x03, regs, 2, f);
+      tag_value_t v = decode_expect(MODBUS_DECODE_OK, f, n, 0x03, 2, TAG_FLOAT32, ORDERS[o]);
+      TEST_ASSERT_EQUAL_HEX32(ok[i], v.u32v);  // bit-exact (keeps the sign of -0.0)
+    }
+  }
+}
+
+// The same bits as a 32-bit integer are a normal value.
+void test_read_uint32_nan_bits_are_ok(void) {
+  uint8_t f[16];
+  const uint16_t regs[2] = {0x7FC0, 0x0000};
+  size_t n = reg_frame(0x03, regs, 2, f);
+  tag_value_t v = decode_expect(MODBUS_DECODE_OK, f, n, 0x03, 2, TAG_UINT32, WORD_ABCD);
+  TEST_ASSERT_EQUAL_HEX32(0x7FC00000UL, v.u32v);
+}
+
+// ---------------------------------------------------------------- read type support
+
+void test_read_type_supported_bit_reads(void) {
+  for (uint8_t fc = 0x01; fc <= 0x02; fc++) {
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_BOOL, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_UINT16, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_INT16, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_UINT32, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_INT32, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_FLOAT32, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_STRING, fc));
+  }
+}
+
+void test_read_type_supported_register_reads(void) {
+  for (uint8_t fc = 0x03; fc <= 0x04; fc++) {
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_BOOL, fc));
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_UINT16, fc));
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_INT16, fc));
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_UINT32, fc));
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_INT32, fc));
+    TEST_ASSERT_TRUE(modbus_read_type_supported(TAG_FLOAT32, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_STRING, fc));
+    TEST_ASSERT_FALSE(modbus_read_type_supported((tag_type_t)99, fc));
+  }
+}
+
+void test_read_type_supported_non_read_fc(void) {
+  const uint8_t fcs[] = {0x00, 0x05, 0x06, 0x0F, 0x10, 0x2B, 0x83};
+  for (unsigned i = 0; i < sizeof(fcs); i++) {
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_BOOL, fcs[i]));
+    TEST_ASSERT_FALSE(modbus_read_type_supported(TAG_UINT16, fcs[i]));
+  }
+}
+
 // ---------------------------------------------------------------- request function codes
 
 void test_is_read_fc_only_01_to_04(void) {
@@ -637,6 +748,7 @@ void test_result_names(void) {
   TEST_ASSERT_EQUAL_STRING("LONG", modbus_decode_result_name(MODBUS_DECODE_LONG));
   TEST_ASSERT_EQUAL_STRING("BYTECOUNT", modbus_decode_result_name(MODBUS_DECODE_BYTECOUNT));
   TEST_ASSERT_EQUAL_STRING("BAD_PARAM", modbus_decode_result_name(MODBUS_DECODE_BAD_PARAM));
+  TEST_ASSERT_EQUAL_STRING("NOT_FINITE", modbus_decode_result_name(MODBUS_DECODE_NOT_FINITE));
   TEST_ASSERT_EQUAL_STRING("UNKNOWN", modbus_decode_result_name((modbus_decode_result_t)77));
 }
 
@@ -694,6 +806,8 @@ int main(int, char**) {
   RUN_TEST(test_read_write_echo_fc0f);
   RUN_TEST(test_read_write_echo_fc10);
   RUN_TEST(test_read_write_echo_short_frame);
+  RUN_TEST(test_read_write_fc_reply_to_read_is_bad_fc);
+  RUN_TEST(test_read_write_request_other_fc_reply_is_bad_fc);
   RUN_TEST(test_read_fc_mismatch);
   RUN_TEST(test_read_request_fc_not_a_read);
   RUN_TEST(test_read_bytecount_larger_than_expected);
@@ -710,6 +824,15 @@ int main(int, char**) {
   RUN_TEST(test_read_string_bad_type);
   RUN_TEST(test_read_unknown_order_32bit);
   RUN_TEST(test_read_null_params);
+  RUN_TEST(test_read_null_empty_frame_short);
+  RUN_TEST(test_read_float32_nan_not_finite);
+  RUN_TEST(test_read_float32_inf_not_finite);
+  RUN_TEST(test_read_float32_nan_cdab_literal_frame);
+  RUN_TEST(test_read_float32_zero_and_limits_are_ok);
+  RUN_TEST(test_read_uint32_nan_bits_are_ok);
+  RUN_TEST(test_read_type_supported_bit_reads);
+  RUN_TEST(test_read_type_supported_register_reads);
+  RUN_TEST(test_read_type_supported_non_read_fc);
   RUN_TEST(test_is_read_fc_only_01_to_04);
   RUN_TEST(test_is_read_fc_refuses_write_codes);
   RUN_TEST(test_write_fc_fits_valid_combinations);

@@ -135,19 +135,28 @@ bool modbus_write_fc_fits(uint8_t fc, tag_type_t type, uint16_t quantity) {
   }
 }
 
+bool modbus_read_type_supported(tag_type_t type, uint8_t fc) {
+  if (is_bit_read_fc(fc)) return type == TAG_BOOL;
+  if (is_reg_read_fc(fc)) return regs_needed(type) != 0;
+  return false;
+}
+
+/* IEEE-754 single: exponent all ones = Inf or NaN. Checked on the bits, so
+ * it holds whatever the compiler's floating-point options are. */
+static bool float_bits_finite(uint32_t bits) {
+  return ((bits >> 23) & 0xFFu) != 0xFFu;
+}
+
 /* ------------------------------------------------------------ responses */
 
 /* Request vs. type checks (independent of the frame contents). */
 static modbus_decode_result_t check_request(uint8_t fc, uint16_t quantity, tag_type_t type,
                                             word_order_t order) {
-  if (is_bit_read_fc(fc)) {
-    if (quantity == 0 || quantity > MODBUS_MAX_READ_BITS) return MODBUS_DECODE_BAD_QUANTITY;
-    if (type != TAG_BOOL) return MODBUS_DECODE_BAD_TYPE;
-    return MODBUS_DECODE_OK;
-  }
-  if (quantity == 0 || quantity > MODBUS_MAX_READ_REGS) return MODBUS_DECODE_BAD_QUANTITY;
+  const uint16_t maxQty = is_bit_read_fc(fc) ? MODBUS_MAX_READ_BITS : MODBUS_MAX_READ_REGS;
+  if (quantity == 0 || quantity > maxQty) return MODBUS_DECODE_BAD_QUANTITY;
+  if (!modbus_read_type_supported(type, fc)) return MODBUS_DECODE_BAD_TYPE;
+  if (is_bit_read_fc(fc)) return MODBUS_DECODE_OK;
   const uint16_t need = regs_needed(type);
-  if (need == 0) return MODBUS_DECODE_BAD_TYPE;
   if (quantity < need) return MODBUS_DECODE_BAD_QUANTITY;
   if (need == 2 && !is_known_order(order)) return MODBUS_DECODE_BAD_ORDER;
   return MODBUS_DECODE_OK;
@@ -156,12 +165,16 @@ static modbus_decode_result_t check_request(uint8_t fc, uint16_t quantity, tag_t
 modbus_decode_result_t modbus_decode_read(const uint8_t* frame, size_t len, uint8_t requestFc,
                                           uint16_t quantity, tag_type_t type, word_order_t order,
                                           tag_value_t* out) {
-  if (frame == NULL || out == NULL) return MODBUS_DECODE_BAD_PARAM;
+  // An empty eModbus message may have no buffer (NULL with len 0): SHORT.
+  if (out == NULL || (frame == NULL && len > 0)) return MODBUS_DECODE_BAD_PARAM;
   if (len < 2) return MODBUS_DECODE_SHORT;
 
   const uint8_t fc = frame[1];
   if (fc & 0x80) return MODBUS_DECODE_EXCEPTION;
-  if (is_write_fc(fc)) return MODBUS_DECODE_WRITE_ECHO;
+  // A write reply is an echo only for a write request with the same code; a
+  // write code answering a read is a wrong reply (BAD_FC below).
+  if (is_write_fc(requestFc))
+    return fc == requestFc ? MODBUS_DECODE_WRITE_ECHO : MODBUS_DECODE_BAD_FC;
   if (!modbus_is_read_fc(requestFc) || fc != requestFc)
     return MODBUS_DECODE_BAD_FC;
 
@@ -199,7 +212,15 @@ modbus_decode_result_t modbus_decode_read(const uint8_t* frame, size_t len, uint
     case TAG_INT16:   v.i16v = (int16_t)regs[0]; break;
     case TAG_UINT32:  if (!decode_uint32(regs, order, &v)) return MODBUS_DECODE_BAD_ORDER; break;
     case TAG_INT32:   if (!decode_int32(regs, order, &v)) return MODBUS_DECODE_BAD_ORDER; break;
-    case TAG_FLOAT32: if (!decode_float32(regs, order, &v)) return MODBUS_DECODE_BAD_ORDER; break;
+    case TAG_FLOAT32: {
+      uint32_t bits;
+      if (!regs_to_u32(regs, order, &bits)) return MODBUS_DECODE_BAD_ORDER;
+      // NaN / Inf is "no reading" on many meters, not a value (and JSON
+      // would publish it as null marked good).
+      if (!float_bits_finite(bits)) return MODBUS_DECODE_NOT_FINITE;
+      if (!decode_float32(regs, order, &v)) return MODBUS_DECODE_BAD_ORDER;
+      break;
+    }
     default:          return MODBUS_DECODE_BAD_TYPE;  // unreachable: check_request()
   }
   *out = v;
@@ -218,6 +239,7 @@ const char* modbus_decode_result_name(modbus_decode_result_t r) {
     case MODBUS_DECODE_SHORT:        return "SHORT";
     case MODBUS_DECODE_LONG:         return "LONG";
     case MODBUS_DECODE_BYTECOUNT:    return "BYTECOUNT";
+    case MODBUS_DECODE_NOT_FINITE:   return "NOT_FINITE";
     case MODBUS_DECODE_BAD_PARAM:    return "BAD_PARAM";
   }
   return "UNKNOWN";

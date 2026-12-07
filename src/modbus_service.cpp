@@ -28,27 +28,27 @@ static portMUX_TYPE gLockLogMux = portMUX_INITIALIZER_UNLOCKED;
 static tag_runtime_limit_t gDecodeLogLimit;
 static portMUX_TYPE gDecodeLogMux = portMUX_INITIALIZER_UNLOCKED;
 
-/* Rate limit of the "read refused: not a read function code" line (one limiter
- * for all tags); written under gReadFcLogMux. */
-#define MODBUS_READ_FC_LOG_INTERVAL_MS 10000u
-static tag_runtime_limit_t gReadFcLogLimit;
-static portMUX_TYPE gReadFcLogMux = portMUX_INITIALIZER_UNLOCKED;
+/* Rate limit of the "read refused" line (read with a non-read function code,
+ * or a data type no read can produce): one limiter for all tags, because
+ * acquisition asks again every scan; written under gReadRefusedLogMux. */
+#define MODBUS_READ_REFUSED_LOG_INTERVAL_MS 10000u
+static tag_runtime_limit_t gReadRefusedLogLimit;
+static portMUX_TYPE gReadRefusedLogMux = portMUX_INITIALIZER_UNLOCKED;
 
-/* Copies the reply into a bounded buffer and decodes it with the host-tested
- * modbus_decode_read() (all checks and word orders live there). noinline keeps
- * the 253-byte buffer out of the caller's frame while it logs (the eModbus
- * worker has a 4 KB stack). */
-static __attribute__((noinline)) modbus_decode_result_t decode_reply(ModbusMessage& response,
-                                                                    const tag_config_t* tag,
-                                                                    tag_value_t* out){
-  uint8_t frame[MODBUS_READ_RESPONSE_MAX];
-  const size_t len = response.size();
-  // Longer than any valid read reply: an error, never a buffer overflow.
-  if(len > sizeof(frame)) return MODBUS_DECODE_LONG;
-  if(len > 0) memcpy(frame, response.data(), len);
-  const tag_modbus_config_t* mb = &tag->sourceConfig.modbus;
-  return modbus_decode_read(frame, len, mb->functionCode, mb->quantity, tag->dataType,
-                            mb->wordOrder, out);
+/* Dispatcher task (not under any lock): logs a refused read, rate-limited. */
+static void log_read_refused(const tag_config_t* tag, const char* reason){
+  uint32_t now = millis();
+  uint32_t suppressed = 0;
+  portENTER_CRITICAL(&gReadRefusedLogMux);
+  bool report = tag_runtime_limit_take(&gReadRefusedLogLimit, now,
+                                       MODBUS_READ_REFUSED_LOG_INTERVAL_MS, &suppressed);
+  portEXIT_CRITICAL(&gReadRefusedLogMux);
+  if(report){
+    LOG_ERROR(MODULE, "Read refused for tag %s: %s (fc %02X, data type %d) "
+              "(%lu more refused reads since last report)",
+              tag->name, reason, (unsigned)tag->sourceConfig.modbus.functionCode,
+              (int)tag->dataType, (unsigned long)suppressed);
+  }
 }
 
 /* eModbus worker task (a callback: no blocking beyond the bounded logger). */
@@ -65,13 +65,18 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
     event_post(APP_EVENTS, APP_EVENT_MODBUS_NETWORK_UP, NULL, 0);
   }
 
+  // The message is a std::vector (contiguous, no CRC) that lives for this
+  // call; the decoder checks every length against it, so no copy is needed.
+  const tag_modbus_config_t* mb = &tag->sourceConfig.modbus;
   tag_value_t value;
-  const modbus_decode_result_t res = decode_reply(response, tag, &value);
+  const modbus_decode_result_t res =
+      modbus_decode_read(response.data(), response.size(), mb->functionCode, mb->quantity,
+                         tag->dataType, mb->wordOrder, &value);
 
   if(res == MODBUS_DECODE_WRITE_ECHO){
-    // A write reply (FC05/06/0F/10) is not a read value: post nothing, the
-    // tag keeps its value and valid flag. Write results are still not
-    // reported to the requester (ISS-009).
+    // The echo of this tag's write (FC05/06/0F/10, same code as the tag's) is
+    // not a read value: post nothing, the tag keeps its value and valid flag.
+    // Write results are still not reported to the requester (ISS-009).
     return;
   }
 
@@ -97,7 +102,7 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
                                          &suppressed);
     portEXIT_CRITICAL(&gDecodeLogMux);
     if(report){
-      LOG_ERROR(MODULE, "Bad reply for tag %s (%s, %u bytes, fc %02X), value invalid "
+      LOG_ERROR(MODULE, "Reply rejected for tag %s (%s, %u bytes, fc %02X), value invalid "
                 "(%lu more since last report)",
                 tag->name, modbus_decode_result_name(res), (unsigned)response.size(),
                 (unsigned)(response.size() >= 2 ? response[1] : 0), (unsigned long)suppressed);
@@ -204,28 +209,29 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   // write `quantity` into the register on every scan. Refused before the
   // lock; logged rate-limited because acquisition asks again every scan.
   if(!modbus_is_read_fc(cfg->functionCode)){
-    uint32_t now = millis();
-    uint32_t suppressed = 0;
-    portENTER_CRITICAL(&gReadFcLogMux);
-    bool report = tag_runtime_limit_take(&gReadFcLogLimit, now, MODBUS_READ_FC_LOG_INTERVAL_MS,
-                                         &suppressed);
-    portEXIT_CRITICAL(&gReadFcLogMux);
-    if(report){
-      LOG_ERROR(MODULE, "Read refused for tag %s: function code %02X is not a read code (01-04) "
-                "(%lu more since last report)",
-                request->tag->name, (unsigned)cfg->functionCode, (unsigned long)suppressed);
-    }
+    log_read_refused(request->tag, "not a read function code (01-04)");
+    return SYS_ERR_INVALID_PARAM;
+  }
+  // A STRING tag, or a numeric tag on FC01/02, could never decode (BAD_TYPE):
+  // do not spend bus time on it every scan.
+  if(!modbus_read_type_supported(request->tag->dataType, cfg->functionCode)){
+    log_read_refused(request->tag, "data type cannot be read with this function code");
     return SYS_ERR_INVALID_PARAM;
   }
 
+  // Every failure below logs its own line: the dispatcher does not log reads.
   Error err;
-  sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
+  sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there (rate-limited)
   if(lockSt != SYS_OK) return lockSt;
   err = modbus.addRequest(request->tag->tagId, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
-  if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
+  if(modbus_unlock() != SYS_OK){
+    LOG_ERROR(MODULE, "Unlock failed after read of tag %s", request->tag->name);  // not expected
+    return SYS_ERR_FAIL;
+  }
 
   if(err != SUCCESS){
-    LOG_ERROR(MODULE, "Error creating request: %02X - %s", (int)err, (const char *)ModbusError(err));
+    LOG_ERROR(MODULE, "Error creating read request for tag %s: %02X - %s",
+              request->tag->name, (int)err, (const char *)ModbusError(err));
     return SYS_ERR_FAIL;
   }
   return SYS_OK;
