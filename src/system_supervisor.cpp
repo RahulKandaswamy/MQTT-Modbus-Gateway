@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 
+#include "config_service.h"
 #include "logger.h"
 #include "mqtt_service.h"
 #include "publisher.h"
@@ -125,6 +126,9 @@ static void io_report(const supervisor_report_t* r, void*){
     case SUPERVISOR_REPORT_ACTION:
       if(r->reason == SUPERVISOR_REASON_RETRY_STOP){
         LOG_INFO(MODULE, "Stopping %s (retry stop, attempt %lu)", name, (unsigned long)r->failures + 1ul);
+      } else if(r->reason == SUPERVISOR_REASON_BROKER_UNREACHABLE && r->op == SUPERVISOR_OP_STOP){
+        LOG_WARN(MODULE, "No broker connection for %lu s with the network up: restarting %s",
+                 (unsigned long)(SUPERVISOR_BROKER_RESTART_MS / 1000u), name);
       } else {
         LOG_INFO(MODULE, "%s %s (%s)", r->op == SUPERVISOR_OP_START ? "Starting" : "Stopping", name, reason);
       }
@@ -194,6 +198,14 @@ sys_status_t system_supervisor_start(void){
     LOG_WARN(MODULE, "Watchdog not set (%d): runs unwatched", (int)st);  // cannot fail after init
   }
 
+  // The user's MQTT auto-reconnect setting decides whether a broker that stays
+  // unreachable restarts mqtt (ISS-043). Config is read-only after boot.
+  const mqtt_config_t* mqttCfg = config_get_mqtt();
+  bool autoReconnect = (mqttCfg != NULL) && mqttCfg->autoReconnect;
+  if(mqttCfg == NULL){
+    LOG_WARN(MODULE, "No MQTT config: broker-unreachable restart off");
+  }
+
   if(gWake == NULL){
     SemaphoreHandle_t wake = xSemaphoreCreateBinaryStatic(&gWakeBuf);
     if(wake == NULL){
@@ -203,6 +215,8 @@ sys_status_t system_supervisor_start(void){
     system_supervisor_reset(&gSup);
     __atomic_store_n(&gWake, wake, __ATOMIC_RELEASE);
   }
+  // No supervisor task runs yet (gStarted false), so gSup is not shared here.
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, autoReconnect);
 
   st = system_task_start(&gTask, supervisorTask, "supervisor", SUPERVISOR_STACK_BYTES,
                          SUPERVISOR_PRIORITY, SUPERVISOR_CORE, NULL);
@@ -212,6 +226,12 @@ sys_status_t system_supervisor_start(void){
   }
 
   gStarted = true;
-  LOG_INFO(MODULE, "Started (tick %lu ms)", (unsigned long)SUPERVISOR_TICK_MS);
+  if(autoReconnect){
+    LOG_INFO(MODULE, "Started (tick %lu ms, mqtt auto-reconnect on: restart after %lu s without broker)",
+             (unsigned long)SUPERVISOR_TICK_MS, (unsigned long)(SUPERVISOR_BROKER_RESTART_MS / 1000u));
+  } else {
+    LOG_INFO(MODULE, "Started (tick %lu ms, mqtt auto-reconnect off: no broker restart)",
+             (unsigned long)SUPERVISOR_TICK_MS);
+  }
   return SYS_OK;
 }
