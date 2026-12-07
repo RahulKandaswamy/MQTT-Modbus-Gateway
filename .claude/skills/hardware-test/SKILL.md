@@ -84,6 +84,9 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 19 | Fault build: `fault restart`; portal Reboot | Class planned, `crashCount` unchanged |
 | 20 | 24 h soak (normal build), Wi-Fi and broker flaps, USB with and without terminal | No `health_watchdog` restart, no half-budget WARN; `watchdog.stackMinFreeBytes` > 1 KB; `logDropped` explained |
 | 21 | Simulator holds 25.0 as FLOAT32 and 0x11223344 as UINT32 in each word order, an INT32 -2, a coil, a register 0x0001 read as BOOL; tags configured to match | Every tag publishes the expected value; a wrong address, a stopped simulator or a tag with FC06 as read code gives an invalid tag and a log reason, never 0 and never a bus write |
+| 22 | Gateway with Modbus read tags (9600 baud, 2 s timeout): (a) unplug the slave; (b) fault build: `fault hang Modbus01RTU` | (a) tags go invalid (timeouts), no restart; (b) "eModbus worker hung" then restart after about 14.4 s with `health_watchdog (modbus)`. The start-up log line shows the limit |
+| 23 | Broker reachable, then blocked for > 5 min (firewall or wrong port at the broker), `mqtt.autoReconnect` true | One "No broker connection for 300 s ... restarting mqtt" every 5 min; reconnects by itself when the broker is back; settings unchanged |
+| 24 | Same with `mqtt.autoReconnect` false | No MQTT restart, MQTT stays disconnected until reboot or a Wi-Fi flap |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.

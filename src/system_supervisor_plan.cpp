@@ -58,6 +58,13 @@ void system_supervisor_reset(supervisor_t* s) {
   for (unsigned i = 0; i < SUPERVISOR_SVC_COUNT; i++) s->svc[i].status = SUPERVISOR_STATUS_STOPPED;
   system_supervisor_facts_reset(&s->seen);
   s->seenValid = false;
+  s->mqttAutoReconnect = false;
+}
+
+void system_supervisor_set_mqtt_auto_reconnect(supervisor_t* s, bool on) {
+  if (s == NULL) return;
+  s->mqttAutoReconnect = on;
+  if (!on) s->svc[SUPERVISOR_SVC_MQTT].brokerDown = false;
 }
 
 void system_supervisor_sync(supervisor_t* s, supervisor_service_id_t id, supervisor_mod_state_t m) {
@@ -103,22 +110,41 @@ static bool backoff_active(const supervisor_service_t* v, uint32_t nowMs) {
   return v->backoff && !backoff_expired(v, nowMs);
 }
 
+/* The facts show a broker connection made by the mqtt task started last (a
+ * CONNECTED from before that start belongs to an older task, or is stale). */
+static bool own_connection(const supervisor_service_t* m, const supervisor_facts_t* f) {
+  return f->mqttConnected && f->mqttGen != m->startMqttGen;
+}
+
+/* Wait timed by system_supervisor_track_broker(), which clears it every pass
+ * the condition does not hold, so it is never older than one pass past
+ * SUPERVISOR_BROKER_RESTART_MS: the unsigned difference cannot wrap. */
+static bool broker_wait_over(const supervisor_t* s, uint32_t nowMs) {
+  const supervisor_service_t* m = &s->svc[SUPERVISOR_SVC_MQTT];
+  return m->brokerDown && (uint32_t)(nowMs - m->brokerDownSinceMs) >= SUPERVISOR_BROKER_RESTART_MS;
+}
+
 /* Desired state of every service for facts f (rules in the header). */
-static void desires(const supervisor_t* s, const supervisor_facts_t* f, desire_t d[SUPERVISOR_SVC_COUNT]) {
+static void desires(const supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs,
+                    desire_t d[SUPERVISOR_SVC_COUNT]) {
   const supervisor_service_t* m = &s->svc[SUPERVISOR_SVC_MQTT];
   const supervisor_service_t* sub = &s->svc[SUPERVISOR_SVC_SUBSCRIBER];
   memset(d, 0, sizeof(desire_t) * SUPERVISOR_SVC_COUNT);
 
+  bool mqttRuns = f->networkUp && m->status == SUPERVISOR_STATUS_RUNNING;
   d[SUPERVISOR_SVC_MQTT].want = f->networkUp;
-  d[SUPERVISOR_SVC_MQTT].restart = f->networkUp && m->status == SUPERVISOR_STATUS_RUNNING &&
-                                   m->startNetworkGen != f->networkGen;
-  d[SUPERVISOR_SVC_MQTT].restartReason = SUPERVISOR_REASON_NETWORK_RECONNECT;
+  if (mqttRuns && m->startNetworkGen != f->networkGen) {
+    d[SUPERVISOR_SVC_MQTT].restart = true;
+    d[SUPERVISOR_SVC_MQTT].restartReason = SUPERVISOR_REASON_NETWORK_RECONNECT;
+  } else if (mqttRuns && s->mqttAutoReconnect && !own_connection(m, f) && broker_wait_over(s, nowMs)) {
+    d[SUPERVISOR_SVC_MQTT].restart = true;
+    d[SUPERVISOR_SVC_MQTT].restartReason = SUPERVISOR_REASON_BROKER_UNREACHABLE;
+  }
 
   /* The broker session counts only if mqtt keeps running through this pass and
    * the connection was made by this mqtt task. */
-  bool mqttKeeps = d[SUPERVISOR_SVC_MQTT].want && m->status == SUPERVISOR_STATUS_RUNNING &&
-                   !d[SUPERVISOR_SVC_MQTT].restart;
-  bool sessionUp = mqttKeeps && f->mqttConnected && f->mqttGen != m->startMqttGen;
+  bool mqttKeeps = mqttRuns && !d[SUPERVISOR_SVC_MQTT].restart;
+  bool sessionUp = mqttKeeps && own_connection(m, f);
 
   d[SUPERVISOR_SVC_PUBLISHER].want = sessionUp;
   d[SUPERVISOR_SVC_SUBSCRIBER].want = sessionUp;
@@ -130,10 +156,23 @@ static void desires(const supervisor_t* s, const supervisor_facts_t* f, desire_t
 void system_supervisor_expire_backoff(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs) {
   if (s == NULL || f == NULL) return;
   desire_t d[SUPERVISOR_SVC_COUNT];
-  desires(s, f, d);
+  desires(s, f, nowMs, d);
   for (unsigned i = 0; i < SUPERVISOR_SVC_COUNT; i++) {
     supervisor_service_t* v = &s->svc[i];
     if (v->backoff && (!d[i].want || backoff_expired(v, nowMs))) v->backoff = false;
+  }
+}
+
+void system_supervisor_track_broker(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs) {
+  if (s == NULL || f == NULL) return;
+  supervisor_service_t* m = &s->svc[SUPERVISOR_SVC_MQTT];
+  bool waiting = s->mqttAutoReconnect && f->networkUp && m->status == SUPERVISOR_STATUS_RUNNING &&
+                 !own_connection(m, f);
+  if (!waiting) {
+    m->brokerDown = false;
+  } else if (!m->brokerDown) {
+    m->brokerDown = true;
+    m->brokerDownSinceMs = nowMs;
   }
 }
 
@@ -144,7 +183,7 @@ void system_supervisor_plan(const supervisor_t* s, const supervisor_facts_t* f, 
   if (s == NULL || f == NULL) return;
 
   desire_t d[SUPERVISOR_SVC_COUNT];
-  desires(s, f, d);
+  desires(s, f, nowMs, d);
 
   static const supervisor_service_id_t kStopOrder[SUPERVISOR_SVC_COUNT] = {
       SUPERVISOR_SVC_PUBLISHER, SUPERVISOR_SVC_SUBSCRIBER, SUPERVISOR_SVC_MQTT};
@@ -201,6 +240,7 @@ void system_supervisor_apply(supervisor_t* s, const supervisor_action_t* a, sys_
   if (result == SYS_OK) {
     v->failures = 0;
     v->backoff = false;
+    v->brokerDown = false; /* stopped, or a new session: the broker wait starts over */
     if (a->op == SUPERVISOR_OP_START) {
       v->status = SUPERVISOR_STATUS_RUNNING;
       v->startNetworkGen = f->networkGen;
@@ -264,6 +304,7 @@ uint8_t system_supervisor_reconcile(supervisor_t* s, const supervisor_facts_t* f
     s->seenValid = true;
   }
 
+  system_supervisor_track_broker(s, f, nowMs);
   system_supervisor_expire_backoff(s, f, nowMs);
   supervisor_plan_t plan;
   system_supervisor_plan(s, f, nowMs, &plan);
@@ -343,6 +384,7 @@ const char* system_supervisor_reason_name(supervisor_reason_t r) {
     case SUPERVISOR_REASON_RETRY_STOP: return "retry stop";
     case SUPERVISOR_REASON_NETWORK_RECONNECT: return "network reconnect";
     case SUPERVISOR_REASON_BROKER_RECONNECT: return "broker reconnect";
+    case SUPERVISOR_REASON_BROKER_UNREACHABLE: return "broker unreachable";
   }
   return "?";
 }

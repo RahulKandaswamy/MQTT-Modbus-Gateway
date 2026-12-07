@@ -36,6 +36,17 @@
  *               subscriptions (clean session).
  *   publisher   is not restarted on a reconnect: it holds no session state, it
  *               only enqueues to mqtt, which drops messages while disconnected.
+ *   mqtt        is also restarted (stop, then start with the same settings; no
+ *               re-init) when the user's MQTT auto-reconnect is on and the
+ *               network is up, mqtt runs, but no broker connection of this mqtt
+ *               task exists for SUPERVISOR_BROKER_RESTART_MS (ISS-043): recovers
+ *               an esp-mqtt client stuck in its reconnect loop. The wait is timed
+ *               by system_supervisor_track_broker() from the first pass that sees
+ *               the condition; any change of it (connected, network down, mqtt
+ *               stopped or restarted) ends the wait, so the next restart is at
+ *               least SUPERVISOR_BROKER_RESTART_MS after the previous one. With
+ *               auto-reconnect off nothing is done (the user's choice: mqtt stays
+ *               disconnected). A network reconnect restart takes precedence.
  *
  * Plan order: stops first (publisher, subscriber, mqtt), then starts (mqtt,
  * publisher, subscriber). A service is never started while its stop is
@@ -124,16 +135,29 @@ typedef struct {
   uint32_t retryAtMs;       /* no start before this time, if backoff */
   bool backoff;
   bool unavailableReported;
+  /* mqtt only: running without a broker connection of its own since
+   * brokerDownSinceMs (valid while brokerDown). */
+  bool brokerDown;
+  uint32_t brokerDownSinceMs;
 } supervisor_service_t;
 
 typedef struct {
   supervisor_service_t svc[SUPERVISOR_SVC_COUNT];
   supervisor_facts_t seen; /* facts of the previous pass (change reports) */
   bool seenValid;
+  bool mqttAutoReconnect; /* user's MQTT auto-reconnect setting (fixed after boot) */
 } supervisor_t;
 
-/* Every service STOPPED, no failures, nothing seen. */
+/* Restart mqtt after this long without a broker connection (auto-reconnect on,
+ * network up, mqtt running). Owner decision, ISS-043. */
+#define SUPERVISOR_BROKER_RESTART_MS 300000u
+
+/* Every service STOPPED, no failures, nothing seen, auto-reconnect off. */
 void system_supervisor_reset(supervisor_t* s);
+
+/* Set the user's MQTT auto-reconnect setting (mqtt_config_t.autoReconnect).
+ * Off: the broker-unreachable restart never fires. Call once after reset. */
+void system_supervisor_set_mqtt_auto_reconnect(supervisor_t* s, bool on);
 
 /* Merge the module's real state into the supervisor's view:
  *   UNINITIALISED -> UNAVAILABLE
@@ -151,7 +175,9 @@ typedef enum {
   SUPERVISOR_REASON_NOT_WANTED,        /* stop: should not run */
   SUPERVISOR_REASON_RETRY_STOP,        /* stop: the previous stop failed */
   SUPERVISOR_REASON_NETWORK_RECONNECT, /* mqtt restart: network went down and up */
-  SUPERVISOR_REASON_BROKER_RECONNECT   /* subscriber restart: new broker connection */
+  SUPERVISOR_REASON_BROKER_RECONNECT,  /* subscriber restart: new broker connection */
+  SUPERVISOR_REASON_BROKER_UNREACHABLE /* mqtt restart: no broker connection for
+                                          SUPERVISOR_BROKER_RESTART_MS */
 } supervisor_reason_t;
 
 typedef struct {
@@ -181,6 +207,15 @@ void system_supervisor_plan(const supervisor_t* s, const supervisor_facts_t* f, 
  * not wanted for facts f. Called by reconcile before planning, every pass, so
  * retryAtMs is never compared after the 2^31 ms wrap window (~24.8 days). */
 void system_supervisor_expire_backoff(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs);
+
+/* Time the broker-unreachable wait of mqtt. Starts it (brokerDownSinceMs =
+ * nowMs) on the first pass with auto-reconnect on, network up, mqtt RUNNING and
+ * no broker connection made by this mqtt task (facts not connected, or the
+ * CONNECTED is from before mqtt's start); clears it otherwise. Called by
+ * reconcile after sync and before planning, every pass, so the wait never
+ * outlives SUPERVISOR_BROKER_RESTART_MS by more than one pass and the elapsed
+ * time (nowMs - brokerDownSinceMs, unsigned) is safe across the millis wrap. */
+void system_supervisor_track_broker(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs);
 
 /* true if action a must be skipped because an earlier action of this pass
  * failed (failedMask: bit per service). */
@@ -233,7 +268,7 @@ typedef struct {
 } supervisor_io_t;
 
 /* One reconcile pass: sync every service from io->get_state, report changed
- * facts, expire backoffs, plan, report newly unavailable services, execute the plan in order
+ * facts, time the broker wait, expire backoffs, plan, report newly unavailable services, execute the plan in order
  * (skipping per system_supervisor_skip) and apply each result. f is the
  * snapshot for the whole pass. Returns the number of failed calls. */
 uint8_t system_supervisor_reconcile(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs,

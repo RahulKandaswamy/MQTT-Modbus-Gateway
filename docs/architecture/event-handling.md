@@ -97,11 +97,11 @@ went up, so the supervisor still knows the link was renewed and MQTT must reconn
 
 The supervisor task (`src/system_supervisor.cpp`) wakes up on every notify, and at least once a
 second. It copies the facts and decides with fixed rules (pure code in
-`src/system_supervisor_plan.cpp`, 43 host tests):
+`src/system_supervisor_plan.cpp`, 56 host tests):
 
 | Service | Should run when |
 |---|---|
-| MQTT client | the network is up |
+| MQTT client | the network is up; restarted (same settings) if auto-reconnect is on and the broker stayed unreachable for 5 min (ADR 0014) |
 | publisher | MQTT runs **and** the broker is connected (by this MQTT client, not an older one) |
 | subscriber | same as publisher; restarted after every new broker connection, so subscriptions are renewed |
 
@@ -157,6 +157,7 @@ every second, so only a call that truly hangs trips its watchdog.
 | | Before | Now |
 |---|---|---|
 | A hung supervisor or service | nothing noticed; the gateway looked alive and sent no data | restart within the limit, crash counted, safe mode after 3 in a row |
+| A hung library task (eModbus worker) | nothing noticed; old values published as valid | values expire after their maximum age; a Modbus worker silent while requests wait restarts the gateway (ADR 0014) |
 
 ---
 

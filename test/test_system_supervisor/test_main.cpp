@@ -29,6 +29,8 @@ static supervisor_report_t gLastRecovered;
 static supervisor_service_id_t gLastUnavailable;
 static int gRetryStopActions; // ACTION reports with reason RETRY_STOP
 static bool gConnectOnMqttStart; // fake mqtt start delivers CONNECTED to the live facts
+static supervisor_action_t gActions[8]; // ACTION reports of the last pass()
+static int gActionCount;
 
 static supervisor_facts_t gFacts;  // live facts, as written by the event handler
 
@@ -86,6 +88,12 @@ static void fake_report(const supervisor_report_t* r, void*) {
   if (r->kind == SUPERVISOR_REPORT_RECOVERED) gLastRecovered = *r;
   if (r->kind == SUPERVISOR_REPORT_UNAVAILABLE) gLastUnavailable = r->svc;
   if (r->kind == SUPERVISOR_REPORT_ACTION && r->reason == SUPERVISOR_REASON_RETRY_STOP) gRetryStopActions++;
+  if (r->kind == SUPERVISOR_REPORT_ACTION && gActionCount < 8) {
+    gActions[gActionCount].svc = r->svc;
+    gActions[gActionCount].op = r->op;
+    gActions[gActionCount].reason = r->reason;
+    gActionCount++;
+  }
 }
 
 static const supervisor_io_t kIo = {fake_get_state, fake_call, fake_report, NULL};
@@ -98,6 +106,7 @@ static void ev(supervisor_event_t e) { system_supervisor_facts_apply(&gFacts, e)
 // One pass on a snapshot of the facts, like the adapter; returns the calls made.
 static const char* pass(void) {
   gCalls[0] = '\0';
+  gActionCount = 0;
   supervisor_facts_t snap = gFacts;
   system_supervisor_reconcile(&gSup, &snap, gNow, &kIo);
   return gCalls;
@@ -133,6 +142,7 @@ void setUp(void) {
   gLastUnavailable = SUPERVISOR_SVC_COUNT;
   gRetryStopActions = 0;
   gConnectOnMqttStart = false;
+  gActionCount = 0;
   gNow = 1000;
 }
 void tearDown(void) { TEST_ASSERT_EQUAL_MESSAGE(0, gViolations, "start while alive or without mqtt"); }
@@ -666,7 +676,287 @@ void test_apply_start_records_generations(void) {
   TEST_ASSERT_EQUAL_UINT32(3, gSup.svc[SUPERVISOR_SVC_MQTT].startMqttGen);
 }
 
+// ------------------------------------------------------------ broker unreachable (ISS-043)
+
+// Passes every second (the supervisor tick) until gNow == untilMs, each one
+// expected to do nothing. Wrap-safe: untilMs may be past the millis wrap.
+static void quiet_until(uint32_t untilMs) {
+  while (gNow != untilMs) {
+    uint32_t left = untilMs - gNow;
+    gNow += left < 1000u ? left : 1000u;
+    TEST_ASSERT_EQUAL_STRING("", pass());
+  }
+}
+
+// Auto-reconnect on, network up, mqtt started, no broker connection. Returns
+// the time of the pass after the start, where the broker wait begins.
+static uint32_t mqtt_up_without_broker(void) {
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, true);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_TRUE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  TEST_ASSERT_EQUAL_UINT32(gNow, gSup.svc[SUPERVISOR_SVC_MQTT].brokerDownSinceMs);
+  return gNow;
+}
+
+static void assert_actions(supervisor_reason_t stopReason, supervisor_reason_t startReason) {
+  TEST_ASSERT_EQUAL(2, gActionCount);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, gActions[0].svc);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_STOP, gActions[0].op);
+  TEST_ASSERT_EQUAL(stopReason, gActions[0].reason);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, gActions[1].svc);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_START, gActions[1].op);
+  TEST_ASSERT_EQUAL(startReason, gActions[1].reason);
+}
+
+static void assert_broker_restart(void) {
+  TEST_ASSERT_EQUAL_STRING("-mqtt +mqtt ", pass());
+  assert_actions(SUPERVISOR_REASON_BROKER_UNREACHABLE, SUPERVISOR_REASON_BROKER_UNREACHABLE);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);  // wait starts over
+}
+
+void test_broker_unreachable_restarts_mqtt_after_5_minutes_and_again_5_minutes_later(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);  // 4:59.999: nothing
+  gNow = t0 + SUPERVISOR_BROKER_RESTART_MS;              // 5:00
+  assert_broker_restart();
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+
+  // Still no broker: the wait restarts from the first pass after the new start.
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  uint32_t t1 = gNow;
+  TEST_ASSERT_EQUAL_UINT32(t1, gSup.svc[SUPERVISOR_SVC_MQTT].brokerDownSinceMs);
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+
+  TEST_ASSERT_EQUAL(3, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_EQUAL(2, gFake[SUPERVISOR_SVC_MQTT].stops);
+  // Only mqtt is touched: publisher and subscriber were never called.
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_PUBLISHER].calls);
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_SUBSCRIBER].calls);
+}
+
+void test_broker_restart_plan_is_mqtt_stop_then_start(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  supervisor_plan_t p;
+  system_supervisor_plan(&gSup, &gFacts, t0 + SUPERVISOR_BROKER_RESTART_MS - 1u, &p);
+  TEST_ASSERT_EQUAL(0, p.count);
+  system_supervisor_plan(&gSup, &gFacts, t0 + SUPERVISOR_BROKER_RESTART_MS, &p);
+  TEST_ASSERT_EQUAL(2, p.count);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, p.actions[0].svc);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_STOP, p.actions[0].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_BROKER_UNREACHABLE, p.actions[0].reason);
+  TEST_ASSERT_EQUAL(SUPERVISOR_SVC_MQTT, p.actions[1].svc);
+  TEST_ASSERT_EQUAL(SUPERVISOR_OP_START, p.actions[1].op);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_BROKER_UNREACHABLE, p.actions[1].reason);
+}
+
+void test_broker_connected_before_5_minutes_clears_the_wait(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1000u);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  gNow += 999;
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  quiet_until(gNow + 2u * SUPERVISOR_BROKER_RESTART_MS);  // connected: never restarted
+
+  // The broker drops: publisher/subscriber stop, mqtt keeps reconnecting by
+  // itself; a fresh 5 min wait starts at this pass.
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("-pub -sub ", pass());
+  uint32_t t1 = gNow;
+  TEST_ASSERT_EQUAL_UINT32(t1, gSup.svc[SUPERVISOR_SVC_MQTT].brokerDownSinceMs);
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+  TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_PUBLISHER].starts);
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_SUBSCRIBER].starts);
+
+  // The restarted client connects: publisher and subscriber come back.
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+}
+
+void test_connected_broker_is_never_restarted(void) {
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, true);
+  bring_all_up();
+  quiet_until(gNow + 3600000u);  // 1 h connected
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+}
+
+void test_network_down_during_broker_wait_stops_mqtt_and_clears_the_wait(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + 200000u);
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("-mqtt ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_NOT_WANTED, gActions[0].reason);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  quiet_until(gNow + 200000u);  // network away: nothing
+
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());  // fresh wait from here, not from t0
+  uint32_t t1 = gNow;
+  TEST_ASSERT_EQUAL_UINT32(t1, gSup.svc[SUPERVISOR_SVC_MQTT].brokerDownSinceMs);
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+}
+
+void test_network_flap_during_broker_wait_restarts_once_for_the_network(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  // Wait over and network flapped in the same pass: one restart, network reason.
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  gNow += 1;
+  TEST_ASSERT_EQUAL_STRING("-mqtt +mqtt ", pass());
+  assert_actions(SUPERVISOR_REASON_NETWORK_RECONNECT, SUPERVISOR_REASON_NETWORK_RECONNECT);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  uint32_t t1 = gNow;
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+}
+
+void test_auto_reconnect_off_never_restarts_mqtt(void) {
+  // setUp: system_supervisor_reset() leaves auto-reconnect off.
+  TEST_ASSERT_FALSE(gSup.mqttAutoReconnect);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  quiet_until(gNow + 3600000u);  // broker down for 1 h
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_MQTT].stops);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+}
+
+void test_auto_reconnect_switched_off_ends_the_wait(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, false);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  quiet_until(t0 + 2u * SUPERVISOR_BROKER_RESTART_MS);
+  TEST_ASSERT_EQUAL(1, gFake[SUPERVISOR_SVC_MQTT].starts);
+}
+
+void test_broker_restart_failed_stop_stays_pending_and_is_retried(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gFake[SUPERVISOR_SVC_MQTT].stopFailuresLeft = 1;
+  gNow = t0 + SUPERVISOR_BROKER_RESTART_MS;
+  TEST_ASSERT_EQUAL_STRING("-mqtt! ", pass());  // start skipped
+  TEST_ASSERT_EQUAL(SUPERVISOR_STATUS_STOP_PENDING, gSup.svc[SUPERVISOR_SVC_MQTT].status);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_BROKER_UNREACHABLE, gLastFailed.reason);
+  TEST_ASSERT_EQUAL(SYS_ERR_TIMEOUT, gLastFailed.status);
+
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("-mqtt +mqtt ", pass());
+  assert_actions(SUPERVISOR_REASON_RETRY_STOP, SUPERVISOR_REASON_WANTED);
+  TEST_ASSERT_EQUAL(1, gReports[SUPERVISOR_REPORT_RECOVERED]);
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  uint32_t t1 = gNow;
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_PUBLISHER].calls);
+  TEST_ASSERT_EQUAL(0, gFake[SUPERVISOR_SVC_SUBSCRIBER].calls);
+}
+
+void test_broker_restart_failed_start_backs_off_then_waits_again(void) {
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_ERR_NO_MEMORY;
+  gNow = t0 + SUPERVISOR_BROKER_RESTART_MS;
+  TEST_ASSERT_EQUAL_STRING("-mqtt +mqtt! ", pass());
+  TEST_ASSERT_TRUE(gSup.svc[SUPERVISOR_SVC_MQTT].backoff);
+  gNow += 500;
+  TEST_ASSERT_EQUAL_STRING("", pass());  // inside the 1 s backoff
+  TEST_ASSERT_FALSE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  gFake[SUPERVISOR_SVC_MQTT].startResult = SYS_OK;
+  gNow += 500;
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_WANTED, gActions[0].reason);
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  uint32_t t1 = gNow;
+  quiet_until(t1 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t1 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+}
+
+void test_broker_wait_survives_millis_wrap(void) {
+  gNow = 0xFFFF0000u;  // the wait starts ~65 s before the wrap
+  uint32_t t0 = mqtt_up_without_broker();
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);  // wraps on the way
+  TEST_ASSERT_TRUE(gNow < t0);
+  gNow = t0 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+}
+
+void test_stale_connected_from_before_the_start_counts_as_no_broker(void) {
+  // CONNECTED recorded before mqtt started (an older session; its DISCONNECTED
+  // lost or not yet seen): not a connection of this mqtt task.
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, true);
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  uint32_t t0 = gNow;
+  TEST_ASSERT_TRUE(gSup.svc[SUPERVISOR_SVC_MQTT].brokerDown);
+  quiet_until(t0 + SUPERVISOR_BROKER_RESTART_MS - 1u);
+  gNow = t0 + SUPERVISOR_BROKER_RESTART_MS;
+  assert_broker_restart();
+}
+
+void test_track_broker_rules(void) {
+  supervisor_service_t* m = &gSup.svc[SUPERVISOR_SVC_MQTT];
+  ev(SUPERVISOR_EVENT_NETWORK_UP);
+  m->status = SUPERVISOR_STATUS_RUNNING;  // started at mqttGen 0
+  system_supervisor_track_broker(&gSup, &gFacts, 100);
+  TEST_ASSERT_FALSE(m->brokerDown);  // auto-reconnect off
+  system_supervisor_set_mqtt_auto_reconnect(&gSup, true);
+  system_supervisor_track_broker(&gSup, &gFacts, 100);
+  TEST_ASSERT_TRUE(m->brokerDown);
+  TEST_ASSERT_EQUAL_UINT32(100, m->brokerDownSinceMs);
+  system_supervisor_track_broker(&gSup, &gFacts, 5000);
+  TEST_ASSERT_EQUAL_UINT32(100, m->brokerDownSinceMs);  // keeps the first time
+  ev(SUPERVISOR_EVENT_MQTT_CONNECTED);
+  system_supervisor_track_broker(&gSup, &gFacts, 5100);
+  TEST_ASSERT_FALSE(m->brokerDown);  // connected
+  ev(SUPERVISOR_EVENT_MQTT_DISCONNECTED);
+  system_supervisor_track_broker(&gSup, &gFacts, 6000);
+  TEST_ASSERT_EQUAL_UINT32(6000, m->brokerDownSinceMs);
+  m->status = SUPERVISOR_STATUS_STOP_PENDING;
+  system_supervisor_track_broker(&gSup, &gFacts, 6100);
+  TEST_ASSERT_FALSE(m->brokerDown);  // not running
+  m->status = SUPERVISOR_STATUS_RUNNING;
+  ev(SUPERVISOR_EVENT_NETWORK_DOWN);
+  system_supervisor_track_broker(&gSup, &gFacts, 6200);
+  TEST_ASSERT_FALSE(m->brokerDown);  // network down
+  system_supervisor_track_broker(NULL, &gFacts, 0);  // must not crash
+  system_supervisor_track_broker(&gSup, NULL, 0);
+  system_supervisor_set_mqtt_auto_reconnect(NULL, true);
+}
+
 void test_names(void) {
+  TEST_ASSERT_EQUAL_STRING("broker unreachable", system_supervisor_reason_name(SUPERVISOR_REASON_BROKER_UNREACHABLE));
   TEST_ASSERT_EQUAL_STRING("mqtt", system_supervisor_service_name(SUPERVISOR_SVC_MQTT));
   TEST_ASSERT_EQUAL_STRING("publisher", system_supervisor_service_name(SUPERVISOR_SVC_PUBLISHER));
   TEST_ASSERT_EQUAL_STRING("subscriber", system_supervisor_service_name(SUPERVISOR_SVC_SUBSCRIBER));
@@ -718,6 +1008,19 @@ int main(int, char**) {
   RUN_TEST(test_uninitialised_publisher_subscriber_still_runs);
   RUN_TEST(test_skip_rules);
   RUN_TEST(test_apply_start_records_generations);
+  RUN_TEST(test_broker_unreachable_restarts_mqtt_after_5_minutes_and_again_5_minutes_later);
+  RUN_TEST(test_broker_restart_plan_is_mqtt_stop_then_start);
+  RUN_TEST(test_broker_connected_before_5_minutes_clears_the_wait);
+  RUN_TEST(test_connected_broker_is_never_restarted);
+  RUN_TEST(test_network_down_during_broker_wait_stops_mqtt_and_clears_the_wait);
+  RUN_TEST(test_network_flap_during_broker_wait_restarts_once_for_the_network);
+  RUN_TEST(test_auto_reconnect_off_never_restarts_mqtt);
+  RUN_TEST(test_auto_reconnect_switched_off_ends_the_wait);
+  RUN_TEST(test_broker_restart_failed_stop_stays_pending_and_is_retried);
+  RUN_TEST(test_broker_restart_failed_start_backs_off_then_waits_again);
+  RUN_TEST(test_broker_wait_survives_millis_wrap);
+  RUN_TEST(test_stale_connected_from_before_the_start_counts_as_no_broker);
+  RUN_TEST(test_track_broker_rules);
   RUN_TEST(test_names);
   return UNITY_END();
 }
