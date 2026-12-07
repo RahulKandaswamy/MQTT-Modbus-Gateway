@@ -6,8 +6,10 @@
 #include "tag_runtime_limit.h"  // generic log rate limiter (host-tested)
 #include "logger.h"
 #include "modbus_codec.h"
+#include "modbus_liveness.h"   // "worker hung" rule (host-tested, ISS-043)
 #include "system_events.h"
 #include "event_service.h"
+#include "system_health.h"     // system_restart()
 
 #define MODULE "MODBUS"
 
@@ -35,6 +37,55 @@ static portMUX_TYPE gDecodeLogMux = portMUX_INITIALIZER_UNLOCKED;
 static tag_runtime_limit_t gReadRefusedLogLimit;
 static portMUX_TYPE gReadRefusedLogMux = portMUX_INITIALIZER_UNLOCKED;
 
+/* Rate limit of the read-path lines that repeat every scan while the cause
+ * lasts (ISS-043): eModbus refused the request (addRequest error, e.g.
+ * REQUEST_QUEUE_FULL while the worker hangs) and "not initialised" (Modbus
+ * init failed at boot, ISS-031). One limiter each for all tags; written under
+ * its spinlock (modbus_read_request() is public, any task may call it). */
+#define MODBUS_READ_FAIL_LOG_INTERVAL_MS 10000u
+static tag_runtime_limit_t gAddRequestLogLimit;
+static portMUX_TYPE gAddRequestLogMux = portMUX_INITIALIZER_UNLOCKED;
+static tag_runtime_limit_t gNotInitLogLimit;
+static portMUX_TYPE gNotInitLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Liveness of the eModbus worker (ISS-043, modbus_liveness.h): millis() of
+ * its last progress. Written by the worker (every onData / onError) and by
+ * modbus_check_liveness() on the dispatcher task (whenever no request is
+ * pending), so it is accessed under a spinlock (a plain store would do on
+ * this CPU; the spinlock makes the two writers explicit). */
+static uint32_t gLastProgressMs = 0;
+
+/* The callback term of the limit (MODBUS_LIVENESS_CALLBACK_MS) assumes one
+ * log line costs 2 x LOGGER_LOCK_TIMEOUT_MS. Its event_post() wait mirrors
+ * eventPostTicksPeriod (500 ms, private to src/event_service.cpp): keep them
+ * equal until that wait is exported. */
+static_assert(MODBUS_LIVENESS_LOG_LINE_MS >= 2u * LOGGER_LOCK_TIMEOUT_MS,
+              "the Modbus liveness callback term must cover one log line");
+static portMUX_TYPE gProgressMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void note_progress(uint32_t now){
+  portENTER_CRITICAL(&gProgressMux);
+  gLastProgressMs = now;
+  portEXIT_CRITICAL(&gProgressMux);
+}
+
+static uint32_t last_progress(void){
+  portENTER_CRITICAL(&gProgressMux);
+  uint32_t last = gLastProgressMs;
+  portEXIT_CRITICAL(&gProgressMux);
+  return last;
+}
+
+/* Records one event on a shared limiter; true if it should be logged now. */
+static bool limit_take(tag_runtime_limit_t* lim, portMUX_TYPE* mux, uint32_t intervalMs,
+                       uint32_t* suppressed){
+  uint32_t now = millis();
+  portENTER_CRITICAL(mux);
+  bool report = tag_runtime_limit_take(lim, now, intervalMs, suppressed);
+  portEXIT_CRITICAL(mux);
+  return report;
+}
+
 /* Dispatcher task (not under any lock): logs a refused read, rate-limited. */
 static void log_read_refused(const tag_config_t* tag, const char* reason){
   uint32_t now = millis();
@@ -53,6 +104,8 @@ static void log_read_refused(const tag_config_t* tag, const char* reason){
 
 /* eModbus worker task (a callback: no blocking beyond the bounded logger). */
 void on_modbus_data(ModbusMessage response, uint32_t token){
+  note_progress(millis());  // any reply, even for an unknown token, is progress
+
   const tag_config_t* tag = tag_find_by_id(token);
   if(tag == NULL){
     LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu", token);
@@ -111,6 +164,8 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
 }
 
 void on_modbus_error(Error error, uint32_t token) {
+  note_progress(millis());  // a timeout or exception still ends a request
+
   LOG_ERROR(MODULE, "token %u, Modbus error: %u - %s", token, (int)error, (const char*)ModbusError(error));
   
   if(gModbusCommHealthy) {
@@ -182,16 +237,54 @@ sys_status_t modbus_init(const modbus_config_t* cfg){
   modbus.setTimeout(gConfig.timeoutMs);
   modbus.onDataHandler(&on_modbus_data);
   modbus.onErrorHandler(&on_modbus_error);
+  note_progress(millis());  // nothing pending yet: the liveness clock starts now
   modbus.begin(Serial1, 0);
   
   gInitialized = true;
-  LOG_INFO(MODULE, "Initialized success");
+  LOG_INFO(MODULE, "Initialized success (%lu baud, timeout %lu ms; worker restarted as hung "
+           "after %lu ms without a reply while requests wait)",
+           (unsigned long)gConfig.baudrate, (unsigned long)gConfig.timeoutMs,
+           (unsigned long)modbus_liveness_limit_ms(gConfig.timeoutMs, gConfig.baudrate));
   return SYS_OK;
+}
+
+void modbus_check_liveness(void){
+  if(!gInitialized) return;
+
+  // Order matters: the stamp is read before the time, so a callback that
+  // stamps in between can only make the silence look shorter, never wrap it.
+  const uint32_t last = last_progress();
+  // Unlocked std::queue::size() in eModbus (see modbus_service.h): may be
+  // off while the worker pops; the rule tolerates one wrong read.
+  const uint32_t pending = modbus.pendingRequests();
+  const uint32_t now = millis();
+
+  if(pending == 0){
+    // Idle bus: healthy. The dispatcher (this task) is the only producer, so
+    // no request can be added before this store.
+    note_progress(now);
+    return;
+  }
+  if(!modbus_liveness_stuck(now, last, pending, gConfig.timeoutMs, gConfig.baudrate)) return;
+
+  LOG_ERROR(MODULE, "eModbus worker hung: %lu requests pending, no reply for %lu ms "
+            "(timeout %lu ms, %lu baud, limit %lu ms), restarting",
+            (unsigned long)pending, (unsigned long)(now - last),
+            (unsigned long)gConfig.timeoutMs, (unsigned long)gConfig.baudrate,
+            (unsigned long)modbus_liveness_limit_ms(gConfig.timeoutMs, gConfig.baudrate));
+  system_restart(SYSTEM_RESTART_HEALTH_WATCHDOG, "modbus");  // does not return
 }
 
 sys_status_t modbus_read_request(const protocol_request_t* request){
   if(!gInitialized) {
-    LOG_ERROR(MODULE, "Invalid state");
+    // Repeats every scan for every Modbus tag when init failed: rate-limited.
+    uint32_t suppressed = 0;
+    if(limit_take(&gNotInitLogLimit, &gNotInitLogMux, MODBUS_READ_FAIL_LOG_INTERVAL_MS, &suppressed)){
+      LOG_ERROR(MODULE, "Not initialised, read request for tag %s not sent "
+                "(%lu more since last report)",
+                (request != NULL && request->tag != NULL) ? request->tag->name : "?",
+                (unsigned long)suppressed);
+    }
     return SYS_ERR_INVALID_STATE;
   }
   if(request == NULL || request->tag == NULL) {
@@ -230,8 +323,16 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   }
 
   if(err != SUCCESS){
-    LOG_ERROR(MODULE, "Error creating read request for tag %s: %02X - %s",
-              request->tag->name, (int)err, (const char *)ModbusError(err));
+    // E.g. REQUEST_QUEUE_FULL while the worker is slow or hung: repeats every
+    // scan for every tag, so rate-limited.
+    uint32_t suppressed = 0;
+    if(limit_take(&gAddRequestLogLimit, &gAddRequestLogMux, MODBUS_READ_FAIL_LOG_INTERVAL_MS,
+                  &suppressed)){
+      LOG_ERROR(MODULE, "Read request for tag %s not queued: %02X - %s "
+                "(%lu more since last report)",
+                request->tag->name, (int)err, (const char *)ModbusError(err),
+                (unsigned long)suppressed);
+    }
     return SYS_ERR_FAIL;
   }
   return SYS_OK;

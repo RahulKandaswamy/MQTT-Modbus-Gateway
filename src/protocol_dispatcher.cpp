@@ -1,9 +1,12 @@
 #include "protocol_dispatcher.h"
+#include "acquisition.h"
 #include "modbus_service.h"
+#include "modbus_liveness.h"
 #include "logger.h"
 #include "system_service.h"
 #include "system_task.h"
 #include "system_watch.h"
+#include "tag_runtime_limit.h"  // generic log rate limiter (host-tested)
 
 #define MODULE "PROTOCOL-DISPATCHER"
 
@@ -11,35 +14,51 @@
  * go unnoticed while no request arrives (stop() cannot wake a queue receive). */
 #define DISPATCHER_RX_TIMEOUT_MS 1000u
 
+/* One log line: a logger mutex wait plus one blocked HWCDC write (default tx
+ * timeout 100 ms = LOGGER_LOCK_TIMEOUT_MS). */
+#define DISPATCHER_LOG_LINE_MS (2u * LOGGER_LOCK_TIMEOUT_MS)
+
 /* Log lines one dispatch can write at most (a failed Modbus write: "Dispatching
  * MODBUS write", the modbus_service lock-timeout or write-error line, "Modbus
  * write failed"; a system read: the system_service line, a full acquisition
- * queue, "System read failed"), each counted as a logger mutex wait plus one
- * blocked HWCDC write (default tx timeout 100 ms = LOGGER_LOCK_TIMEOUT_MS). */
+ * queue, "System read failed"; a failed Modbus read: one rate-limited
+ * modbus_service line, then a full acquisition queue for the failure reply). */
 #define DISPATCHER_LOG_LINES_PER_REQUEST 3u
 
 /* Longest single dispatch: a Modbus request whose modbus_lock() times out
  * (MODBUS_LOCK_TIMEOUT_MS; eModbus addRequest() itself only queues, us) plus
- * the log lines. A system read does not block (acquisition_post_response()
- * sends with 0 wait). */
+ * the log lines. A system read and the failure reply of a Modbus read do not
+ * block (acquisition_post_response() sends with 0 wait). */
 #define DISPATCHER_LONGEST_DISPATCH_MS (MODBUS_LOCK_TIMEOUT_MS + \
-                                        DISPATCHER_LOG_LINES_PER_REQUEST * 2u * LOGGER_LOCK_TIMEOUT_MS)
+                                        DISPATCHER_LOG_LINES_PER_REQUEST * DISPATCHER_LOG_LINE_MS)
+
+/* modbus_check_liveness() once per loop pass (ISS-043): microseconds, or one
+ * ERROR line followed by system_restart(), which does not return (the RTC
+ * watchdog it arms bounds that). Counted as the line. */
+#define DISPATCHER_LIVENESS_CHECK_MS DISPATCHER_LOG_LINE_MS
 
 /* Longest legitimate gap between two system_task_should_run(&gTask) calls:
- * one receive that waits almost its full timeout, then one dispatch: 2.6 s. */
-#define DISPATCHER_LONGEST_GAP_MS (DISPATCHER_RX_TIMEOUT_MS + DISPATCHER_LONGEST_DISPATCH_MS)
+ * the liveness check, one receive that waits almost its full timeout, then
+ * one dispatch: 2.8 s. */
+#define DISPATCHER_LONGEST_GAP_MS (DISPATCHER_LIVENESS_CHECK_MS + DISPATCHER_RX_TIMEOUT_MS + \
+                                   DISPATCHER_LONGEST_DISPATCH_MS)
 
 /* Bound for protocol_dispatcher_stop(): the task notices a stop within one
- * gap (2.6 s); 4 s leaves 1.4 s for scheduling on a busy core 1. Not covered:
+ * gap (2.8 s); 4 s leaves 1.2 s for scheduling on a busy core 1. Not covered:
  * a log line blocked longer on USB-CDC (ISS-024); stop() then returns
  * SYS_ERR_TIMEOUT and can be called again. */
 #define DISPATCHER_STOP_TIMEOUT_MS 4000u
 
-/* Software watchdog (ISS-005): 10 s, about 4x the longest gap (2.6 s, all
+/* Software watchdog (ISS-005): 10 s, about 3.5x the longest gap (2.8 s, all
  * bounded waits; normally one receive timeout or microseconds per request).
  * Restarts on a hang in eModbus addRequest(), the logger, or a loop that stops
  * checking the run flag. */
 #define DISPATCHER_WATCH_BUDGET_MS 10000u
+
+/* "Queue full" / "not running" in protocol_dispatcher_post() repeat for every
+ * tag of every scan while the cause lasts: logged at most once per this
+ * interval, with the number left out (ISS-043). */
+#define DISPATCHER_POST_LOG_INTERVAL_MS 10000u
 
 static_assert(DISPATCHER_RX_TIMEOUT_MS <= 1000u,
               "service queue waits must stay short (firmware-conventions §2)");
@@ -54,10 +73,37 @@ static_assert(DISPATCHER_WATCH_BUDGET_MS > DISPATCHER_STOP_TIMEOUT_MS,
 static_assert(DISPATCHER_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
               DISPATCHER_WATCH_BUDGET_MS <= SYSTEM_WATCH_MAX_BUDGET_MS,
               "system_task_set_watch rejects this budget");
+/* The liveness check runs once per loop pass, so its idle stamp can be up to
+ * one gap old when this task queues the next request; the "hung" limit counts
+ * MODBUS_LIVENESS_IDLE_STAMP_MAX_AGE_MS for that. */
+static_assert(DISPATCHER_LONGEST_GAP_MS <= MODBUS_LIVENESS_IDLE_STAMP_MAX_AGE_MS,
+              "the Modbus liveness limit must cover the age of the dispatcher's idle stamp");
 
 static QueueHandle_t gQueue = NULL;
 static system_task_t gTask;
 static protocol_dispatcher_state_t gState = PROTOCOL_DISPATCHER_STATE_DEINITIALIZED;
+
+/* Rate limits of the protocol_dispatcher_post() lines; producers are the
+ * acquisition and subscriber tasks, so each is written under its spinlock. */
+static tag_runtime_limit_t gNotRunningLogLimit;
+static portMUX_TYPE gNotRunningLogMux = portMUX_INITIALIZER_UNLOCKED;
+static tag_runtime_limit_t gQueueFullLogLimit;
+static portMUX_TYPE gQueueFullLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Records one event on a shared limiter; true if it should be logged now
+ * (*suppressed = events left out since the last line). */
+static bool post_log_take(tag_runtime_limit_t* lim, portMUX_TYPE* mux, uint32_t* suppressed){
+  uint32_t now = millis();
+  portENTER_CRITICAL(mux);
+  bool report = tag_runtime_limit_take(lim, now, DISPATCHER_POST_LOG_INTERVAL_MS, suppressed);
+  portEXIT_CRITICAL(mux);
+  return report;
+}
+
+static const char* request_tag_name(const protocol_request_t *request){
+  return (request != NULL && request->tag != NULL && request->tag->name != NULL)
+             ? request->tag->name : "?";
+}
 
 protocol_dispatcher_state_t protocol_dispatcher_get_state(){
   return gState;
@@ -68,7 +114,11 @@ sys_status_t protocol_dispatcher_post(const protocol_request_t *request){
   // was created and stays RUNNING during a stop, when nobody drains the queue.
   // False before init (gTask not initialised).
   if(!system_task_should_run(&gTask) || gQueue == NULL){
-    LOG_ERROR(MODULE, "Invalid state");
+    uint32_t suppressed = 0;
+    if(post_log_take(&gNotRunningLogLimit, &gNotRunningLogMux, &suppressed)){
+      LOG_ERROR(MODULE, "Not running, request for tag %s refused (%lu more since last report)",
+                request_tag_name(request), (unsigned long)suppressed);
+    }
     return SYS_ERR_INVALID_STATE;
   }
 
@@ -78,11 +128,29 @@ sys_status_t protocol_dispatcher_post(const protocol_request_t *request){
   }
 
   if(xQueueSend(gQueue, request, pdMS_TO_TICKS(PROTOCOL_DISPATCHER_POST_WAIT_MS)) != pdPASS){
-    LOG_WARN(MODULE, "Queue full");
+    uint32_t suppressed = 0;
+    if(post_log_take(&gQueueFullLogLimit, &gQueueFullLogMux, &suppressed)){
+      LOG_WARN(MODULE, "Queue full, request for tag %s refused (%lu more since last report)",
+               request->tag->name, (unsigned long)suppressed);
+    }
     return SYS_ERR_BUSY;
   }
 
   return SYS_OK;
+}
+
+/* A Modbus read request failed before it reached the bus (refused function
+ * code or type, Modbus lock timeout, eModbus refused it, Modbus not
+ * initialised): no reply will ever come for it, so tell acquisition now and
+ * the tag is marked invalid at once (ISS-043). Non-blocking; if acquisition's
+ * queue is full (logged there, rate-limited) or it is stopping, the failure is
+ * dropped and the value age limit invalidates the tag later. */
+static void post_read_failure(const tag_config_t *tag){
+  protocol_response_t resp;
+  memset(&resp, 0, sizeof(resp));
+  resp.tagId = tag->tagId;
+  resp.status = SYS_ERR_FAIL;
+  (void)acquisition_post_response(&resp);
 }
 
 /* One request. Every failure path logs its own line (with the tag name where
@@ -102,6 +170,9 @@ static sys_status_t dispatch_request(const protocol_request_t *request){
         // own, rate-limited where it repeats every scan (refused reads, lock
         // timeouts). A second unthrottled line per tag per scan would undo that.
         if(modbus_read_request(request) != SYS_OK){
+          // Only reads: a failed write is a command (ISS-009) and must not
+          // touch the tag's value or valid flag.
+          post_read_failure(request->tag);
           return SYS_ERR_FAIL;
         }
       }
@@ -144,6 +215,12 @@ static void protocolDispatcherTask(void *pv){
   LOG_INFO(MODULE, "Task started");
 
   while(system_task_should_run(&gTask)){
+    // Restarts the gateway if the eModbus worker is hung (ISS-043). Before
+    // the receive: the first pass after a (re)start sees the bus idle before
+    // this task queues anything, so an old progress stamp cannot count as
+    // silence. Runs at least once per DISPATCHER_LONGEST_GAP_MS.
+    modbus_check_liveness();
+
     // Short wait: stop() cannot wake a queue receive (DISPATCHER_STOP_TIMEOUT_MS).
     if(xQueueReceive(gQueue, &request, pdMS_TO_TICKS(DISPATCHER_RX_TIMEOUT_MS)) != pdPASS){
       continue;  // nothing to do; check the run flag again
