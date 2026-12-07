@@ -29,7 +29,7 @@
 #define ACQ_DISPATCH_WAIT_MS PROTOCOL_DISPATCHER_POST_WAIT_MS
 
 /* Hot-path log lines (reply dropped on a full queue, read request not sent,
- * values gone stale) are written at most once per this interval, with the
+ * read failed, values gone stale) are written at most once per this interval, with the
  * number left out since the previous line (ISS-043, ISS-046). */
 #define ACQ_LOG_INTERVAL_MS 10000u
 
@@ -105,6 +105,7 @@ static portMUX_TYPE gQueueFullLogMux = portMUX_INITIALIZER_UNLOCKED;
 /* Rate limits used by the acquisition task only (no lock needed). */
 static tag_runtime_limit_t gNotSentLogLimit;
 static tag_runtime_limit_t gStaleLogLimit;
+static tag_runtime_limit_t gReadFailLogLimit;
 static uint32_t gStaleNotNamed;  // tags gone stale and not named in a log line (saturating)
 
 // Called by Modbus (or other protocols) to deliver the raw result
@@ -273,6 +274,7 @@ static void acquisition_task(void* pvParameters){
       // On a lock timeout (logged by tag_runtime) this response is dropped and
       // nothing is written; the next scan reads the tag again.
       if(runtime_tag != NULL && tag_runtime_lock() == SYS_OK){
+        bool wasValid = runtime_tag->valid;
         if(response.status == SYS_OK){
           runtime_tag->value = response.value;
           runtime_tag->valid = true;
@@ -288,8 +290,15 @@ static void acquisition_task(void* pvParameters){
 
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
-        if(response.status != SYS_OK){
-          LOG_ERROR(MODULE, "Protocol read error for tag %s", runtime_tag->config->name);
+        // Failure responses come every scan for a refused tag or a dead slave
+        // (ISS-043): only a valid -> invalid change is logged, rate-limited; the
+        // cause itself is logged (rate-limited) by the protocol service.
+        if(response.status != SYS_OK && wasValid){
+          uint32_t suppressed = 0;
+          if(tag_runtime_limit_take(&gReadFailLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
+            LOG_ERROR(MODULE, "Tag %s: read failed (%d), value invalid (%lu more since last report)",
+                      runtime_tag->config->name, (int)response.status, (unsigned long)suppressed);
+          }
         }
       }
     }

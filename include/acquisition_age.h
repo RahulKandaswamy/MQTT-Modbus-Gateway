@@ -36,11 +36,13 @@ extern "C" {
 /* Age after which a value with no new good read becomes invalid:
  *   max(ACQUISITION_MAX_AGE_SCANS x scanIntervalMs,
  *       ACQUISITION_MAX_AGE_MIN_MS,
- *       readTagCount x modbusTimeoutMs + scanIntervalMs)
+ *       (readTagCount + 1) x modbusTimeoutMs + scanIntervalMs)
  * clamped to ACQUISITION_MAX_AGE_LIMIT_MS. The last term is the legitimate
  * worst case on a busy bus: a live tag's reply waits behind the other reads of
  * its scan, each of which may take the full Modbus timeout, and its previous
- * reply may have come at once. readTagCount = tags read over Modbus.
+ * reply may have come at once; the extra timeout is the margin for one
+ * pending write (MQTT command) or scan jitter. readTagCount = tags read over
+ * Modbus.
  * Computed in 64 bits: no overflow for any input. */
 uint32_t acquisition_max_age_ms(uint32_t scanIntervalMs, uint16_t readTagCount,
                                 uint32_t modbusTimeoutMs);

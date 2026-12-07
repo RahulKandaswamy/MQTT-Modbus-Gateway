@@ -30,25 +30,32 @@ void test_max_age_floor_boundary(void) {
 }
 
 void test_max_age_many_tags_busy_bus_term_wins(void) {
-  // 20 tags x 2 s timeout + 1 s scan = 41 s > 3 s and > 10 s.
-  TEST_ASSERT_EQUAL_UINT32(41000u, acquisition_max_age_ms(1000u, 20u, 2000u));
+  // (20 tags + 1) x 2 s timeout + 1 s scan = 43 s > 3 s and > 10 s.
+  TEST_ASSERT_EQUAL_UINT32(43000u, acquisition_max_age_ms(1000u, 20u, 2000u));
 }
 
 void test_max_age_slow_timeout_busy_bus_term_wins(void) {
-  // 10 tags x 5 s + 10 s = 60 s > 30 s.
-  TEST_ASSERT_EQUAL_UINT32(60000u, acquisition_max_age_ms(10000u, 10u, 5000u));
+  // (10 tags + 1) x 5 s + 10 s = 65 s > 30 s.
+  TEST_ASSERT_EQUAL_UINT32(65000u, acquisition_max_age_ms(10000u, 10u, 5000u));
 }
 
 void test_max_age_terms_equal(void) {
-  // 3 x 5 s = 15 s = 5 x 2 s + 5 s.
-  TEST_ASSERT_EQUAL_UINT32(15000u, acquisition_max_age_ms(5000u, 5u, 2000u));
+  // 3 x 5 s = 15 s = (4 + 1) x 2 s + 5 s.
+  TEST_ASSERT_EQUAL_UINT32(15000u, acquisition_max_age_ms(5000u, 4u, 2000u));
   // One more tag: the busy-bus term is 1 timeout longer.
-  TEST_ASSERT_EQUAL_UINT32(17000u, acquisition_max_age_ms(5000u, 6u, 2000u));
+  TEST_ASSERT_EQUAL_UINT32(17000u, acquisition_max_age_ms(5000u, 5u, 2000u));
 }
 
-void test_max_age_zero_timeout_or_no_tags_is_interval_term_only(void) {
+void test_max_age_zero_timeout_is_interval_term_only(void) {
   TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 100u, 0u));
-  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 0u, 65535u));
+}
+
+void test_max_age_counts_one_timeout_margin(void) {
+  // No Modbus tags: still one timeout of margin (a pending write).
+  TEST_ASSERT_EQUAL_UINT32(75535u, acquisition_max_age_ms(10000u, 0u, 65535u));
+  TEST_ASSERT_EQUAL_UINT32(30000u, acquisition_max_age_ms(10000u, 0u, 2000u));
+  // 65535 + 1 tags: the +1 does not wrap the uint16 count.
+  TEST_ASSERT_EQUAL_UINT32(65536u, acquisition_max_age_ms(0u, UINT16_MAX, 1u));
 }
 
 void test_max_age_three_intervals_beyond_uint32_saturates(void) {
@@ -67,12 +74,14 @@ void test_max_age_limit_boundary(void) {
 }
 
 void test_max_age_busy_bus_term_beyond_uint32_saturates(void) {
-  // 65535 x 65535 + 1000 = 4294837225: fits in uint32 but above the limit.
+  // 65536 x 65535 + 1000 = 4294902760: fits in uint32 but above the limit.
   TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1000u, 65535u, 65535u));
-  // 65535 x 100000 = 6.5e9: a 32-bit product would wrap.
+  // 65536 x 100000 = 6.5e9: a 32-bit product would wrap.
   TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1000u, 65535u, 100000u));
-  // Just below the limit through the busy-bus term: kept.
-  TEST_ASSERT_EQUAL_UINT32(2147483000u, acquisition_max_age_ms(1000u, 1u, 2147482000u));
+  // (1 + 1) x 1073741323 + 1000 = 2147483646, just below the limit: kept.
+  TEST_ASSERT_EQUAL_UINT32(2147483646u, acquisition_max_age_ms(1000u, 1u, 1073741323u));
+  // (1 + 1) x 1073741324 + 1000 = 2147483648: clamped.
+  TEST_ASSERT_EQUAL_UINT32(ACQUISITION_MAX_AGE_LIMIT_MS, acquisition_max_age_ms(1000u, 1u, 1073741324u));
 }
 
 /* ---------------------------------------------------------- stale */
@@ -122,7 +131,8 @@ int main(int, char**) {
   RUN_TEST(test_max_age_many_tags_busy_bus_term_wins);
   RUN_TEST(test_max_age_slow_timeout_busy_bus_term_wins);
   RUN_TEST(test_max_age_terms_equal);
-  RUN_TEST(test_max_age_zero_timeout_or_no_tags_is_interval_term_only);
+  RUN_TEST(test_max_age_zero_timeout_is_interval_term_only);
+  RUN_TEST(test_max_age_counts_one_timeout_margin);
   RUN_TEST(test_max_age_three_intervals_beyond_uint32_saturates);
   RUN_TEST(test_max_age_limit_boundary);
   RUN_TEST(test_max_age_busy_bus_term_beyond_uint32_saturates);
