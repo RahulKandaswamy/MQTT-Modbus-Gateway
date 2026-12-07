@@ -86,7 +86,8 @@ sys_status_t protocol_dispatcher_post(const protocol_request_t *request){
 }
 
 /* One request. Every failure path logs its own line (with the tag name where
- * known), so the caller does not log again. Bounded: see
+ * known), so the caller does not log again. A failed Modbus read is logged
+ * by modbus_read_request() only; a failed write (once per command) also here. Bounded: see
  * DISPATCHER_LONGEST_DISPATCH_MS. */
 static sys_status_t dispatch_request(const protocol_request_t *request){
   if(request == NULL || request->tag == NULL){
@@ -97,8 +98,10 @@ static sys_status_t dispatch_request(const protocol_request_t *request){
   switch(request->tag->source){
     case TAG_SOURCE_MODBUS:
       if(request->operation == OP_READ){
+        // No line here: every failure path of modbus_read_request() logs its
+        // own, rate-limited where it repeats every scan (refused reads, lock
+        // timeouts). A second unthrottled line per tag per scan would undo that.
         if(modbus_read_request(request) != SYS_OK){
-          LOG_ERROR(MODULE, "Modbus read failed for %s", request->tag->name);
           return SYS_ERR_FAIL;
         }
       }

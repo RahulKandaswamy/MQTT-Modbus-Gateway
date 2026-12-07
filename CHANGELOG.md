@@ -61,6 +61,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   ROM ("Checksum failure") and no longer counts as a crash when the watchdog had to finish it;
   before, three such reboots in a row could have put a healthy gateway in safe mode
   (ISS-047, ADR 0013).
+- FLOAT32 tags now honour `wordOrder` on reads (they were always read as ABCD), and the
+  BADC and DCBA word orders work for UINT32, INT32 and FLOAT32 in both directions (they fell
+  back to ABCD) (ISS-007).
+- A short, truncated or mismatched Modbus reply now marks the tag invalid, with the reason in
+  the log, instead of publishing 0 as a valid value; a BOOL read from a register is
+  `register != 0` (it took one bit of the high byte); a write's reply no longer overwrites the
+  tag's value (ISS-008, part of ISS-009).
+- A read tag configured with a write function code (e.g. 6) no longer writes to the device
+  on every scan: the read is refused and logged.
+- A FLOAT32 reading of NaN or infinity (often a meter's "no reading") now marks the tag
+  invalid instead of publishing `null` as a good value.
 - Stopping the Modbus request dispatcher no longer deletes its task while it may hold the
   Modbus lock (ISS-041).
 - An empty portal username or password in `system_config.json` no longer turns off the portal
@@ -91,6 +102,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   against real data without flashing.
 
 ### Changed
+- **FLOAT32 word order** (upgrade note): FLOAT32 tags are now read in their configured
+  `wordOrder`, default `WORD_CDAB`. A float tag without `wordOrder` that showed correct values
+  before is a big-endian device: set `"wordOrder": "WORD_ABCD"` on it, or it will read wrong.
+  Likewise, UINT32/INT32/FLOAT32 tags set to `WORD_BADC` or `WORD_DCBA` were read as ABCD
+  before; if such a tag showed correct values, set it to `WORD_ABCD`.
+- STRING Modbus tags, and numeric tags read with FC01/FC02, are no longer polled (they could
+  never be decoded): the read is refused and logged.
+- Modbus writes whose function code does not fit the tag's data type and quantity are refused
+  (e.g. FLOAT32 via FC06, which wrote half the value; BOOL via FC06/FC10, which always wrote 0;
+  a numeric tag via FC05).
 - Tags are validated when loaded. A tag is skipped, with the reason reported, when it has no
   or an invalid `tagId`, a duplicate `tagId`, no or an unknown `dataType`, an empty `topic`,
   a MODBUS source without a `modbus` object, `slaveId` outside 1..247, an invalid `address` or
