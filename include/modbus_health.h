@@ -13,19 +13,29 @@
  * Outcome of one request (modbus_health_classify_error / _decode):
  *   ANSWER       a good reply (a value, or the echo of a write)      -> alive
  *   REFUSED      the slave answered but refused (exception 01-08 and
- *                any other exception code a slave sends), or our
- *                decoder rejected a reply that did arrive            -> alive
+ *                any other exception code below 0xE0), or our decoder
+ *                rejected a reply that did arrive                    -> alive
  *   NO_REPLY     no answer: TIMEOUT, gateway path unavailable (0A),
  *                gateway target did not respond (0B)                 -> against
  *   BAD_REPLY    something arrived but not a usable answer: CRC,
- *                length, server ID or function code mismatch, and
- *                any other communication error eModbus reports       -> against
+ *                length, function code mismatch, and any other
+ *                communication error eModbus reports                 -> against
+ *   NEUTRAL      a reply that cannot be attributed: SERVER_ID_MISMATCH
+ *                (on RTU usually another slave's late reply landing in
+ *                this request's window)                              -> ignored
  *   LOCAL        never reached the bus (queue full, parameter errors,
  *                empty message): says nothing about the slave        -> ignored
  * Reads and writes count the same.
  *
- * Per slave (only the slave IDs polled by tags, added once at init, at most
- * MODBUS_HEALTH_MAX_SLAVES; others are not tracked and always polled):
+ * Limit of the classification: eModbus reports a slave's exception reply as
+ * its raw exception byte (ModbusMessage::getError()), in the same Error space
+ * as its own codes (0xE0 and up). A slave that sent an exception code of 0xE0
+ * or more would therefore be classified as that library error (e.g. 0xE0 as
+ * TIMEOUT). Standard exception codes are 01-0B, so this is not expected.
+ *
+ * Per slave (only the slave IDs of tracked tags, modbus_health_tag_tracked,
+ * added once at init, at most MODBUS_HEALTH_MAX_SLAVES; others are not tracked
+ * and always polled):
  *   UP   -> DOWN after MODBUS_SLAVE_DOWN_AFTER NO_REPLY / BAD_REPLY outcomes
  *           in a row. An ANSWER or REFUSED outcome resets the count.
  *   DOWN -> UP at once on any ANSWER or REFUSED outcome (a probe, or a late
@@ -37,18 +47,32 @@
  *   answer brings the slave UP; the next time it goes down starts at 10 s
  *   again. A failed probe changes nothing else, so late failures of requests
  *   queued before the slave went down do not stretch the period.
+ *   Probes rotate over the slave's tracked tags (registry order, wrapping):
+ *   a due probe goes to the tag after the one that took the last probe
+ *   (modbus_health_next_probe_tag), so one register that never answers
+ *   cannot keep a slave DOWN. If that tag does not ask for it (its read is
+ *   still pending) within MODBUS_SLAVE_PROBE_GRACE_MS after the probe became
+ *   due, any tracked tag of the slave may take it.
+ *   A probe that never reached the bus is given back
+ *   (modbus_health_probe_cancel): due again at once, same tag.
+ *
+ * Log lines for transitions are limited per slave: at most one per
+ * MODBUS_HEALTH_LOG_INTERVAL_MS. A transition inside the interval is counted;
+ * once the interval has passed, modbus_health_take_deferred_log() hands out
+ * one line with the slave's current state and the number of changes not
+ * logged, so the log never ends on a state the slave has left.
  *
  * Time is uint32 milliseconds (millis()) handed in by the caller; elapsed
  * times use unsigned subtraction, so a millis() wrap is handled. A time up to
  * MODBUS_HEALTH_MAX_SKEW_MS before the last stamp (two tasks that read
- * millis() before taking the lock) is out of order, not a wrap: no probe.
+ * millis() before taking the lock) is out of order, not a wrap: elapsed 0.
  *
  * A zero-initialised modbus_health_t is a valid empty table.
  */
 
 #include <stdbool.h>
 #include <stdint.h>
-#include "modbus_codec.h"  /* modbus_decode_result_t (hardware-free) */
+#include "modbus_codec.h"  /* modbus_decode_result_t, read checks (hardware-free) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,8 +83,15 @@ extern "C" {
 /* First probe period after a slave went down, and the cap of the doubling. */
 #define MODBUS_SLAVE_PROBE_FIRST_MS 10000u
 #define MODBUS_SLAVE_PROBE_MAX_MS 300000u
+/* A due probe that the tag next in the rotation has not taken after this
+ * long may be taken by any tracked tag of the slave. */
+#define MODBUS_SLAVE_PROBE_GRACE_MS 10000u
 /* Distinct slave IDs tracked; more are logged at init and always polled. */
 #define MODBUS_HEALTH_MAX_SLAVES 32u
+/* At most one UP/DOWN log line per slave per this interval. */
+#define MODBUS_HEALTH_LOG_INTERVAL_MS 10000u
+/* Wait after a failed bus event post before the next try. */
+#define MODBUS_BUS_EVENT_RETRY_MS 5000u
 /* Out-of-order window (see above). */
 #define MODBUS_HEALTH_MAX_SKEW_MS 60000u
 
@@ -101,7 +132,8 @@ typedef enum {
   MODBUS_OUTCOME_REFUSED,     /* answered, refused or rejected by our decoder: alive */
   MODBUS_OUTCOME_NO_REPLY,    /* no answer: counts against the slave */
   MODBUS_OUTCOME_BAD_REPLY,   /* unusable answer: counts against the slave */
-  MODBUS_OUTCOME_LOCAL        /* never reached the bus: not recorded */
+  MODBUS_OUTCOME_LOCAL,       /* never reached the bus: not recorded */
+  MODBUS_OUTCOME_NEUTRAL      /* reached the bus, reply not attributable: not recorded */
 } modbus_outcome_t;
 
 /* What the acquisition task does with one read (modbus_health_decide). */
@@ -127,7 +159,19 @@ typedef struct {
   uint32_t probeMs;           /* WENT_DOWN: first probe period */
   uint32_t downForMs;         /* CAME_UP: time spent DOWN */
   bool allDown;               /* after the change: modbus_health_all_down() */
+  bool log;                   /* a change: write its line now (per-slave limit) */
+  uint16_t notLogged;         /* log: earlier changes of this slave not logged */
 } modbus_health_transition_t;
+
+/* One deferred line (modbus_health_take_deferred_log): the slave's state now
+ * and how many of its changes were not logged. */
+typedef struct {
+  uint8_t slaveId;
+  bool down;
+  uint16_t notLogged;
+  uint8_t failCode;           /* down: error code of the last failed request */
+  modbus_outcome_t failKind;  /* down: NO_REPLY or BAD_REPLY */
+} modbus_health_log_t;
 
 typedef struct {
   uint8_t slaveId;
@@ -138,6 +182,20 @@ typedef struct {
   uint32_t downSinceMs;        /* DOWN: time of the transition */
   uint32_t probeFromMs;        /* DOWN: transition or last probe handed out */
   uint32_t probePeriodMs;      /* DOWN: wait after probeFromMs for the next probe */
+  /* Probe rotation: the tag that took the last probe (kept across UP/DOWN). */
+  bool hasLastProbe;
+  uint32_t lastProbeTagId;
+  /* The last probe handed out, for modbus_health_probe_cancel(): the values
+   * it replaced. Valid while probeOut. */
+  bool probeOut;
+  uint32_t prevProbeFromMs;
+  uint32_t prevProbePeriodMs;
+  bool prevHasLastProbe;
+  uint32_t prevLastProbeTagId;
+  /* Per-slave log limit. */
+  bool logEver;                /* a line was logged for this slave */
+  uint32_t logLastMs;          /* time of the last line */
+  uint16_t logSuppressed;      /* changes since then not logged (saturating) */
 } modbus_slave_health_t;
 
 typedef struct {
@@ -147,16 +205,17 @@ typedef struct {
   uint8_t count;               /* tracked slaves */
   uint8_t downCount;           /* tracked slaves DOWN */
   uint16_t untracked;          /* distinct slave IDs not tracked */
+  uint8_t logCursor;           /* round robin of modbus_health_take_deferred_log */
   uint32_t generation;         /* +1 on every UP/DOWN transition (wraps) */
 } modbus_health_t;
 
 /* Outcome of an eModbus onError code. Exception codes 01-08 and any other
  * code below 0xE0 (only a slave's exception reply carries those) -> REFUSED;
- * TIMEOUT, 0A, 0B, IP_CONNECTION_FAILED -> NO_REPLY; CRC, length, server ID,
- * function code, TCP header and ASCII frame errors, UNDEFINED_ERROR and any
- * unknown code from 0xE0 up -> BAD_REPLY; SUCCESS, INVALID_SERVER, parameter
- * errors, REQUEST_QUEUE_FULL, ILLEGAL_IP_OR_PORT, EMPTY_MESSAGE,
- * BROADCAST_ERROR -> LOCAL. */
+ * TIMEOUT, 0A, 0B, IP_CONNECTION_FAILED -> NO_REPLY; CRC, length, function
+ * code, TCP header and ASCII frame errors, UNDEFINED_ERROR and any unknown
+ * code from 0xE0 up -> BAD_REPLY; SERVER_ID_MISMATCH -> NEUTRAL; SUCCESS,
+ * INVALID_SERVER, parameter errors, REQUEST_QUEUE_FULL, ILLEGAL_IP_OR_PORT,
+ * EMPTY_MESSAGE, BROADCAST_ERROR -> LOCAL. */
 modbus_outcome_t modbus_health_classify_error(uint8_t errorCode);
 
 /* Outcome of a reply that reached onData, by its decode result: OK and
@@ -169,12 +228,23 @@ modbus_outcome_t modbus_health_classify_decode(modbus_decode_result_t result);
  * 0xE0 up. */
 const char* modbus_health_error_name(uint8_t errorCode);
 
-/* True if the tag's slave belongs in the table: a Modbus tag that is read
- * (not WRITE_ONLY) with a read function code and a data type that read can
- * decode (modbus_is_read_fc, modbus_read_type_supported). Tags whose reads are
- * refused before the bus never produce an outcome; a slave only they used
- * would stay UP forever and hide an all-down bus. NULL: false. */
+/* True if the tag's slave belongs in the table and its reads are decided by
+ * it: a Modbus tag that is read (not WRITE_ONLY) with a read function code
+ * and a data type that read can decode (modbus_is_read_fc,
+ * modbus_read_type_supported). Other tags never reach the bus as reads (the
+ * read is refused locally): they must never take a probe. NULL: false. */
 bool modbus_health_tag_tracked(const tag_config_t* tag);
+
+/* Registry access for modbus_health_next_probe_tag (tag_get_at). */
+typedef const tag_config_t* (*modbus_health_tag_at_fn)(uint16_t index);
+
+/* The tag next in slaveId's probe rotation: among the tracked tags of the
+ * slave (indexes 0 .. count-1 of tagAt, NULL entries skipped), the first one
+ * after the tag with afterTagId, wrapping to the first; the first one if
+ * hasAfter is false or afterTagId is not among them. False (nothing written)
+ * if the slave has no tracked tag or tagAt / outTagId is NULL. O(count). */
+bool modbus_health_next_probe_tag(modbus_health_tag_at_fn tagAt, uint16_t count, uint8_t slaveId,
+                                  bool hasAfter, uint32_t afterTagId, uint32_t* outTagId);
 
 /* Empties the table (all slaves forgotten, generation 0). NULL: no-op. */
 void modbus_health_reset(modbus_health_t* h);
@@ -185,16 +255,44 @@ bool modbus_health_add_slave(modbus_health_t* h, uint8_t slaveId);
 
 /* Records the outcome of one request to slaveId at nowMs; failCode is the
  * eModbus error code (ignored for ANSWER / REFUSED). Untracked slaves, LOCAL
- * outcomes and NULL h change nothing. *out (if not NULL) always gets the
- * transition (NO_CHANGE when none). */
+ * and NEUTRAL outcomes and NULL h change nothing. *out (if not NULL) always
+ * gets the transition (NO_CHANGE when none); for a change, out->log says
+ * whether to log it now (per-slave limit) and out->notLogged how many earlier
+ * changes of the slave were not logged. */
 void modbus_health_record(modbus_health_t* h, uint8_t slaveId, modbus_outcome_t outcome,
                           uint8_t failCode, uint32_t nowMs, modbus_health_transition_t* out);
 
-/* Decision for one read of slaveId at nowMs: POLL if not tracked or UP;
- * for a DOWN slave PROBE if its period has passed (and the next probe is
- * scheduled a doubled period later: one PROBE per period, other reads get
- * SKIP), else SKIP. NULL h: POLL. */
-modbus_poll_t modbus_health_decide(modbus_health_t* h, uint8_t slaveId, uint32_t nowMs);
+/* True if slaveId is tracked, DOWN and its probe is due at nowMs. Then
+ * *hasLast / *lastTagId (if not NULL) get the tag that took the last probe,
+ * for modbus_health_next_probe_tag(). Changes nothing. */
+bool modbus_health_probe_due(const modbus_health_t* h, uint8_t slaveId, uint32_t nowMs,
+                             bool* hasLast, uint32_t* lastTagId);
+
+/* Decision for one read of tag `tagId` of slaveId at nowMs: POLL if not
+ * tracked or UP. For a DOWN slave whose probe is due: PROBE if tagId is
+ * nextTagId (the rotation, modbus_health_next_probe_tag) or the probe has
+ * been due for MODBUS_SLAVE_PROBE_GRACE_MS; the probe is then consumed (the
+ * next one is due a doubled period from now, tagId is the rotation's new
+ * last). Otherwise SKIP. NULL h: POLL. */
+modbus_poll_t modbus_health_decide(modbus_health_t* h, uint8_t slaveId, uint32_t tagId,
+                                   uint32_t nextTagId, uint32_t nowMs);
+
+/* modbus_health_decide for a tag: POLL without touching the table for a tag
+ * that is not tracked (modbus_health_tag_tracked: not Modbus, write-only,
+ * refused read, NULL). */
+modbus_poll_t modbus_health_decide_tag(modbus_health_t* h, const tag_config_t* tag,
+                                       uint32_t nextTagId, uint32_t nowMs);
+
+/* Gives back the last probe of slaveId if tagId took it, it was not given
+ * back yet and the slave is still DOWN: its period, start and rotation are
+ * restored, so it is due again at once (the same tag first). For a probe that
+ * never reached the bus. True if a probe was given back. */
+bool modbus_health_probe_cancel(modbus_health_t* h, uint8_t slaveId, uint32_t tagId);
+
+/* One deferred log line: a slave with changes not logged whose interval has
+ * passed (round robin over the slaves). True and *out filled (its count
+ * restarts, the interval starts again at nowMs); false if none. */
+bool modbus_health_take_deferred_log(modbus_health_t* h, uint32_t nowMs, modbus_health_log_t* out);
 
 /* True if slaveId is tracked and DOWN. */
 bool modbus_health_is_down(const modbus_health_t* h, uint8_t slaveId);
@@ -205,6 +303,33 @@ bool modbus_health_all_down(const modbus_health_t* h);
 
 /* Changes on every UP/DOWN transition of any slave; 0 for NULL. */
 uint32_t modbus_health_generation(const modbus_health_t* h);
+
+/* ------------------------------------------------------------ bus event
+ * Level-triggered bus event (MODBUS_NETWORK_DOWN / UP): DOWN once when every
+ * tracked slave is DOWN, UP once when the first one is back. A failed post is
+ * retried MODBUS_BUS_EVENT_RETRY_MS later. Zero-initialised state = bus up,
+ * nothing posted (nothing is posted at boot). */
+typedef struct {
+  bool downPosted;   /* level last posted */
+  bool retryWait;    /* the last post failed */
+  uint32_t failMs;   /* time of that failure */
+} modbus_bus_event_state_t;
+
+typedef enum {
+  MODBUS_BUS_EVENT_NONE = 0,
+  MODBUS_BUS_EVENT_DOWN,
+  MODBUS_BUS_EVENT_UP
+} modbus_bus_event_t;
+
+/* The event to post now for the level allDown, or NONE (level already
+ * posted, or within the retry wait after a failed post). NULL s: NONE. */
+modbus_bus_event_t modbus_bus_event_next(const modbus_bus_event_state_t* s, bool allDown,
+                                         uint32_t nowMs);
+
+/* Records the result of posting ev (from modbus_bus_event_next) at nowMs.
+ * NONE or NULL s: no-op. */
+void modbus_bus_event_result(modbus_bus_event_state_t* s, modbus_bus_event_t ev, bool posted,
+                             uint32_t nowMs);
 
 #ifdef __cplusplus
 }
