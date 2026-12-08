@@ -27,7 +27,8 @@
  *   decision PROBE    -> ACQ_READ_SEND  (the slave's one probe of this period)
  *   decision SKIP     -> ACQ_READ_SKIP  (not sent; the value is marked invalid)
  * The decision is a callback so it is only asked for a read that will really
- * be sent: modbus_poll_decision() consumes a probe when it returns PROBE.
+ * be sent: modbus_poll_decision() consumes a probe when it returns PROBE (a probe
+ * whose post then fails is given back with modbus_probe_cancel()).
  *
  * Time is uint32 milliseconds (millis()); ages use unsigned subtraction, so a
  * millis() wrap is handled.

@@ -343,7 +343,8 @@ static void acquisition_invalidate_skipped(void){
 }
 
 /* Poll decision callback for acquisition_plan_read(): asked only for a read
- * that will really be posted (a PROBE that is not sent is lost). Non-Modbus
+ * that will really be posted (a PROBE whose post fails is given back with
+ * modbus_probe_cancel()). Non-Modbus
  * tags get MODBUS_POLL. */
 typedef struct {
   const tag_config_t* tag;
@@ -425,6 +426,8 @@ static bool acquisition_scan(void){
       acquisition_pending_set(sched, millis());
     }
     else {
+      // A probe that never reached the bus is given back (no-op for a plain read).
+      modbus_probe_cancel(tag);
       acquisition_read_not_sent(i, tag, status);
     }
   }
