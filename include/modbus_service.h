@@ -3,6 +3,7 @@
 
 #include "system_err.h"
 #include "protocol_dispatcher.h"
+#include "modbus_health.h"  /* modbus_poll_t and the per-slave rules (ISS-010) */
 
 typedef struct{
   uint32_t baudrate;
@@ -47,6 +48,60 @@ sys_status_t modbus_write_request(const protocol_request_t* request);
  * once, which at worst delays or advances the idle stamp by one check).
  * Requests that eModbus finishes still count while their callback runs. */
 void modbus_check_liveness(void);
+
+/* ------------------------------------------------------------ slave health
+ * Per-slave health (ISS-010; rules and constants in modbus_health.h). Every
+ * reply, exception and error of a request (read or write) counts for or
+ * against the tag's slave; requests that never reached the bus do not count.
+ * Tracked: the slaves of tags that are read (modbus_health_tag_tracked),
+ * found in the tag registry by modbus_init(); up to MODBUS_HEALTH_MAX_SLAVES,
+ * others are always POLL. Before modbus_init() (or if it failed) every slave
+ * is POLL / not down. modbus_poll_decision, modbus_slave_is_down and
+ * modbus_slave_generation: any task, not from an ISR; one spinlock for
+ * microseconds, no blocking, no logging. modbus_post_bus_event: see there. */
+
+/* What to do with one read of `tag` at nowMs (millis()):
+ *   MODBUS_POLL  send it (slave UP, not tracked, not a Modbus tag, NULL);
+ *   MODBUS_PROBE the slave is DOWN and its probe is due: send this one read.
+ *                Consumes the probe: other reads of the slave get SKIP until
+ *                the next period (10 s, doubled per probe, max 5 min);
+ *   MODBUS_SKIP  the slave is DOWN, no probe due: do not send; the tag's
+ *                value is invalid (no reply will come for it).
+ * Call once per read actually considered for sending: a PROBE that is then
+ * not sent (dispatcher queue full) is lost until the next period. */
+modbus_poll_t modbus_poll_decision(const tag_config_t* tag, uint32_t nowMs);
+
+/* True if slaveId is tracked and DOWN. */
+bool modbus_slave_is_down(uint8_t slaveId);
+
+/* Changes (+1, wrapping) on every UP/DOWN transition of any slave: compare
+ * with a saved value to notice changes cheaply. */
+uint32_t modbus_slave_generation(void);
+
+/* Bus-level event (ISS-010): posts APP_EVENT_MODBUS_NETWORK_DOWN when every
+ * tracked slave is DOWN (cable, adapter or baud rate, not one dead slave),
+ * and APP_EVENT_MODBUS_NETWORK_UP when a slave answers again after that.
+ * Level-triggered: the state is compared with the last level posted; at most
+ * one post per call; a failed post is retried after
+ * MODBUS_BUS_EVENT_RETRY_MS. Nothing is posted at boot while the bus is up.
+ * Returns true if it tried to post (it may then have blocked up to
+ * MODBUS_BUS_EVENT_MAX_MS), false otherwise (microseconds).
+ * Call from the protocol dispatcher task only (its state is not locked), at
+ * least every few seconds. Not from a callback, an ISR or a critical section. */
+bool modbus_post_bus_event(void);
+
+/* event_post() waits this long when the event loop queue is full; mirrors
+ * eventPostTicksPeriod (500 ms, private to src/event_service.cpp): keep them
+ * equal until that wait is exported. */
+#define MODBUS_BUS_EVENT_POST_WAIT_MS 500u
+/* Longest modbus_post_bus_event(): the post wait plus two log lines (the
+ * event service's failure line and ours), each a logger mutex wait plus one
+ * blocked HWCDC write (2 x LOGGER_LOCK_TIMEOUT_MS, checked in
+ * modbus_service.cpp). */
+#define MODBUS_BUS_EVENT_LOG_LINE_MS 200u
+#define MODBUS_BUS_EVENT_MAX_MS (MODBUS_BUS_EVENT_POST_WAIT_MS + 2u * MODBUS_BUS_EVENT_LOG_LINE_MS)
+/* Wait after a failed bus event post before the next try. */
+#define MODBUS_BUS_EVENT_RETRY_MS 5000u
 
 /* Take the Modbus mutex; any task, not from an ISR or a critical section.
  * SYS_OK: held, call modbus_unlock() right after the eModbus call (no logging,
