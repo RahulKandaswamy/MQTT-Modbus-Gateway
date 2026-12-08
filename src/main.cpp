@@ -115,11 +115,11 @@ static void app_event_handler(void *arg, esp_event_base_t base, int32_t id, void
       break;
 
     case APP_EVENT_MODBUS_NETWORK_UP:
-      LOG_INFO(MODULE, "Modbus network up");
+      LOG_INFO(MODULE, "Modbus bus back: a slave answers again");
       break;
 
     case APP_EVENT_MODBUS_NETWORK_DOWN:
-      LOG_WARN(MODULE, "Modbus network down");
+      LOG_WARN(MODULE, "Modbus bus down: all slaves are down (cable, adapter or baud rate?)");
       break;
 
     default:
