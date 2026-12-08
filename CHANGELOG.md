@@ -74,6 +74,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   sent, reply lost, Modbus library stuck): a value older than its maximum age (3 scan
   intervals, at least 10 s, longer on a busy bus) is marked invalid and no longer published;
   a read that cannot be sent invalidates its tag at once (ISS-043, ADR 0014).
+- One dead Modbus slave no longer takes the whole bus down: health is tracked per slave
+  (DOWN after 3 failed requests in a row, probed every 10 s doubling to 5 min, UP on any
+  answer); a down slave's tags go invalid at once and are not polled; each tag has at most one
+  read in flight, so a dead slave can no longer fill the request queue and starve the others
+  (ISS-010, ADR 0015).
 - A Modbus library that stops answering while requests wait now restarts the gateway
   ("health_watchdog (modbus)") instead of freezing all values (ISS-043).
 - With MQTT auto-reconnect on, a broker connection that has not come back for 5 minutes is
@@ -110,6 +115,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   against real data without flashing.
 
 ### Changed
+- `MODBUS_NETWORK_DOWN` is posted only when all Modbus slaves are down (it used to flip with every
+  failed request), and Modbus no longer posts `SYSTEM_FAULT` (ISS-010).
 - **FLOAT32 word order** (upgrade note): FLOAT32 tags are now read in their configured
   `wordOrder`, default `WORD_CDAB`. A float tag without `wordOrder` that showed correct values
   before is a big-endian device: set `"wordOrder": "WORD_ABCD"` on it, or it will read wrong.

@@ -32,8 +32,8 @@ Four events matter:
 | `MQTT_CONNECTED` | the broker accepted the connection | MQTT client |
 | `MQTT_DISCONNECTED` | the broker connection was lost or closed | MQTT client |
 
-Modbus also sends `MODBUS_NETWORK_UP/DOWN` and `SYSTEM_FAULT`; today these only produce a log
-line (the alert service that would use `SYSTEM_FAULT` is not started).
+Modbus also sends `MODBUS_NETWORK_DOWN` when all its slaves are down and `MODBUS_NETWORK_UP` when
+the first comes back (ADR 0015); today these only produce a log line.
 
 | | Before | Now |
 |---|---|---|
