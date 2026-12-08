@@ -102,6 +102,17 @@ tag_runtime_t* tag_runtime_get(uint32_t tagId){
   return NULL;
 }
 
+bool tag_runtime_index_of(uint32_t tagId, uint16_t* index){
+  if(!gInitialized || gTagRuntime == NULL || index == NULL) return false;
+  for(uint16_t i = 0; i < tag_count(); i++){
+    if(gTagRuntime[i].config != NULL && gTagRuntime[i].config->tagId == tagId){
+      *index = i;
+      return true;
+    }
+  }
+  return false;
+}
+
 tag_runtime_t* tag_runtime_get_at(uint16_t idx){
   if(!gInitialized){
     LOG_ERROR(MODULE, "Tag runtime not initialized");

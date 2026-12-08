@@ -40,6 +40,10 @@ sys_status_t tag_runtime_unlock(void);
 
 tag_runtime_t* tag_runtime_get(uint32_t tagId);
 tag_runtime_t* tag_runtime_get_at(uint16_t idx);
+/* Index (for tag_runtime_get_at, = registry index) of the tag with this
+ * tagId. False if not initialised, not found, or index is NULL. No logging,
+ * no lock (configs are set at init and never change). */
+bool tag_runtime_index_of(uint32_t tagId, uint16_t* index);
 void tag_runtime_print(const tag_runtime_t* tag);
 
 #endif

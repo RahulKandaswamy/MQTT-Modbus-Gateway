@@ -5,10 +5,19 @@
  * Spawns a background task that periodically scans the tag registry, dispatches
  * read commands through the protocol dispatcher, and waits for driver responses
  * to update the shared Tag Runtime data store.
+ *
+ * ISS-010: one read in flight per tag (pending marks, acquisition_sched.h), and
+ * the per-slave Modbus health decides whether a read is sent (POLL / PROBE) or
+ * skipped (SKIP, the slave is DOWN: the value is invalid). A slave going DOWN
+ * invalidates its tags' values on the next loop pass.
  */
+#include <stdlib.h>
+#include <string.h>
 #include "acquisition.h"
 #include "acquisition_age.h"
+#include "acquisition_sched.h"
 #include "logger.h"
+#include "modbus_service.h"
 #include "protocol_dispatcher.h"
 #include "tag_registry.h"
 #include "tag_runtime.h"
@@ -46,18 +55,28 @@
  * its full time, then the tag_runtime lock that marks the tag invalid, bounded
  * to TAG_RUNTIME_LOCK_TIMEOUT_MS), plus the log lines: 2.1 s. The other gaps
  * are shorter (static_asserts below): the stale check at the top of a loop
- * pass (one lock + one line) and the response wait (one wait + one lock + one
- * line). The run flag is checked after the stale check, before every tag,
- * after the scan and before every response wait, so these never add up.
- * There is no long sleep: the scan interval is polled through the response
- * wait. */
+ * pass (one lock + one line), the DOWN sweep (one lock + tag_runtime's
+ * lock-timeout line; the modbus spinlocks before it take microseconds), the
+ * invalidation of the scan's skipped tags (the same) and the response wait
+ * (one wait + one lock + one line). A tag that is pending or skipped costs
+ * microseconds (at most one modbus spinlock for the poll decision). The run flag is checked after the stale
+ * check, after the DOWN sweep, before every tag, before the skipped-tag
+ * invalidation, after the scan and before every response wait, so these never
+ * add up. There is no long sleep: the scan interval is polled through the
+ * response wait. */
 #define ACQ_LONGEST_GAP_MS (ACQ_DISPATCH_WAIT_MS + TAG_RUNTIME_LOCK_TIMEOUT_MS + \
                             ACQ_LOG_LINES_PER_GAP * ACQ_LOG_LINE_MS)
 #define ACQ_STALE_CHECK_GAP_MS (TAG_RUNTIME_LOCK_TIMEOUT_MS + ACQ_LOG_LINE_MS)
+#define ACQ_DOWN_SWEEP_GAP_MS (TAG_RUNTIME_LOCK_TIMEOUT_MS + ACQ_LOG_LINE_MS)
+#define ACQ_SKIPPED_GAP_MS (TAG_RUNTIME_LOCK_TIMEOUT_MS + ACQ_LOG_LINE_MS)
 #define ACQ_RESPONSE_GAP_MS (ACQ_RESPONSE_WAIT_MS + TAG_RUNTIME_LOCK_TIMEOUT_MS + ACQ_LOG_LINE_MS)
 
 static_assert(ACQ_LONGEST_GAP_MS >= ACQ_STALE_CHECK_GAP_MS,
               "the stale check gap must stay within the longest gap");
+static_assert(ACQ_LONGEST_GAP_MS >= ACQ_DOWN_SWEEP_GAP_MS,
+              "the DOWN sweep gap must stay within the longest gap");
+static_assert(ACQ_LONGEST_GAP_MS >= ACQ_SKIPPED_GAP_MS,
+              "the skipped-tag invalidation gap must stay within the longest gap");
 static_assert(ACQ_LONGEST_GAP_MS >= ACQ_RESPONSE_GAP_MS,
               "the response wait gap must stay within the longest gap");
 
@@ -112,6 +131,22 @@ static uint32_t gStaleNotNamed;  // tags gone stale and not named in a log line 
 /* Oldest valid value (acquisition_age.h), acquisition task only: the full
  * stale check runs only on passes where some value can be stale. */
 static acquisition_expiry_t gExpiry;
+
+/* Scan state per tag (ISS-010, acquisition_sched.h): pending marks and the
+ * SKIP flags of the current scan. Index = registry index = tag_runtime index.
+ * Allocated once in acquisition_init() with tag_count() entries, like the tag
+ * runtime (the registry does not change until reboot); no heap after init.
+ * Acquisition task only (no lock); reset when the task starts. */
+static acquisition_tag_sched_t* gSched = NULL;
+static uint16_t gSchedCount = 0;
+
+/* Slave health generation of the last complete DOWN sweep, task only. */
+static acquisition_down_sweep_t gDownSweep;
+
+/* Scan state of registry index i, NULL if out of range (no storage). */
+static acquisition_tag_sched_t* sched_at(uint16_t i){
+  return (gSched != NULL && i < gSchedCount) ? &gSched[i] : NULL;
+}
 
 // Called by Modbus (or other protocols) to deliver the raw result
 sys_status_t acquisition_post_response(const protocol_response_t* response){
@@ -233,15 +268,131 @@ static void acquisition_read_not_sent(uint16_t index, const tag_config_t* tag, s
 }
 
 /**
+ * @brief Marks the values of a DOWN slave's tags invalid when the slave goes
+ * DOWN (ISS-010), instead of at their max age.
+ *
+ * Runs on a loop pass where the slave health generation changed since the
+ * last complete sweep, and on the first pass of a task run (a slave may have
+ * gone DOWN while acquisition was stopped). The generation is read first, so
+ * a transition during the sweep is swept again on the next pass. The set of
+ * DOWN slaves is built before the runtime lock (one modbus spinlock per
+ * distinct slave, microseconds; lock order modbus -> tag_runtime), then one
+ * tag_runtime lock if any slave is DOWN. On a lock timeout (logged by
+ * tag_runtime) the generation is not recorded: the next pass retries. The
+ * timestamp is kept (the time of the last good read). No log line: the
+ * modbus module logs each slave transition once.
+ *
+ * @return true if it took or tried the runtime lock (the caller then checks
+ * the run flag: ACQ_DOWN_SWEEP_GAP_MS).
+ */
+static bool acquisition_sweep_down(void){
+  const uint32_t generation = modbus_slave_generation();
+  if(!acquisition_down_sweep_due(&gDownSweep, generation)) return false;
+
+  const uint16_t count = tag_count();
+  acquisition_slave_set_t seen;
+  acquisition_slave_set_t down;
+  acquisition_slave_set_clear(&seen);
+  acquisition_slave_set_clear(&down);
+  for(uint16_t i = 0; i < count; i++){
+    const tag_config_t* tag = tag_get_at(i);
+    if(tag == NULL || tag->source != TAG_SOURCE_MODBUS) continue;
+    const uint8_t slaveId = tag->sourceConfig.modbus.slaveId;
+    if(acquisition_slave_set_has(&seen, slaveId)) continue;
+    acquisition_slave_set_add(&seen, slaveId);
+    if(modbus_slave_is_down(slaveId)) acquisition_slave_set_add(&down, slaveId);
+  }
+
+  if(acquisition_slave_set_empty(&down)){
+    acquisition_down_sweep_done(&gDownSweep, generation);  // nothing DOWN: no lock needed
+    return false;
+  }
+  if(tag_runtime_lock() != SYS_OK) return true;  // retried next pass
+
+  for(uint16_t i = 0; i < count; i++){
+    // Cannot log here: i < tag_count() and the runtime is initialised (locked).
+    tag_runtime_t* rt = tag_runtime_get_at(i);
+    if(rt == NULL || !rt->valid) continue;
+    if(acquisition_down_sweep_hits(rt->config, &down)) rt->valid = false;
+  }
+  // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task.
+  (void)tag_runtime_unlock();
+  acquisition_down_sweep_done(&gDownSweep, generation);
+  return true;
+}
+
+/**
+ * @brief Marks the values of the tags this scan skipped (MODBUS_SKIP: slave
+ * DOWN, no probe due) invalid, in one tag_runtime lock for the whole scan.
+ * No reply will come for them. No log line (the modbus module logs the slave
+ * transition once). On a lock timeout (logged by tag_runtime) the flags are
+ * dropped: the DOWN sweep already invalidated these values when the slave
+ * went DOWN, and the stale check catches any left valid.
+ */
+static void acquisition_invalidate_skipped(void){
+  const uint16_t count = (tag_count() < gSchedCount) ? tag_count() : gSchedCount;
+  const bool locked = (tag_runtime_lock() == SYS_OK);
+  for(uint16_t i = 0; i < count; i++){
+    if(!acquisition_take_skipped(&gSched[i]) || !locked) continue;
+    // Cannot log here: i < tag_count() and the runtime is initialised (locked).
+    tag_runtime_t* rt = tag_runtime_get_at(i);
+    if(rt != NULL) rt->valid = false;
+  }
+  // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task.
+  if(locked) (void)tag_runtime_unlock();
+}
+
+/* Poll decision callback for acquisition_plan_read(): asked only for a read
+ * that will really be posted (a PROBE that is not sent is lost). Non-Modbus
+ * tags get MODBUS_POLL. */
+typedef struct {
+  const tag_config_t* tag;
+  uint32_t nowMs;
+} scan_decision_ctx_t;
+
+static modbus_poll_t scan_poll_decision(void* ctx){
+  const scan_decision_ctx_t* c = (const scan_decision_ctx_t*)ctx;
+  return modbus_poll_decision(c->tag, c->nowMs);
+}
+
+/**
  * @brief Schedules reads for all active registry tags.
  *
- * Sweeps the entire tag table, constructs protocol read requests for tags
- * matching the TAG_ACCESS_READ_ONLY or TAG_ACCESS_READ_WRITE masks, and dispatches
- * them to the dispatcher's queue.
+ * For every tag that is read (not WRITE_ONLY) and not pending
+ * (acquisition_plan_read): POLL / PROBE -> post the read and mark the tag
+ * pending if it was queued (a failed post marks the value invalid at once, as
+ * before, and leaves the tag free for the next scan); SKIP -> not posted, the
+ * value is marked invalid after the loop (one lock for all skipped tags).
+ * Pending tags are left alone: their reply (value or failure) clears the mark,
+ * or it expires after the max age.
+ *
+ * What bounds a pass (ISS-010): at most one post per tag that is not pending.
+ * A post returns at once while the dispatcher queue (30 requests) has room;
+ * the dispatcher runs at the same priority on the same core and moves each
+ * request into eModbus in microseconds, so a post only waits (up to
+ * ACQ_DISPATCH_WAIT_MS, then "not sent") while the dispatcher itself is stuck
+ * (a Modbus lock timeout of 1 s, a blocked log line); if it stays stuck, its
+ * own watchdog restarts the gateway. So a healthy pass takes microseconds per
+ * tag, and the worst pass is bounded per tag by ACQ_LONGEST_GAP_MS with the
+ * run flag (and watchdog) checked before every tag. The pending marks bound
+ * the bus backlog: at most one read per Modbus read tag is queued, so a reply
+ * waits at most (read tags) x Modbus timeout, which the max age already
+ * allows for; the backlog no longer grows by one request per tag per scan when
+ * tags x timeout > scan interval, and DOWN slaves no longer cost a timeout per
+ * tag per scan.
+ * Limits that remain: with more Modbus read tags (plus pending writes) than
+ * the eModbus queue limit (100), the excess reads are refused by addRequest;
+ * the dispatcher posts a failure (value invalid, mark cleared) and the tag is
+ * tried again next scan. More than 30 such failures, or more than 30 system
+ * reads (answered synchronously), in one scan overflow the response queue
+ * while this task is still scanning: those replies are dropped (logged,
+ * rate-limited), the tag stays pending until its mark expires (max age) and
+ * the stale check invalidates its value meanwhile.
  *
  * @return false if a stop was requested during the pass (the rest is skipped).
  */
 static bool acquisition_scan(void){
+  bool anySkipped = false;
   for(uint16_t i = 0; i < tag_count(); i++){
     // Each post can block ACQ_DISPATCH_WAIT_MS when the dispatcher queue is
     // full, so a pass can take tag_count() x 500 ms: check before every tag.
@@ -252,15 +403,36 @@ static bool acquisition_scan(void){
     if(tag == NULL) continue;
     if(tag->access == TAG_ACCESS_WRITE_ONLY) continue;
 
+    acquisition_tag_sched_t* sched = sched_at(i);
+    const uint32_t now = millis();
+    scan_decision_ctx_t ctx = { tag, now };
+    const acquisition_read_action_t action =
+        acquisition_plan_read(sched, now, gMaxAgeMs, scan_poll_decision, &ctx);
+    if(action == ACQ_READ_WAIT) continue;    // previous read still pending
+    if(action == ACQ_READ_SKIP){             // slave DOWN, no probe due
+      anySkipped = true;
+      continue;
+    }
+
     // Build the generic request
     protocol_request_t request;
     request.tag = tag;
     request.operation = OP_READ;
 
     sys_status_t status = protocol_dispatcher_post(&request);
-    if(status != SYS_OK){
+    if(status == SYS_OK){
+      // Its response can only be handled by this task, after the scan.
+      acquisition_pending_set(sched, millis());
+    }
+    else {
       acquisition_read_not_sent(i, tag, status);
     }
+  }
+
+  if(anySkipped){
+    // Ends the last tag's gap before the lock (ACQ_SKIPPED_GAP_MS).
+    if(!system_task_should_run(&gTask)) return false;
+    acquisition_invalidate_skipped();
   }
   return true;
 }
@@ -275,6 +447,13 @@ static void acquisition_task(void* pvParameters){
   // previous run): check every tag once before trusting it.
   bool checkAll = true;
 
+  // Pending marks of a previous run are dropped with it: acquisition_start()
+  // reset the response queue, so replies they waited for may be gone. A reply
+  // still on the bus then clears a new mark early (one extra read, once).
+  for(uint16_t i = 0; i < gSchedCount; i++) acquisition_sched_reset(&gSched[i]);
+  // Sweep once on the first pass: a slave may have gone DOWN meanwhile.
+  memset(&gDownSweep, 0, sizeof(gDownSweep));
+
   while(system_task_should_run(&gTask)){
     uint32_t now = millis();
     // Values past their max age become invalid on every pass, not only at scan
@@ -284,6 +463,13 @@ static void acquisition_task(void* pvParameters){
       if(acquisition_expire_stale(now)) checkAll = false;
       // Ends the stale check gap (ACQ_STALE_CHECK_GAP_MS) before the scan or
       // the response wait starts a new one; also beats the watchdog.
+      if(!system_task_should_run(&gTask)) break;
+    }
+
+    // A slave that went DOWN (ISS-010): its tags' values become invalid on
+    // this pass. Usually one spinlock: the health generation did not change.
+    if(acquisition_sweep_down()){
+      // Ends the sweep gap (ACQ_DOWN_SWEEP_GAP_MS); also beats the watchdog.
       if(!system_task_should_run(&gTask)) break;
     }
 
@@ -299,7 +485,15 @@ static void acquisition_task(void* pvParameters){
     // Between scans the task waits for responses here. The wait is short
     // (ACQ_RESPONSE_WAIT_MS) because stop() cannot wake a queue receive.
     if(xQueueReceive(gAcqResponseQueue, &response, pdMS_TO_TICKS(ACQ_RESPONSE_WAIT_MS)) == pdPASS){
-      tag_runtime_t* runtime_tag = tag_runtime_get(response.tagId);
+      tag_runtime_t* runtime_tag = NULL;
+      uint16_t index = 0;
+      if(tag_runtime_index_of(response.tagId, &index)){
+        // Any response for the tag (value or failure, read or write: tokens
+        // are tag IDs, ISS-009) ends its pending read, even if it is dropped
+        // below on a lock timeout: the next scan may read it again.
+        acquisition_pending_clear(sched_at(index));
+        runtime_tag = tag_runtime_get_at(index);
+      }
 
       // On a lock timeout (logged by tag_runtime) this response is dropped and
       // nothing is written; the next scan reads the tag again.
@@ -325,12 +519,13 @@ static void acquisition_task(void* pvParameters){
 
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
-        // Failure responses come every scan for a refused tag or a dead slave
-        // (ISS-043): only a valid -> invalid change is logged, rate-limited. The
-        // cause is logged by the protocol service: refused reads, rejected
-        // replies, lock timeouts and a full eModbus queue rate-limited; Modbus
-        // timeouts and exceptions (on_modbus_error) still once per failure, not
-        // rate-limited (ISS-046).
+        // Failure responses can come every scan for a refused tag (ISS-043):
+        // only a valid -> invalid change is logged, rate-limited. The cause is
+        // logged by the protocol service, rate-limited there: refused reads,
+        // rejected replies, lock timeouts, a full eModbus queue and Modbus
+        // timeouts / exceptions (on_modbus_error, one line per interval for
+        // all tags, ISS-010); slave UP / DOWN transitions once each. Tags of a
+        // DOWN slave are not read (SKIP) except one probe per period.
         if(response.status != SYS_OK && wasValid){
           uint32_t suppressed = 0;
           if(tag_runtime_limit_take(&gReadFailLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
@@ -388,6 +583,17 @@ sys_status_t acquisition_init(const acquisition_config_t* cfg){
     }
   }
   gMaxAgeMs = acquisition_max_age_ms(gAcqScanInterval, busReadTags, modbusTimeoutMs);
+
+  // Scan state per tag (ISS-010): sized like the tag runtime, once (an
+  // earlier init attempt that failed later may have allocated it already).
+  if(gSched == NULL && tag_count() > 0){
+    gSched = (acquisition_tag_sched_t*)calloc(tag_count(), sizeof(acquisition_tag_sched_t));
+    if(gSched == NULL){
+      LOG_ERROR(MODULE, "Failed to allocate scan state for %u tags", (unsigned)tag_count());
+      return SYS_ERR_NO_MEMORY;
+    }
+    gSchedCount = tag_count();
+  }
 
   if(gAcqResponseQueue == NULL) gAcqResponseQueue = xQueueCreate(30, sizeof(protocol_response_t));
   if(gAcqResponseQueue == NULL){
