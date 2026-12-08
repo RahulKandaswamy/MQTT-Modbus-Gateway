@@ -156,7 +156,7 @@ reported; READ_WRITE tags can never be written (the subscriber accepts only WRIT
 a tag has one `functionCode`, see Q-002). Since ISS-043 a failed write also logs "Tag X: read
 failed" in acquisition, because the shared token makes it look like a read failure.
 
-### ISS-010 · modbus, acquisition · high · open
+### ISS-010 · modbus, acquisition · high · fixed (`fix/iss-010-slave-health`)
 **One dead slave marks the whole bus down; no backpressure.** Any single error posts
 MODBUS_NETWORK_DOWN + SYSTEM_FAULT, the next success posts UP (event flapping with several
 slaves). The scan queues every tag every interval regardless of pending requests; with
@@ -166,6 +166,12 @@ previous request is pending, the scan always finishes within its interval.
 Since ISS-043: on such an overloaded bus the tags at the end of the list get "eModbus queue
 full" on most scans and are marked invalid at once (before they kept a lagging value), and a
 reply that waited in the backlog still gets a fresh timestamp, which the age limit cannot see.
+Fixed (ADR 0015): per-slave health (`src/modbus_health.cpp`, 37 tests), poll decisions and
+pending marks in acquisition (`src/acquisition_sched.cpp`, 37 tests), bus-level events only.
+Left: a pass can still take 500 ms per tag if the dispatcher itself is stuck (its watchdog
+restarts the gateway); with more than about 100 read tags the extra reads are refused each
+scan; a dropped reply blocks that tag's re-read until its max age. **Not verified on
+hardware** (`hardware-test` tests 5 and 6).
 
 
 ### ISS-011 · modbus · medium · open

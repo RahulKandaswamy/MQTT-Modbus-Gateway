@@ -88,13 +88,14 @@ extern "C" {
  * only makes the limit longer (a later restart, never a false one). */
 #define MODBUS_LIVENESS_DEFAULT_SLOW_BAUD 300u
 
-/* C: our callbacks' worst case (on_modbus_error): two event_post() calls
- * (NETWORK_DOWN, SYSTEM_FAULT) that each wait up to the event post wait and
- * log a line on failure, its own "Modbus error" line and a full acquisition
- * queue line: 2 waits + 4 log lines. A log line is a logger mutex wait plus
- * one blocked HWCDC write (2 x LOGGER_LOCK_TIMEOUT_MS); modbus_service.cpp
- * checks both against the real constants. on_modbus_data is shorter (one
- * event_post, at most 3 lines). */
+/* C: our callbacks' worst case, sized when on_modbus_error posted two events
+ * (2 event post waits + 4 log lines). Since ISS-010 the callbacks post no
+ * events and write at most 3 lines (a slave UP/DOWN line, the rate-limited
+ * error or "reply rejected" line, a full acquisition queue line: 600 ms); the
+ * old value is kept as margin, so the limit (and ADR 0014's 14.4 s) does not
+ * change. A log line is a logger mutex wait plus one blocked HWCDC write
+ * (2 x LOGGER_LOCK_TIMEOUT_MS); modbus_service.cpp checks it against the real
+ * constant. */
 #define MODBUS_LIVENESS_EVENT_POST_WAIT_MS 500u
 #define MODBUS_LIVENESS_LOG_LINE_MS 200u
 #define MODBUS_LIVENESS_CALLBACK_MS \

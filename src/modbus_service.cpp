@@ -7,17 +7,65 @@
 #include "logger.h"
 #include "modbus_codec.h"
 #include "modbus_liveness.h"   // "worker hung" rule (host-tested, ISS-043)
+#include "modbus_health.h"     // per-slave health (host-tested, ISS-010)
 #include "system_events.h"
 #include "event_service.h"
 #include "system_health.h"     // system_restart()
 
 #define MODULE "MODBUS"
 
+/* modbus_health.h mirrors the eModbus error codes it classifies. */
+static_assert(MODBUS_ERR_SUCCESS == SUCCESS && MODBUS_ERR_ILLEGAL_FUNCTION == ILLEGAL_FUNCTION &&
+              MODBUS_ERR_ILLEGAL_DATA_ADDRESS == ILLEGAL_DATA_ADDRESS &&
+              MODBUS_ERR_ILLEGAL_DATA_VALUE == ILLEGAL_DATA_VALUE &&
+              MODBUS_ERR_SERVER_DEVICE_FAILURE == SERVER_DEVICE_FAILURE &&
+              MODBUS_ERR_ACKNOWLEDGE == ACKNOWLEDGE && MODBUS_ERR_SERVER_DEVICE_BUSY == SERVER_DEVICE_BUSY &&
+              MODBUS_ERR_NEGATIVE_ACKNOWLEDGE == NEGATIVE_ACKNOWLEDGE &&
+              MODBUS_ERR_MEMORY_PARITY_ERROR == MEMORY_PARITY_ERROR &&
+              MODBUS_ERR_GATEWAY_PATH_UNAVAIL == GATEWAY_PATH_UNAVAIL &&
+              MODBUS_ERR_GATEWAY_TARGET_NO_RESP == GATEWAY_TARGET_NO_RESP,
+              "modbus_health.h exception codes differ from eModbus");
+static_assert(MODBUS_ERR_TIMEOUT == TIMEOUT && MODBUS_ERR_INVALID_SERVER == INVALID_SERVER &&
+              MODBUS_ERR_CRC_ERROR == CRC_ERROR && MODBUS_ERR_FC_MISMATCH == FC_MISMATCH &&
+              MODBUS_ERR_SERVER_ID_MISMATCH == SERVER_ID_MISMATCH &&
+              MODBUS_ERR_PACKET_LENGTH_ERROR == PACKET_LENGTH_ERROR &&
+              MODBUS_ERR_PARAMETER_COUNT_ERROR == PARAMETER_COUNT_ERROR &&
+              MODBUS_ERR_PARAMETER_LIMIT_ERROR == PARAMETER_LIMIT_ERROR &&
+              MODBUS_ERR_REQUEST_QUEUE_FULL == REQUEST_QUEUE_FULL &&
+              MODBUS_ERR_ILLEGAL_IP_OR_PORT == ILLEGAL_IP_OR_PORT &&
+              MODBUS_ERR_IP_CONNECTION_FAILED == IP_CONNECTION_FAILED &&
+              MODBUS_ERR_TCP_HEAD_MISMATCH == TCP_HEAD_MISMATCH &&
+              MODBUS_ERR_EMPTY_MESSAGE == EMPTY_MESSAGE && MODBUS_ERR_ASCII_FRAME_ERR == ASCII_FRAME_ERR &&
+              MODBUS_ERR_ASCII_CRC_ERR == ASCII_CRC_ERR &&
+              MODBUS_ERR_ASCII_INVALID_CHAR == ASCII_INVALID_CHAR &&
+              MODBUS_ERR_BROADCAST_ERROR == BROADCAST_ERROR &&
+              MODBUS_ERR_UNDEFINED_ERROR == UNDEFINED_ERROR,
+              "modbus_health.h library error codes differ from eModbus");
+
 static bool gInitialized = false;
 static modbus_config_t gConfig;
 static ModbusClientRTU modbus(21);
 static SemaphoreHandle_t gModbusMutex = NULL;
-static bool gModbusCommHealthy = true;
+
+/* Per-slave health (ISS-010, modbus_health.h), including the per-slave limit
+ * of the UP/DOWN log lines. Recorded by the eModbus worker (callbacks), read
+ * and changed by the acquisition task (modbus_poll_decision,
+ * modbus_probe_cancel), the dispatcher task (modbus_read_request,
+ * modbus_report_health): always under gHealthMux, for the microseconds of one
+ * modbus_health_* call (O(1), or O(slaves) for the deferred log); registry
+ * scans and logging outside it. Filled in modbus_init() before the worker
+ * starts; empty (everything polled) if init failed. */
+static modbus_health_t gHealth;
+static portMUX_TYPE gHealthMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Rate limit of the per-error line in on_modbus_error (ISS-046): one limiter
+ * for all tags; the slave transitions say which slave is dead. */
+#define MODBUS_ERROR_LOG_INTERVAL_MS 10000u
+static tag_runtime_limit_t gErrorLogLimit;
+static portMUX_TYPE gErrorLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Bus event state (modbus_health.h), dispatcher task only (modbus_report_health). */
+static modbus_bus_event_state_t gBusEvent;
 
 /* Rate limit of the lock-timeout log line; written under gLockLogMux. */
 static tag_runtime_limit_t gLockLogLimit;
@@ -56,11 +104,13 @@ static portMUX_TYPE gNotInitLogMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t gLastProgressMs = 0;
 
 /* The callback term of the limit (MODBUS_LIVENESS_CALLBACK_MS) assumes one
- * log line costs 2 x LOGGER_LOCK_TIMEOUT_MS. Its event_post() wait mirrors
- * eventPostTicksPeriod (500 ms, private to src/event_service.cpp): keep them
- * equal until that wait is exported. */
+ * log line costs 2 x LOGGER_LOCK_TIMEOUT_MS; the callbacks write at most 3
+ * lines and post no events since ISS-010 (the term keeps its old, larger
+ * value as margin). */
 static_assert(MODBUS_LIVENESS_LOG_LINE_MS >= 2u * LOGGER_LOCK_TIMEOUT_MS,
               "the Modbus liveness callback term must cover one log line");
+static_assert(MODBUS_BUS_EVENT_LOG_LINE_MS >= 2u * LOGGER_LOCK_TIMEOUT_MS,
+              "the bus event bound must cover one log line");
 static portMUX_TYPE gProgressMux = portMUX_INITIALIZER_UNLOCKED;
 
 static void note_progress(uint32_t now){
@@ -102,20 +152,60 @@ static void log_read_refused(const tag_config_t* tag, const char* reason){
   }
 }
 
+/* "no-answer" / "bad replies" for a failure kind in a log line. */
+static const char* fail_kind_text(modbus_outcome_t kind){
+  return kind == MODBUS_OUTCOME_NO_REPLY ? "no-answer" : "bad replies";
+}
+
+/* Gives back the probe `tag` took if it is still outstanding (the read never
+ * reached the bus). Any task; one spinlock. */
+static void probe_give_back(const tag_config_t* tag){
+  if(!modbus_health_tag_tracked(tag)) return;
+  portENTER_CRITICAL(&gHealthMux);
+  (void)modbus_health_probe_cancel(&gHealth, tag->sourceConfig.modbus.slaveId, tag->tagId);
+  portEXIT_CRITICAL(&gHealthMux);
+}
+
+/* eModbus worker task: records the outcome of one request to the tag's slave
+ * (ISS-010) and logs a slave UP/DOWN change, limited per slave (at most one
+ * line per MODBUS_HEALTH_LOG_INTERVAL_MS; changes left out are reported with
+ * the slave's state by modbus_report_health). No event posts here (they could
+ * wait 500 ms on the worker). LOCAL and NEUTRAL outcomes are not recorded;
+ * a LOCAL one gives the tag's probe back. */
+static void health_record(const tag_config_t* tag, modbus_outcome_t outcome, uint8_t failCode){
+  if(tag == NULL || tag->source != TAG_SOURCE_MODBUS) return;
+  if(outcome == MODBUS_OUTCOME_LOCAL){
+    probe_give_back(tag);
+    return;
+  }
+  const uint32_t now = millis();
+  modbus_health_transition_t t;
+  portENTER_CRITICAL(&gHealthMux);
+  modbus_health_record(&gHealth, tag->sourceConfig.modbus.slaveId, outcome, failCode, now, &t);
+  portEXIT_CRITICAL(&gHealthMux);
+  if(t.change == MODBUS_HEALTH_NO_CHANGE || !t.log) return;
+
+  if(t.change == MODBUS_HEALTH_WENT_DOWN){
+    LOG_WARN(MODULE, "Slave %u DOWN after %u %s (%s), probing every %lu s, doubling up to %lu s "
+             "(%u earlier changes of this slave not logged)",
+             (unsigned)t.slaveId, (unsigned)t.failCount, fail_kind_text(t.failKind),
+             modbus_health_error_name(t.failCode), (unsigned long)(t.probeMs / 1000u),
+             (unsigned long)(MODBUS_SLAVE_PROBE_MAX_MS / 1000u), (unsigned)t.notLogged);
+  }
+  else {
+    LOG_INFO(MODULE, "Slave %u UP again after %lu s (%u earlier changes of this slave not logged)",
+             (unsigned)t.slaveId, (unsigned long)(t.downForMs / 1000u), (unsigned)t.notLogged);
+  }
+}
+
 /* eModbus worker task (a callback: no blocking beyond the bounded logger). */
 void on_modbus_data(ModbusMessage response, uint32_t token){
   note_progress(millis());  // any reply, even for an unknown token, is progress
 
   const tag_config_t* tag = tag_find_by_id(token);
   if(tag == NULL){
-    LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu", token);
+    LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu", (unsigned long)token);
     return;
-  }
-
-  // Any reply, even one that does not decode, means the bus is alive.
-  if(!gModbusCommHealthy) {
-    gModbusCommHealthy = true;
-    event_post(APP_EVENTS, APP_EVENT_MODBUS_NETWORK_UP, NULL, 0);
   }
 
   // The message is a std::vector (contiguous, no CRC) that lives for this
@@ -125,6 +215,10 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
   const modbus_decode_result_t res =
       modbus_decode_read(response.data(), response.size(), mb->functionCode, mb->quantity,
                          tag->dataType, mb->wordOrder, &value);
+
+  // Any reply that reached here, even one that does not decode, means the
+  // slave is alive (eModbus checked its CRC, server ID and function code).
+  health_record(tag, modbus_health_classify_decode(res), 0);
 
   if(res == MODBUS_DECODE_WRITE_ECHO){
     // The echo of this tag's write (FC05/06/0F/10, same code as the tag's) is
@@ -163,21 +257,34 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
   }
 }
 
+/* eModbus worker task (a callback): a timeout, an exception or a bad reply
+ * for one request. Counts for or against the slave (ISS-010; a
+ * SERVER_ID_MISMATCH counts neither way but is still logged here), marks the
+ * tag invalid through acquisition, and logs one ERROR line per
+ * MODBUS_ERROR_LOG_INTERVAL_MS (ISS-046). Posts no events. */
 void on_modbus_error(Error error, uint32_t token) {
   note_progress(millis());  // a timeout or exception still ends a request
 
-  LOG_ERROR(MODULE, "token %u, Modbus error: %u - %s", token, (int)error, (const char*)ModbusError(error));
-  
-  if(gModbusCommHealthy) {
-    gModbusCommHealthy = false;
-    event_post(APP_EVENTS, APP_EVENT_MODBUS_NETWORK_DOWN, NULL, 0);
-    event_post(APP_EVENTS, APP_EVENT_SYSTEM_FAULT, NULL, 0);
+  const tag_config_t* tag = tag_find_by_id(token);
+  const uint8_t code = (uint8_t)error;
+  health_record(tag, modbus_health_classify_error(code), code);
+
+  uint32_t suppressed = 0;
+  if(limit_take(&gErrorLogLimit, &gErrorLogMux, MODBUS_ERROR_LOG_INTERVAL_MS, &suppressed)){
+    LOG_ERROR(MODULE, "Tag %s (slave %u, token %lu): Modbus error %02X - %s "
+              "(%lu more errors since last report)",
+              (tag != NULL && tag->name != NULL) ? tag->name : "?",
+              (tag != NULL && tag->source == TAG_SOURCE_MODBUS) ? (unsigned)tag->sourceConfig.modbus.slaveId : 0u,
+              (unsigned long)token, (unsigned)code, (const char*)ModbusError(error),
+              (unsigned long)suppressed);
   }
 
   protocol_response_t p_resp;
+  memset(&p_resp, 0, sizeof(p_resp));
   p_resp.tagId = token;
   p_resp.status = SYS_ERR_FAIL;
-  acquisition_post_response(&p_resp);
+  // Failures (queue full: logged there, rate-limited) drop only this reply.
+  (void)acquisition_post_response(&p_resp);
 }
 
 sys_status_t modbus_lock(void){
@@ -232,6 +339,33 @@ sys_status_t modbus_init(const modbus_config_t* cfg){
     return SYS_ERR_NO_MEMORY;
   }
 
+  // Slave health table (ISS-010), filled before the eModbus worker starts.
+  // The registry is loaded before this step and does not change until reboot.
+  uint8_t tracked = 0;
+  uint16_t untracked = 0;
+  portENTER_CRITICAL(&gHealthMux);
+  modbus_health_reset(&gHealth);
+  portEXIT_CRITICAL(&gHealthMux);
+  for(uint16_t i = 0; i < tag_count(); i++){
+    const tag_config_t* tag = tag_get_at(i);
+    if(!modbus_health_tag_tracked(tag)) continue;
+    portENTER_CRITICAL(&gHealthMux);
+    (void)modbus_health_add_slave(&gHealth, tag->sourceConfig.modbus.slaveId);
+    tracked = gHealth.count;
+    untracked = gHealth.untracked;
+    portEXIT_CRITICAL(&gHealthMux);
+  }
+  LOG_INFO(MODULE, "Slave health: %u slaves polled; a slave is skipped after %u failed requests "
+           "in a row and probed every %lu s .. %lu s until it answers",
+           (unsigned)tracked, (unsigned)MODBUS_SLAVE_DOWN_AFTER,
+           (unsigned long)(MODBUS_SLAVE_PROBE_FIRST_MS / 1000u),
+           (unsigned long)(MODBUS_SLAVE_PROBE_MAX_MS / 1000u));
+  if(untracked > 0){
+    LOG_WARN(MODULE, "Slave health: %u more slave IDs beyond the %u tracked are always polled, "
+             "and the bus is never reported down", (unsigned)untracked,
+             (unsigned)MODBUS_HEALTH_MAX_SLAVES);
+  }
+
   RTUutils::prepareHardwareSerial(Serial1);
   Serial1.begin(gConfig.baudrate, gConfig.serialConfig, gConfig.rxPin, gConfig.txPin);
   modbus.setTimeout(gConfig.timeoutMs);
@@ -277,6 +411,103 @@ void modbus_check_liveness(void){
   system_restart(SYSTEM_RESTART_HEALTH_WATCHDOG, "modbus");  // does not return
 }
 
+modbus_poll_t modbus_poll_decision(const tag_config_t* tag, uint32_t nowMs){
+  // A tag whose read never reaches the bus (not Modbus, write-only, refused
+  // function code or type) must never take a probe: POLL, table untouched.
+  if(!modbus_health_tag_tracked(tag)) return MODBUS_POLL;
+  const uint8_t slaveId = tag->sourceConfig.modbus.slaveId;
+
+  bool hasLast = false;
+  uint32_t lastTagId = 0;
+  portENTER_CRITICAL(&gHealthMux);
+  const bool due = modbus_health_probe_due(&gHealth, slaveId, nowMs, &hasLast, &lastTagId);
+  portEXIT_CRITICAL(&gHealthMux);
+
+  // Only while a probe is due: which tag the rotation gives it to, from the
+  // registry (read-only after boot), outside the spinlock. O(tags).
+  uint32_t nextTagId = tag->tagId;
+  if(due){
+    (void)modbus_health_next_probe_tag(tag_get_at, tag_count(), slaveId, hasLast, lastTagId,
+                                       &nextTagId);
+  }
+
+  // The state may have changed in between (a reply made the slave UP, or a
+  // probe was given back): decide checks everything again.
+  portENTER_CRITICAL(&gHealthMux);
+  modbus_poll_t d = modbus_health_decide_tag(&gHealth, tag, nextTagId, nowMs);
+  portEXIT_CRITICAL(&gHealthMux);
+  return d;
+}
+
+void modbus_probe_cancel(const tag_config_t* tag){
+  probe_give_back(tag);
+}
+
+bool modbus_slave_is_down(uint8_t slaveId){
+  portENTER_CRITICAL(&gHealthMux);
+  bool down = modbus_health_is_down(&gHealth, slaveId);
+  portEXIT_CRITICAL(&gHealthMux);
+  return down;
+}
+
+uint32_t modbus_slave_generation(void){
+  portENTER_CRITICAL(&gHealthMux);
+  uint32_t gen = modbus_health_generation(&gHealth);
+  portEXIT_CRITICAL(&gHealthMux);
+  return gen;
+}
+
+bool modbus_report_health(void){
+  if(!gInitialized) return false;
+
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&gHealthMux);
+  const bool allDown = modbus_health_all_down(&gHealth);
+  const unsigned slaves = gHealth.count;
+  portEXIT_CRITICAL(&gHealthMux);
+
+  const modbus_bus_event_t ev = modbus_bus_event_next(&gBusEvent, allDown, now);
+  if(ev != MODBUS_BUS_EVENT_NONE){
+    // At most one event_post (MODBUS_BUS_EVENT_POST_WAIT_MS, plus its own line
+    // on failure) and one line of ours: MODBUS_BUS_EVENT_MAX_MS.
+    const bool down = (ev == MODBUS_BUS_EVENT_DOWN);
+    sys_status_t st = event_post(APP_EVENTS,
+                                 down ? APP_EVENT_MODBUS_NETWORK_DOWN : APP_EVENT_MODBUS_NETWORK_UP,
+                                 NULL, 0);
+    modbus_bus_event_result(&gBusEvent, ev, st == SYS_OK, now);
+    if(st != SYS_OK){
+      LOG_WARN(MODULE, "Modbus bus %s event not posted (%d), retry in %lu s",
+               down ? "down" : "up", (int)st, (unsigned long)(MODBUS_BUS_EVENT_RETRY_MS / 1000u));
+    }
+    else if(down){
+      LOG_WARN(MODULE, "All %u slaves DOWN: Modbus bus down (check cable, adapter, baud rate)",
+               slaves);
+    }
+    else {
+      LOG_INFO(MODULE, "A slave answers again: Modbus bus up");
+    }
+    return true;
+  }
+
+  // No event this pass: at most one deferred slave line (a slave whose
+  // changes were left out by the per-slave log limit).
+  modbus_health_log_t l;
+  portENTER_CRITICAL(&gHealthMux);
+  const bool got = modbus_health_take_deferred_log(&gHealth, now, &l);
+  portEXIT_CRITICAL(&gHealthMux);
+  if(!got) return false;
+  if(l.down){
+    LOG_WARN(MODULE, "Slave %u is DOWN (last failure: %s, %s; %u changes not logged)",
+             (unsigned)l.slaveId, fail_kind_text(l.failKind), modbus_health_error_name(l.failCode),
+             (unsigned)l.notLogged);
+  }
+  else {
+    LOG_INFO(MODULE, "Slave %u is UP (%u changes not logged)", (unsigned)l.slaveId,
+             (unsigned)l.notLogged);
+  }
+  return true;
+}
+
 sys_status_t modbus_read_request(const protocol_request_t* request){
   if(!gInitialized) {
     // Repeats every scan for every Modbus tag when init failed: rate-limited.
@@ -315,16 +546,23 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   }
 
   // Every failure below logs its own line: the dispatcher does not log reads.
+  // A read that does not reach the eModbus queue below gives back the probe
+  // it may carry (ISS-010): a local failure says nothing about the slave.
   Error err;
   sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there (rate-limited)
-  if(lockSt != SYS_OK) return lockSt;
+  if(lockSt != SYS_OK){
+    probe_give_back(request->tag);
+    return lockSt;
+  }
   err = modbus.addRequest(request->tag->tagId, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
   if(modbus_unlock() != SYS_OK){
     LOG_ERROR(MODULE, "Unlock failed after read of tag %s", request->tag->name);  // not expected
+    if(err != SUCCESS) probe_give_back(request->tag);
     return SYS_ERR_FAIL;
   }
 
   if(err != SUCCESS){
+    probe_give_back(request->tag);
     // E.g. REQUEST_QUEUE_FULL while the worker is slow or hung: repeats every
     // scan for every tag, so rate-limited.
     uint32_t suppressed = 0;

@@ -21,3 +21,4 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0012](0012-watchdog-reset-record-safe-mode.md) | Software watchdog per task, reset record and crash-loop safe mode | Accepted (restart path and classification amended by 0013) |
 | [0013](0013-restart-mspi-low-speed-and-recovered-restarts.md) | Restarts switch the flash interface to low speed; a watchdog-finished planned restart is planned | Accepted |
 | [0014](0014-stale-values-and-library-liveness.md) | Values expire, a hung Modbus worker restarts, MQTT reconnects with the user's settings | Accepted |
+| [0015](0015-modbus-health-per-slave.md) | Modbus health per slave, one read in flight per tag | Accepted |

@@ -67,8 +67,8 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 2 | Boot with empty / corrupt config files | Device still boots into setup hotspot + portal |
 | 3 | Wi-Fi AP off for 5 min, then on | Reconnects without reboot; MQTT and publishing resume; no duplicate publishes |
 | 4 | Broker down/up 10× quickly | One MQTT session, one publisher task, status topic correct each time |
-| 5 | Unplug RS485 / stop simulator | Tags go invalid/quality bad; other slaves unaffected; recovers when restored |
-| 6 | One slave dead, others alive | Scan cycle still within interval; no "network down" for the whole bus |
+| 5 | Unplug RS485 / stop simulator | All tags invalid; one DOWN line per slave and one "all Modbus slaves down" event; recovers when restored |
+| 6 | One slave dead, others alive | Live slave's tags stay valid and fresh; one "Slave N DOWN after 3 no-answer" line, dead slave's tags invalid within ~0.5 s, probes at 10, 20, 40 s ... 5 min; no "network down" for the whole bus; "Slave N UP again" when restored |
 | 7 | Commands: valid, wrong type, out of range, retained | Only valid non-retained commands write; others rejected and logged |
 | 8 | Config save from portal, power cut during save (×10) | Device always boots with old or new config, never a broken one |
 | 9 | 24 h soak | `minFreeHeap` stable, no resets (`/api/system` uptime keeps growing) |
