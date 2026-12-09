@@ -10,11 +10,18 @@
  * the per-slave Modbus health decides whether a read is sent (POLL / PROBE) or
  * skipped (SKIP, the slave is DOWN: the value is invalid). A slave going DOWN
  * invalidates its tags' values on the next loop pass.
+ *
+ * ISS-048: a failed read invalidates the value at once only when the failure
+ * is final (exception, rejected reply, read refused, dispatcher not running).
+ * A temporary one (timeout, broken frame, busy, a full queue, a lock timeout)
+ * keeps the last good value valid; the max age (ADR 0014) and the slave
+ * going DOWN (ADR 0015) bound how long (acquisition_result.h).
  */
 #include <stdlib.h>
 #include <string.h>
 #include "acquisition.h"
 #include "acquisition_age.h"
+#include "acquisition_result.h"
 #include "acquisition_sched.h"
 #include "logger.h"
 #include "modbus_service.h"
@@ -241,14 +248,19 @@ static bool acquisition_expire_stale(uint32_t now){
 
 /**
  * @brief A read request for the tag at registry index `index` could not be
- * sent (dispatcher stopped, queue full): marks the tag invalid at once (ISS-043)
- * instead of waiting for the age limit, and logs it, rate-limited.
- * Bounded: one tag_runtime lock (on a timeout, logged by tag_runtime, the tag is
- * left as it is; the stale check still catches it) and one log line.
+ * sent, and logs it, rate-limited (acquisition_not_sent_invalidates, ISS-048):
+ *  - SYS_ERR_BUSY (dispatcher queue still full after its wait): a local,
+ *    temporary problem. The value is kept (no lock, nothing written); the max
+ *    age (ADR 0014) still invalidates it if no good reply comes.
+ *  - any other status (dispatcher not running, invalid request): the tag is
+ *    marked invalid at once (ISS-043) instead of waiting for the age limit.
+ * Bounded: at most one tag_runtime lock (on a timeout, logged by tag_runtime,
+ * the tag is left as it is; the stale check still catches it) and one log line.
  */
 static void acquisition_read_not_sent(uint16_t index, const tag_config_t* tag, sys_status_t status){
+  const bool invalidate = acquisition_not_sent_invalidates(status);
   bool invalidated = false;
-  if(tag_runtime_lock() == SYS_OK){
+  if(invalidate && tag_runtime_lock() == SYS_OK){
     // Runtime index i was built from tag_get_at(i); check it is the same tag.
     tag_runtime_t* rt = tag_runtime_get_at(index);
     if(rt != NULL && rt->config == tag){
@@ -262,7 +274,8 @@ static void acquisition_read_not_sent(uint16_t index, const tag_config_t* tag, s
   uint32_t suppressed = 0;
   if(tag_runtime_limit_take(&gNotSentLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
     LOG_ERROR(MODULE, "Read request for tag %s not sent (%d)%s (%lu more since last report)",
-              tag->name, (int)status, invalidated ? ", value invalid" : "",
+              tag->name, (int)status,
+              !invalidate ? ", value kept" : (invalidated ? ", value invalid" : ""),
               (unsigned long)suppressed);
   }
 }
@@ -361,8 +374,9 @@ static modbus_poll_t scan_poll_decision(void* ctx){
  *
  * For every tag that is read (not WRITE_ONLY) and not pending
  * (acquisition_plan_read): POLL / PROBE -> post the read and mark the tag
- * pending if it was queued (a failed post marks the value invalid at once, as
- * before, and leaves the tag free for the next scan); SKIP -> not posted, the
+ * pending if it was queued (a failed post leaves the tag free for the next
+ * scan; it marks the value invalid at once unless the dispatcher queue was
+ * only full, ISS-048: acquisition_read_not_sent); SKIP -> not posted, the
  * value is marked invalid after the loop (one lock for all skipped tags).
  * Pending tags are left alone: their reply (value or failure) clears the mark,
  * or it expires after the max age.
@@ -383,8 +397,9 @@ static modbus_poll_t scan_poll_decision(void* ctx){
  * tag per scan.
  * Limits that remain: with more Modbus read tags (plus pending writes) than
  * the eModbus queue limit (100), the excess reads are refused by addRequest;
- * the dispatcher posts a failure (value invalid, mark cleared) and the tag is
- * tried again next scan. More than 30 such failures, or more than 30 system
+ * the dispatcher posts a temporary failure (value kept, ISS-048; mark
+ * cleared) and the tag is tried again next scan; if that repeats, the max age
+ * invalidates the value. More than 30 such failures, or more than 30 system
  * reads (answered synchronously), in one scan overflow the response queue
  * while this task is still scanning: those replies are dropped (logged,
  * rate-limited), the tag stays pending until its mark expires (max age) and
@@ -498,12 +513,25 @@ static void acquisition_task(void* pvParameters){
         runtime_tag = tag_runtime_get_at(index);
       }
 
+      // What the response does to the value (ISS-048, acquisition_result.h):
+      // a good reply stores it; a final failure (exception, rejected reply,
+      // read refused) invalidates it at once; a temporary failure (timeout,
+      // broken frame, slave busy, a local queue or lock) writes nothing, so
+      // the tag keeps its last good value, valid flag, timestamp and changed
+      // flag, and its age is not refreshed: the stale check (max age, ADR
+      // 0014) and the DOWN sweep (3 failures in a row, ADR 0015) still
+      // invalidate a value that stays unanswered. Only an explicit TEMPORARY
+      // keeps the value; any other fail kind is final.
+      const bool store = (response.status == SYS_OK);
+      const bool invalidate = acquisition_read_fail_invalidates(
+          response.status, response.fail == PROTOCOL_FAIL_TEMPORARY);
+
       // On a lock timeout (logged by tag_runtime) this response is dropped and
       // nothing is written; the next scan reads the tag again.
-      if(runtime_tag != NULL && tag_runtime_lock() == SYS_OK){
+      if(runtime_tag != NULL && (store || invalidate) && tag_runtime_lock() == SYS_OK){
         bool wasValid = runtime_tag->valid;
         uint32_t readMs = millis();
-        if(response.status == SYS_OK){
+        if(store){
           runtime_tag->value = response.value;
           runtime_tag->valid = true;
           runtime_tag->timestamp = readMs;
@@ -517,19 +545,21 @@ static void acquisition_task(void* pvParameters){
         (void)tag_runtime_unlock();
 
         // Task-only state: arms the stale check if no value was tracked (a
-        // newer read never replaces the tracked oldest one).
-        if(response.status == SYS_OK) acquisition_expiry_note(&gExpiry, readMs, readMs);
+        // newer read never replaces the tracked oldest one). Good reads only:
+        // a failure never refreshes the age.
+        if(store) acquisition_expiry_note(&gExpiry, readMs, readMs);
 
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
-        // Failure responses can come every scan for a refused tag (ISS-043):
+        // Final failures can come every scan for a refused tag (ISS-043):
         // only a valid -> invalid change is logged, rate-limited. The cause is
         // logged by the protocol service, rate-limited there: refused reads,
         // rejected replies, lock timeouts, a full eModbus queue and Modbus
         // timeouts / exceptions (on_modbus_error, one line per interval for
         // all tags, ISS-010); slave UP / DOWN transitions once each. Tags of a
         // DOWN slave are not read (SKIP) except one probe per period.
-        if(response.status != SYS_OK && wasValid){
+        // Temporary failures log nothing here (the value is kept).
+        if(invalidate && wasValid){
           uint32_t suppressed = 0;
           if(tag_runtime_limit_take(&gReadFailLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
             LOG_ERROR(MODULE, "Tag %s: read failed (%d), value invalid (%lu more since last report)",

@@ -8,8 +8,10 @@
  * No Arduino / FreeRTOS dependencies. acquisition.cpp computes the limit once
  * in acquisition_init() and, once per scan pass, marks every valid tag whose
  * last good read is older than it invalid. A tag that gets no reply at all
- * (request never sent, reply dropped, eModbus worker hung) then stops being
- * published instead of repeating its last value forever.
+ * (request never sent, reply dropped, eModbus worker hung) or only temporary
+ * failures (timeouts, broken frames: they keep the value and do not refresh
+ * its age, ISS-048, acquisition_result.h) then stops being published instead
+ * of repeating its last value forever.
  *
  * Time is uint32 milliseconds (millis()); ages use unsigned subtraction, so a
  * millis() wrap (every 49.7 days) between the last good read and the check is
