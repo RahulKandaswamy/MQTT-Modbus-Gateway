@@ -152,6 +152,16 @@ static void log_read_refused(const tag_config_t* tag, const char* reason){
   }
 }
 
+/* protocol_fail_t for a temporary / final failure (ISS-048, modbus_health.h). */
+static protocol_fail_t fail_kind(bool temporary){
+  return temporary ? PROTOCOL_FAIL_TEMPORARY : PROTOCOL_FAIL_FINAL;
+}
+
+/* Writes the kind of a local read failure to *out (may be NULL). */
+static void set_fail(protocol_fail_t* out, protocol_fail_t kind){
+  if(out != NULL) *out = kind;
+}
+
 /* "no-answer" / "bad replies" for a failure kind in a log line. */
 static const char* fail_kind_text(modbus_outcome_t kind){
   return kind == MODBUS_OUTCOME_NO_REPLY ? "no-answer" : "bad replies";
@@ -235,7 +245,10 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
     p_resp.status = SYS_OK;
   }
   else {
-    p_resp.status = SYS_ERR_FAIL;  // acquisition marks the tag invalid
+    // The slave answered and the answer is not a value: final, acquisition
+    // marks the tag invalid at once (ISS-048).
+    p_resp.status = SYS_ERR_FAIL;
+    p_resp.fail = fail_kind(modbus_fail_is_temporary_decode(res));
   }
   // Failures (queue full: logged there; acquisition stopping) only drop this
   // one reply; the next scan reads the tag again.
@@ -259,8 +272,10 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
 
 /* eModbus worker task (a callback): a timeout, an exception or a bad reply
  * for one request. Counts for or against the slave (ISS-010; a
- * SERVER_ID_MISMATCH counts neither way but is still logged here), marks the
- * tag invalid through acquisition, and logs one ERROR line per
+ * SERVER_ID_MISMATCH counts neither way but is still logged here), posts the
+ * failure to acquisition with its kind (ISS-048: a timeout or broken frame is
+ * temporary and keeps the last good value, a refusing exception is final and
+ * invalidates the tag), and logs one ERROR line per
  * MODBUS_ERROR_LOG_INTERVAL_MS (ISS-046). Posts no events. */
 void on_modbus_error(Error error, uint32_t token) {
   note_progress(millis());  // a timeout or exception still ends a request
@@ -283,6 +298,7 @@ void on_modbus_error(Error error, uint32_t token) {
   memset(&p_resp, 0, sizeof(p_resp));
   p_resp.tagId = token;
   p_resp.status = SYS_ERR_FAIL;
+  p_resp.fail = fail_kind(modbus_fail_is_temporary_error(code));
   // Failures (queue full: logged there, rate-limited) drop only this reply.
   (void)acquisition_post_response(&p_resp);
 }
@@ -508,8 +524,12 @@ bool modbus_report_health(void){
   return true;
 }
 
-sys_status_t modbus_read_request(const protocol_request_t* request){
+sys_status_t modbus_read_request(const protocol_request_t* request, protocol_fail_t* fail){
+  // Every return below sets *fail (ISS-048; table in modbus_health.h).
+  set_fail(fail, PROTOCOL_FAIL_FINAL);
   if(!gInitialized) {
+    // Lasts until reboot: final (modbus_fail_is_temporary_local).
+    set_fail(fail, fail_kind(modbus_fail_is_temporary_local(MODBUS_LOCAL_NOT_INITIALISED)));
     // Repeats every scan for every Modbus tag when init failed: rate-limited.
     uint32_t suppressed = 0;
     if(limit_take(&gNotInitLogLimit, &gNotInitLogMux, MODBUS_READ_FAIL_LOG_INTERVAL_MS, &suppressed)){
@@ -520,6 +540,8 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
     }
     return SYS_ERR_INVALID_STATE;
   }
+  // A NULL request or a tag that is not Modbus is a caller bug: final.
+  set_fail(fail, fail_kind(modbus_fail_is_temporary_local(MODBUS_LOCAL_BAD_REQUEST)));
   if(request == NULL || request->tag == NULL) {
     LOG_ERROR(MODULE, "Invalid params");
     return SYS_ERR_INVALID_PARAM;
@@ -534,6 +556,8 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   // A read must use a read code: addRequest(fc 06, address, quantity) would
   // write `quantity` into the register on every scan. Refused before the
   // lock; logged rate-limited because acquisition asks again every scan.
+  // Refused by configuration: final.
+  set_fail(fail, fail_kind(modbus_fail_is_temporary_local(MODBUS_LOCAL_READ_REFUSED)));
   if(!modbus_is_read_fc(cfg->functionCode)){
     log_read_refused(request->tag, "not a read function code (01-04)");
     return SYS_ERR_INVALID_PARAM;
@@ -552,17 +576,29 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
   sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there (rate-limited)
   if(lockSt != SYS_OK){
     probe_give_back(request->tag);
+    // A busy mutex passes (temporary); INVALID_STATE (not initialised) cannot
+    // happen after the check above, but would be final.
+    set_fail(fail, fail_kind(modbus_fail_is_temporary_local(
+                       lockSt == SYS_ERR_TIMEOUT ? MODBUS_LOCAL_LOCK_TIMEOUT
+                                                 : MODBUS_LOCAL_NOT_INITIALISED)));
     return lockSt;
   }
   err = modbus.addRequest(request->tag->tagId, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
   if(modbus_unlock() != SYS_OK){
     LOG_ERROR(MODULE, "Unlock failed after read of tag %s", request->tag->name);  // not expected
     if(err != SUCCESS) probe_give_back(request->tag);
+    // Queued: its own reply decides (temporary). Refused: by its error code.
+    set_fail(fail, fail_kind(err == SUCCESS
+                                 ? modbus_fail_is_temporary_local(MODBUS_LOCAL_UNLOCK_FAILED)
+                                 : modbus_fail_is_temporary_error((uint8_t)err)));
     return SYS_ERR_FAIL;
   }
 
   if(err != SUCCESS){
     probe_give_back(request->tag);
+    // REQUEST_QUEUE_FULL passes (temporary); a request eModbus refuses for
+    // good (slave id, quantity, function code) is final.
+    set_fail(fail, fail_kind(modbus_fail_is_temporary_error((uint8_t)err)));
     // E.g. REQUEST_QUEUE_FULL while the worker is slow or hung: repeats every
     // scan for every tag, so rate-limited.
     uint32_t suppressed = 0;
@@ -575,6 +611,7 @@ sys_status_t modbus_read_request(const protocol_request_t* request){
     }
     return SYS_ERR_FAIL;
   }
+  set_fail(fail, PROTOCOL_FAIL_FINAL);  // queued: unused
   return SYS_OK;
 }
 

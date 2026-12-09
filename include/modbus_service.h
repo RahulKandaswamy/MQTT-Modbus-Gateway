@@ -25,9 +25,15 @@ typedef struct{
 
 sys_status_t modbus_init(const modbus_config_t* cfg);
 /* Queue a read / write on the bus (asynchronous; the result arrives through
- * acquisition_post_response()). Blocks at most MODBUS_LOCK_TIMEOUT_MS.
- * SYS_ERR_TIMEOUT: lock not free (logged, rate-limited), nothing queued. */
-sys_status_t modbus_read_request(const protocol_request_t* request);
+ * acquisition_post_response(), failures with their kind, ISS-048).
+ * Blocks at most MODBUS_LOCK_TIMEOUT_MS.
+ * SYS_ERR_TIMEOUT: lock not free (logged, rate-limited), nothing queued.
+ * modbus_read_request: on any failure *fail (if not NULL) gets the kind of
+ * the failure for the tag's value (modbus_health.h "fail kind", local causes
+ * and addRequest errors): PROTOCOL_FAIL_TEMPORARY for a lock timeout or a
+ * full eModbus queue, PROTOCOL_FAIL_FINAL for not initialised, a bad or
+ * refused request; on SYS_OK it gets PROTOCOL_FAIL_FINAL (unused). */
+sys_status_t modbus_read_request(const protocol_request_t* request, protocol_fail_t* fail);
 sys_status_t modbus_write_request(const protocol_request_t* request);
 
 /* Restarts the gateway if the eModbus worker is hung (ISS-043): requests are

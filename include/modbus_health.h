@@ -223,6 +223,76 @@ modbus_outcome_t modbus_health_classify_error(uint8_t errorCode);
  * NOT_FINITE, ..., unknown values) -> REFUSED: the slave did answer. */
 modbus_outcome_t modbus_health_classify_decode(modbus_decode_result_t result);
 
+/* ------------------------------------------------------------ fail kind
+ * Temporary or final: what a failed read means for the tag's last good value
+ * (ISS-048). Health (above) asks "is the slave alive?"; this asks "is the
+ * last value still trustworthy?". A slave that answers every other request
+ * stays UP (3 in a row rule), so a single miss must not flip its tags.
+ *   temporary  no usable answer this time; the last good value stays valid.
+ *              Bounded by the value's maximum age (ADR 0014) and by the
+ *              slave going DOWN (ADR 0015).
+ *   final      the slave or the configuration says the value is not there;
+ *              the tag is invalid at once.
+ *
+ * eModbus error (onError, or addRequest's return), modbus_fail_is_temporary_error:
+ *   code                          health      kind        why
+ *   TIMEOUT, 0A, 0B,
+ *   IP_CONNECTION_FAILED          NO_REPLY    temporary   nobody answered this time
+ *   CRC, FC_MISMATCH,
+ *   PACKET_LENGTH, TCP_HEAD,
+ *   ASCII_FRAME/CRC/INVALID_CHAR  BAD_REPLY   temporary   noise or a broken frame
+ *   UNDEFINED_ERROR, unknown
+ *   codes from 0xE0 up            BAD_REPLY   final       unknown: do not hide it
+ *   SERVER_ID_MISMATCH            NEUTRAL     temporary   another slave's late reply
+ *   05 ACKNOWLEDGE,
+ *   06 SERVER_DEVICE_BUSY         REFUSED     temporary   the slave says "try later"
+ *                                                         (Modbus spec): it has no
+ *                                                         answer now, not a "no"
+ *   01-04, 07, 08 and any other
+ *   exception code below 0xE0     REFUSED     final       the slave refused the read
+ *   REQUEST_QUEUE_FULL            LOCAL       temporary   the queue drains
+ *   INVALID_SERVER, PARAMETER_*,
+ *   ILLEGAL_IP_OR_PORT,
+ *   EMPTY_MESSAGE, BROADCAST,
+ *   SUCCESS                       LOCAL       final       the request itself is refused
+ *                                                         (slave id, quantity); it would
+ *                                                         be refused again every scan
+ * A reply our decoder rejects (modbus_fail_is_temporary_decode): every result
+ * (EXCEPTION, BAD_FC, BAD_QUANTITY, BAD_TYPE, BAD_ORDER, SHORT, LONG,
+ * BYTECOUNT, BAD_PARAM, NOT_FINITE, unknown) is final: the slave answered
+ * (health REFUSED) and the answer is not a value. With eModbus 1.7.6 an
+ * exception reply goes to onError, never to the decoder.
+ * A read that failed before the bus (modbus_fail_is_temporary_local):
+ *   NOT_INITIALISED  final       Modbus init failed: lasts until reboot
+ *   BAD_REQUEST      final       NULL request or tag, not a Modbus tag
+ *   READ_REFUSED     final       write function code or a type no read decodes
+ *   LOCK_TIMEOUT     temporary   the Modbus mutex was busy this time
+ *   UNLOCK_FAILED    temporary   only after addRequest() queued the request:
+ *                                its own reply decides (not expected)
+ * addRequest() refusing the request: by its error code (table above).
+ * Unknown values of any input: final. Zero (MODBUS_ERR_SUCCESS, decode OK,
+ * MODBUS_LOCAL_NOT_INITIALISED) is final. */
+
+/* Why a read failed before it reached the bus (modbus_read_request). */
+typedef enum {
+  MODBUS_LOCAL_NOT_INITIALISED = 0,
+  MODBUS_LOCAL_BAD_REQUEST,
+  MODBUS_LOCAL_READ_REFUSED,
+  MODBUS_LOCAL_LOCK_TIMEOUT,
+  MODBUS_LOCAL_UNLOCK_FAILED
+} modbus_local_cause_t;
+
+/* True if a request that ended with eModbus error errorCode (onError, or
+ * the return of addRequest) is a temporary failure for its tag. */
+bool modbus_fail_is_temporary_error(uint8_t errorCode);
+
+/* True if a reply the decoder answered with `result` is a temporary failure:
+ * never (false also for OK / WRITE_ECHO, which are not failures). */
+bool modbus_fail_is_temporary_decode(modbus_decode_result_t result);
+
+/* True if a read that failed locally for `cause` is a temporary failure. */
+bool modbus_fail_is_temporary_local(modbus_local_cause_t cause);
+
 /* Short constant name of an eModbus error code for logs ("TIMEOUT",
  * "CRC_ERROR", ...); "EXCEPTION" for other codes below 0xE0, "UNKNOWN" from
  * 0xE0 up. */

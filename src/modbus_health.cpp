@@ -66,6 +66,60 @@ modbus_outcome_t modbus_health_classify_decode(modbus_decode_result_t result) {
   return MODBUS_OUTCOME_REFUSED;
 }
 
+/* Table and reasons in modbus_health.h ("fail kind"). Written out per code
+ * rather than derived from the outcome, so every code has an explicit row;
+ * test_modbus_fail_kind checks both against each other. */
+bool modbus_fail_is_temporary_error(uint8_t errorCode) {
+  switch (errorCode) {
+    // No answer this time.
+    case MODBUS_ERR_TIMEOUT:
+    case MODBUS_ERR_GATEWAY_PATH_UNAVAIL:
+    case MODBUS_ERR_GATEWAY_TARGET_NO_RESP:
+    case MODBUS_ERR_IP_CONNECTION_FAILED:
+    // Noise or a broken frame.
+    case MODBUS_ERR_CRC_ERROR:
+    case MODBUS_ERR_FC_MISMATCH:
+    case MODBUS_ERR_PACKET_LENGTH_ERROR:
+    case MODBUS_ERR_TCP_HEAD_MISMATCH:
+    case MODBUS_ERR_ASCII_FRAME_ERR:
+    case MODBUS_ERR_ASCII_CRC_ERR:
+    case MODBUS_ERR_ASCII_INVALID_CHAR:
+    // Another slave's late reply in this request's window.
+    case MODBUS_ERR_SERVER_ID_MISMATCH:
+    // The slave says "try later".
+    case MODBUS_ERR_ACKNOWLEDGE:
+    case MODBUS_ERR_SERVER_DEVICE_BUSY:
+    // The eModbus queue drains.
+    case MODBUS_ERR_REQUEST_QUEUE_FULL:
+      return true;
+
+    // Refusing exceptions (01-04, 07, 08, others below 0xE0), requests the
+    // library refuses for good, UNDEFINED_ERROR and unknown codes.
+    default:
+      return false;
+  }
+}
+
+bool modbus_fail_is_temporary_decode(modbus_decode_result_t result) {
+  // The slave answered and the answer is not a value (or it is a value):
+  // never a reason to keep the old one.
+  (void)result;
+  return false;
+}
+
+bool modbus_fail_is_temporary_local(modbus_local_cause_t cause) {
+  switch (cause) {
+    case MODBUS_LOCAL_LOCK_TIMEOUT:
+    case MODBUS_LOCAL_UNLOCK_FAILED:
+      return true;
+    case MODBUS_LOCAL_NOT_INITIALISED:
+    case MODBUS_LOCAL_BAD_REQUEST:
+    case MODBUS_LOCAL_READ_REFUSED:
+    default:
+      return false;
+  }
+}
+
 const char* modbus_health_error_name(uint8_t errorCode) {
   switch (errorCode) {
     case MODBUS_ERR_SUCCESS:                return "SUCCESS";
