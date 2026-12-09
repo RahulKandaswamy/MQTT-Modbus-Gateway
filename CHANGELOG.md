@@ -73,7 +73,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - A tag no longer keeps an old value marked valid when replies stop arriving (request never
   sent, reply lost, Modbus library stuck): a value older than its maximum age (3 scan
   intervals, at least 10 s, longer on a busy bus) is marked invalid and no longer published;
-  a read that cannot be sent invalidates its tag at once (ISS-043, ADR 0014).
+  a read refused by the dispatcher (other than a full queue) invalidates its tag at once (ISS-043, ADR 0014).
+- A slave that misses some replies (noisy line, busy slave) no longer makes its values flicker
+  between valid and missing: a temporary failure (timeout, broken frame, busy reply, full queue)
+  keeps the last good value until a reply comes or its maximum age runs out; refusals and bad
+  replies still invalidate at once (ISS-048, ADR 0016).
 - One dead Modbus slave no longer takes the whole bus down: health is tracked per slave
   (DOWN after 3 failed requests in a row, probed every 10 s doubling to 5 min, UP on any
   answer); a down slave's tags go invalid at once and are not polled; each tag has at most one

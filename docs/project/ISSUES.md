@@ -151,7 +151,8 @@ Read and write requests use the same token (`tagId`), so replies can't be told a
 Done when: tokens encode operation + sequence, write results are routed separately and
 reported (see Q-003 for the ack topic).
 Partly fixed with ISS-008: write echoes are recognised and no longer decoded as values. Still
-open: a failed write (`on_modbus_error`, same token) marks the tag invalid; results are not
+open: a write refused with an exception (`on_modbus_error`, same token) marks the tag invalid (a
+write timeout keeps the read value since ISS-048); results are not
 reported; READ_WRITE tags can never be written (the subscriber accepts only WRITE_ONLY tags and
 a tag has one `functionCode`, see Q-002). Since ISS-043 a failed write also logs "Tag X: read
 failed" in acquisition, because the shared token makes it look like a read failure.
@@ -491,7 +492,7 @@ because it killed the USB serial console); a `wdt` reset with a planned note is 
 planned (`restartRecovered`). Left: `/api/system` does not show `restartRecovered` yet
 (`src/web_status.cpp`); the panic path may still be recorded as `wdt` instead of `panic`.
 
-### ISS-048 · modbus, acquisition · medium · in progress (`fix/iss-048-hold-last-value`)
+### ISS-048 · modbus, acquisition · medium · fixed (`fix/iss-048-hold-last-value`)
 **A flaky slave makes its tags flip between valid and invalid.** A slave that answers only every
 other request (weak RS485 line, missing termination, busy slave, timeout too short) never reaches
 3 failures in a row, so it stays UP (ADR 0015), and every single timeout marks the tag invalid at
@@ -503,6 +504,9 @@ such as NaN, a request refused by configuration) still marks the tag invalid at 
 Done when: the alternating case keeps the tag valid with its last value, 3 timeouts in a row
 still give DOWN and invalid, the age limit still applies, exceptions still invalidate at once;
 host-tested.
+Fixed (ADR 0016): failure kind in `protocol_response_t` (`src/modbus_health.cpp`, 19 tests),
+hold rule in acquisition (`src/acquisition_result.cpp`, 15 tests). **Not verified on
+hardware** (`hardware-test` test 25).
 
 ---
 
