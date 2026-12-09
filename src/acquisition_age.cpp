@@ -37,3 +37,14 @@ bool acquisition_expiry_due(const acquisition_expiry_t* e, uint32_t nowMs, uint3
   if (e == NULL) return true;
   return e->armed && acquisition_value_stale(nowMs, e->oldestMs, maxAgeMs);
 }
+
+bool acquisition_expire_tag(tag_runtime_t* rt, acquisition_expiry_t* e, uint32_t nowMs,
+                            uint32_t maxAgeMs) {
+  if (rt == NULL || !rt->valid) return false;
+  if (!acquisition_value_stale(nowMs, rt->timestamp, maxAgeMs)) {
+    acquisition_expiry_note(e, rt->timestamp, nowMs);
+    return false;
+  }
+  rt->valid = false;
+  return true;
+}

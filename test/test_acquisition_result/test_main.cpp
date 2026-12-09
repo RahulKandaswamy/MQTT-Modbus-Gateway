@@ -1,11 +1,14 @@
-// Host-side tests for what a failed read does to a tag's value (acquisition_result,
+// Host-side tests for what a read result does to a tag's value (acquisition_result,
 // ISS-048): a temporary failure keeps the last good value valid, a final one
 // invalidates it at once; a read the dispatcher could not take keeps the value
 // only when its queue was full. The age limit (acquisition_age, ADR 0014)
-// stays the upper bound of a held value.
+// stays the upper bound of a held value. Every scenario drives the functions
+// the acquisition task calls (acquisition_apply_response, _apply_not_sent,
+// acquisition_expire_tag), on a real tag_runtime_t.
 // Run with:  pio test -e native -f test_acquisition_result
 
 #include <stdint.h>
+#include <string.h>
 #include <unity.h>
 
 #include "acquisition_age.h"
@@ -20,7 +23,7 @@ static const sys_status_t kFailStatuses[] = {
 };
 static const unsigned kFailStatusCount = sizeof(kFailStatuses) / sizeof(kFailStatuses[0]);
 
-/* ------------------------------------------------- response decision */
+/* ------------------------------------------------- decisions */
 
 void test_read_ok_never_invalidates(void) {
   // SYS_OK is not a failure; the fail kind is ignored then.
@@ -41,8 +44,6 @@ void test_read_temporary_failure_keeps_for_every_status(void) {
                               "a temporary failure must keep the tag's value");
   }
 }
-
-/* ------------------------------------------------- post refused */
 
 void test_not_sent_busy_keeps(void) {
   // Dispatcher queue full after its wait: a local, temporary problem.
@@ -69,76 +70,56 @@ void test_not_sent_ok_is_not_a_failure(void) {
   TEST_ASSERT_FALSE(acquisition_not_sent_invalidates(SYS_OK));
 }
 
-/* ------------------------------------------------- tag model
- * Mirrors the response handler of acquisition_task (acquisition.cpp): the
- * runtime fields it writes, the oldest-value tracker it feeds, and the stale
- * check of acquisition_expire_stale(). Scan 1 s, max age 10 s (the floor). */
+/* ------------------------------------------------- one tag, real functions
+ * Scan 1 s, max age 10 s (the floor). */
 
 static const uint32_t kMaxAge = 10000u;
 
-typedef struct {
-  float value;
-  uint32_t timestamp;
-  bool valid;
-  bool changed;
-} model_tag_t;
+static tag_runtime_t rt;
+static acquisition_expiry_t expiry;
 
-typedef struct {
-  model_tag_t tag;
-  acquisition_expiry_t expiry;
-} model_t;
-
-static void model_reset(model_t* m) {
-  m->tag.value = 0.0f;
-  m->tag.timestamp = 0u;
-  m->tag.valid = false;
-  m->tag.changed = false;
-  acquisition_expiry_clear(&m->expiry);
+static void reset_tag(void) {
+  memset(&rt, 0, sizeof(rt));
+  acquisition_expiry_clear(&expiry);
 }
 
-static void model_reply(model_t* m, sys_status_t status, bool temporary, float value,
-                        uint32_t nowMs) {
-  if (status == SYS_OK) {
-    m->tag.value = value;
-    m->tag.valid = true;
-    m->tag.timestamp = nowMs;
-    m->tag.changed = true;
-    acquisition_expiry_note(&m->expiry, nowMs, nowMs);
-  } else if (acquisition_read_fail_invalidates(status, temporary)) {
-    m->tag.valid = false;
-  }
-  // else: temporary failure, nothing written, the age is not refreshed
+static tag_value_t f32(float v) {
+  tag_value_t value;
+  memset(&value, 0, sizeof(value));
+  value.f32v = v;
+  return value;
 }
 
-static void model_ok(model_t* m, float value, uint32_t nowMs) {
-  model_reply(m, SYS_OK, false, value, nowMs);
+/* A response through the task's path: apply, then the age tracker on STORED. */
+static acquisition_apply_t reply(sys_status_t status, bool temporary, float v, uint32_t nowMs) {
+  const tag_value_t value = f32(v);
+  const acquisition_apply_t a = acquisition_apply_response(&rt, status, temporary, &value, nowMs);
+  if (a == ACQ_APPLY_STORED) acquisition_expiry_note(&expiry, nowMs, nowMs);
+  return a;
 }
-static void model_temporary(model_t* m, uint32_t nowMs) {
-  model_reply(m, SYS_ERR_FAIL, true, 0.0f, nowMs);
-}
-static void model_final(model_t* m, uint32_t nowMs) {
-  model_reply(m, SYS_ERR_FAIL, false, 0.0f, nowMs);
+static acquisition_apply_t ok(float v, uint32_t nowMs) { return reply(SYS_OK, false, v, nowMs); }
+static acquisition_apply_t temporary(uint32_t nowMs) { return reply(SYS_ERR_FAIL, true, 0.0f, nowMs); }
+static acquisition_apply_t final_fail(uint32_t nowMs) { return reply(SYS_ERR_FAIL, false, 0.0f, nowMs); }
+
+/* The stale check of one loop pass: only when the tracker says it is due. */
+static void stale_pass(uint32_t nowMs) {
+  if (!acquisition_expiry_due(&expiry, nowMs, kMaxAge)) return;
+  acquisition_expiry_clear(&expiry);
+  (void)acquisition_expire_tag(&rt, &expiry, nowMs, kMaxAge);
 }
 
-/* The stale check of one loop pass (only when the tracker says it is due). */
-static void model_stale_pass(model_t* m, uint32_t nowMs) {
-  if (!acquisition_expiry_due(&m->expiry, nowMs, kMaxAge)) return;
-  acquisition_expiry_clear(&m->expiry);
-  if (!m->tag.valid) return;
-  if (acquisition_value_stale(nowMs, m->tag.timestamp, kMaxAge)) {
-    m->tag.valid = false;
-  } else {
-    acquisition_expiry_note(&m->expiry, m->tag.timestamp, nowMs);
-  }
+void test_apply_ok_stores_value_valid_time_changed(void) {
+  reset_tag();
+  TEST_ASSERT_EQUAL(ACQ_APPLY_STORED, ok(12.5f, 4321u));
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_TRUE(rt.changed);
+  TEST_ASSERT_EQUAL_UINT32(4321u, rt.timestamp);
+  TEST_ASSERT_EQUAL_FLOAT(12.5f, rt.value.f32v);
 }
-
-/* The publisher sends changed values and clears the flag. */
-static void model_publish(model_t* m) { m->tag.changed = false; }
 
 void test_alternating_ok_and_temporary_keeps_last_value_valid(void) {
   // A slave that answers every other read (ISS-048): the tag never flips.
-  model_t m;
-  model_reset(&m);
+  reset_tag();
   uint32_t lastGood = 0u;
   float lastValue = 0.0f;
   for (uint32_t scan = 0; scan < 40u; scan++) {
@@ -146,102 +127,159 @@ void test_alternating_ok_and_temporary_keeps_last_value_valid(void) {
     if ((scan % 2u) == 0u) {
       lastValue = 10.0f + (float)scan;
       lastGood = now;
-      model_ok(&m, lastValue, now);
-      TEST_ASSERT_TRUE(m.tag.changed);
-      model_publish(&m);
+      TEST_ASSERT_EQUAL(ACQ_APPLY_STORED, ok(lastValue, now));
+      rt.changed = false;  // the publisher sent it
     } else {
-      model_temporary(&m, now);
-      TEST_ASSERT_TRUE(m.tag.valid);
-      TEST_ASSERT_EQUAL_FLOAT(lastValue, m.tag.value);
+      TEST_ASSERT_EQUAL(ACQ_APPLY_KEPT, temporary(now));
+      TEST_ASSERT_TRUE(rt.valid);
+      TEST_ASSERT_EQUAL_FLOAT(lastValue, rt.value.f32v);
       // The age stays measured from the last good reply.
-      TEST_ASSERT_EQUAL_UINT32(lastGood, m.tag.timestamp);
+      TEST_ASSERT_EQUAL_UINT32(lastGood, rt.timestamp);
       // No new value: nothing to publish as changed.
-      TEST_ASSERT_FALSE(m.tag.changed);
+      TEST_ASSERT_FALSE(rt.changed);
     }
-    model_stale_pass(&m, now + 500u);
-    TEST_ASSERT_TRUE(m.tag.valid);
+    stale_pass(now + 500u);
+    TEST_ASSERT_TRUE(rt.valid);
   }
 }
 
 void test_temporary_keeps_changed_flag_of_unpublished_value(void) {
   // A good value not yet published stays marked changed through a timeout.
-  model_t m;
-  model_reset(&m);
-  model_ok(&m, 5.0f, 1000u);
-  model_temporary(&m, 2000u);
-  TEST_ASSERT_TRUE(m.tag.valid);
-  TEST_ASSERT_TRUE(m.tag.changed);
-  TEST_ASSERT_EQUAL_FLOAT(5.0f, m.tag.value);
+  reset_tag();
+  ok(5.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_KEPT, temporary(2000u));
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_TRUE(rt.changed);
+  TEST_ASSERT_EQUAL_FLOAT(5.0f, rt.value.f32v);
 }
 
 void test_temporary_failures_do_not_refresh_age_so_max_age_expires(void) {
-  model_t m;
-  model_reset(&m);
-  model_ok(&m, 7.0f, 1000u);
+  reset_tag();
+  ok(7.0f, 1000u);
   // Only temporary failures from now on (every scan).
   for (uint32_t now = 2000u; now <= 1000u + kMaxAge; now += 1000u) {
-    model_temporary(&m, now);
-    model_stale_pass(&m, now);
-    TEST_ASSERT_TRUE(m.tag.valid);  // exactly kMaxAge old is not stale
-    TEST_ASSERT_EQUAL_UINT32(1000u, m.tag.timestamp);
+    temporary(now);
+    stale_pass(now);
+    TEST_ASSERT_TRUE(rt.valid);  // exactly kMaxAge old is not stale
+    TEST_ASSERT_EQUAL_UINT32(1000u, rt.timestamp);
   }
   // One millisecond past the max age of the last good reply: invalid.
-  model_temporary(&m, 1000u + kMaxAge + 1u);
-  TEST_ASSERT_TRUE(acquisition_expiry_due(&m.expiry, 1000u + kMaxAge + 1u, kMaxAge));
-  model_stale_pass(&m, 1000u + kMaxAge + 1u);
-  TEST_ASSERT_FALSE(m.tag.valid);
+  temporary(1000u + kMaxAge + 1u);
+  TEST_ASSERT_TRUE(acquisition_expiry_due(&expiry, 1000u + kMaxAge + 1u, kMaxAge));
+  stale_pass(1000u + kMaxAge + 1u);
+  TEST_ASSERT_FALSE(rt.valid);
+  TEST_ASSERT_EQUAL_UINT32(1000u, rt.timestamp);  // kept: the last good read
   // A later temporary failure does not bring it back.
-  model_temporary(&m, 1000u + kMaxAge + 1000u);
-  TEST_ASSERT_FALSE(m.tag.valid);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, temporary(1000u + kMaxAge + 1000u));
+  TEST_ASSERT_FALSE(rt.valid);
 }
 
 void test_held_value_expires_across_millis_wrap(void) {
-  model_t m;
-  model_reset(&m);
+  reset_tag();
   const uint32_t t0 = 0xFFFFF000u;  // 4096 ms before the wrap
-  model_ok(&m, 1.0f, t0);
-  model_temporary(&m, t0 + 5000u);   // wrapped
-  model_stale_pass(&m, t0 + 5000u);
-  TEST_ASSERT_TRUE(m.tag.valid);
-  model_temporary(&m, t0 + kMaxAge + 1u);
-  model_stale_pass(&m, t0 + kMaxAge + 1u);
-  TEST_ASSERT_FALSE(m.tag.valid);
+  ok(1.0f, t0);
+  temporary(t0 + 5000u);  // wrapped
+  stale_pass(t0 + 5000u);
+  TEST_ASSERT_TRUE(rt.valid);
+  temporary(t0 + kMaxAge + 1u);
+  stale_pass(t0 + kMaxAge + 1u);
+  TEST_ASSERT_FALSE(rt.valid);
 }
 
 void test_final_failure_invalidates_at_once(void) {
-  model_t m;
-  model_reset(&m);
-  model_ok(&m, 3.0f, 1000u);
-  model_final(&m, 2000u);
-  TEST_ASSERT_FALSE(m.tag.valid);
+  reset_tag();
+  ok(3.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_INVALIDATED, final_fail(2000u));
+  TEST_ASSERT_FALSE(rt.valid);
   // Value and timestamp of the last good read stay (not published while invalid).
-  TEST_ASSERT_EQUAL_FLOAT(3.0f, m.tag.value);
-  TEST_ASSERT_EQUAL_UINT32(1000u, m.tag.timestamp);
+  TEST_ASSERT_EQUAL_FLOAT(3.0f, rt.value.f32v);
+  TEST_ASSERT_EQUAL_UINT32(1000u, rt.timestamp);
+  // A second final failure changes nothing (logged once, on the change).
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, final_fail(3000u));
   // The next good reply makes it valid again.
-  model_ok(&m, 4.0f, 3000u);
-  TEST_ASSERT_TRUE(m.tag.valid);
-  TEST_ASSERT_EQUAL_FLOAT(4.0f, m.tag.value);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_STORED, ok(4.0f, 4000u));
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_EQUAL_FLOAT(4.0f, rt.value.f32v);
+}
+
+void test_final_failure_for_every_status_invalidates(void) {
+  for (unsigned i = 0; i < kFailStatusCount; i++) {
+    reset_tag();
+    ok(1.0f, 1000u);
+    TEST_ASSERT_EQUAL(ACQ_APPLY_INVALIDATED, reply(kFailStatuses[i], false, 0.0f, 2000u));
+    TEST_ASSERT_FALSE(rt.valid);
+  }
 }
 
 void test_final_after_temporary_invalidates(void) {
-  model_t m;
-  model_reset(&m);
-  model_ok(&m, 3.0f, 1000u);
-  model_temporary(&m, 2000u);
-  TEST_ASSERT_TRUE(m.tag.valid);
-  model_final(&m, 3000u);
-  TEST_ASSERT_FALSE(m.tag.valid);
+  reset_tag();
+  ok(3.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_KEPT, temporary(2000u));
+  TEST_ASSERT_EQUAL(ACQ_APPLY_INVALIDATED, final_fail(3000u));
+  TEST_ASSERT_FALSE(rt.valid);
 }
 
 void test_temporary_does_not_revive_an_invalid_tag(void) {
-  model_t m;
-  model_reset(&m);
-  model_temporary(&m, 1000u);  // never read good
-  TEST_ASSERT_FALSE(m.tag.valid);
-  model_ok(&m, 2.0f, 2000u);
-  model_final(&m, 3000u);
-  model_temporary(&m, 4000u);  // invalid stays invalid
-  TEST_ASSERT_FALSE(m.tag.valid);
+  reset_tag();
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, temporary(1000u));  // never read good
+  TEST_ASSERT_FALSE(rt.valid);
+  ok(2.0f, 2000u);
+  final_fail(3000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, temporary(4000u));  // invalid stays invalid
+  TEST_ASSERT_FALSE(rt.valid);
+}
+
+void test_temporary_failure_does_not_arm_the_age_tracker(void) {
+  reset_tag();
+  temporary(1000u);
+  TEST_ASSERT_FALSE(expiry.armed);
+}
+
+void test_apply_response_null_arguments(void) {
+  reset_tag();
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE,
+                    acquisition_apply_response(NULL, SYS_OK, false, NULL, 1000u));
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, acquisition_apply_response(&rt, SYS_OK, false, NULL, 1000u));
+  TEST_ASSERT_FALSE(rt.valid);
+}
+
+/* ------------------------------------------------- read not sent */
+
+void test_apply_not_sent_busy_keeps_valid_value(void) {
+  reset_tag();
+  ok(6.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_KEPT, acquisition_apply_not_sent(&rt, SYS_ERR_BUSY));
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_EQUAL_UINT32(1000u, rt.timestamp);
+}
+
+void test_apply_not_sent_busy_on_invalid_tag_is_none(void) {
+  reset_tag();
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, acquisition_apply_not_sent(&rt, SYS_ERR_BUSY));
+  TEST_ASSERT_FALSE(rt.valid);
+}
+
+void test_apply_not_sent_dispatcher_stopped_invalidates(void) {
+  reset_tag();
+  ok(6.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_INVALIDATED, acquisition_apply_not_sent(&rt, SYS_ERR_INVALID_STATE));
+  TEST_ASSERT_FALSE(rt.valid);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, acquisition_apply_not_sent(&rt, SYS_ERR_INVALID_STATE));
+}
+
+void test_apply_not_sent_invalid_param_invalidates(void) {
+  reset_tag();
+  ok(6.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_INVALIDATED, acquisition_apply_not_sent(&rt, SYS_ERR_INVALID_PARAM));
+  TEST_ASSERT_FALSE(rt.valid);
+}
+
+void test_apply_not_sent_ok_and_null_change_nothing(void) {
+  reset_tag();
+  ok(6.0f, 1000u);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, acquisition_apply_not_sent(&rt, SYS_OK));
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_EQUAL(ACQ_APPLY_NONE, acquisition_apply_not_sent(NULL, SYS_ERR_INVALID_STATE));
 }
 
 int main(int, char**) {
@@ -254,12 +292,21 @@ int main(int, char**) {
   RUN_TEST(test_not_sent_invalid_param_invalidates);
   RUN_TEST(test_not_sent_other_statuses_invalidate);
   RUN_TEST(test_not_sent_ok_is_not_a_failure);
+  RUN_TEST(test_apply_ok_stores_value_valid_time_changed);
   RUN_TEST(test_alternating_ok_and_temporary_keeps_last_value_valid);
   RUN_TEST(test_temporary_keeps_changed_flag_of_unpublished_value);
   RUN_TEST(test_temporary_failures_do_not_refresh_age_so_max_age_expires);
   RUN_TEST(test_held_value_expires_across_millis_wrap);
   RUN_TEST(test_final_failure_invalidates_at_once);
+  RUN_TEST(test_final_failure_for_every_status_invalidates);
   RUN_TEST(test_final_after_temporary_invalidates);
   RUN_TEST(test_temporary_does_not_revive_an_invalid_tag);
+  RUN_TEST(test_temporary_failure_does_not_arm_the_age_tracker);
+  RUN_TEST(test_apply_response_null_arguments);
+  RUN_TEST(test_apply_not_sent_busy_keeps_valid_value);
+  RUN_TEST(test_apply_not_sent_busy_on_invalid_tag_is_none);
+  RUN_TEST(test_apply_not_sent_dispatcher_stopped_invalidates);
+  RUN_TEST(test_apply_not_sent_invalid_param_invalidates);
+  RUN_TEST(test_apply_not_sent_ok_and_null_change_nothing);
   return UNITY_END();
 }

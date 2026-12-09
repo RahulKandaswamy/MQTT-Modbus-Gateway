@@ -370,6 +370,176 @@ void test_sweep_hits_null_safe(void) {
   TEST_ASSERT_FALSE(acquisition_down_sweep_hits(&a, NULL));
 }
 
+/* ---------------------------------------------------------- went-down latch (ISS-048) */
+
+void test_slave_set_merge_is_union(void) {
+  acquisition_slave_set_t a = {};
+  acquisition_slave_set_t b = {};
+  acquisition_slave_set_add(&a, 1u);
+  acquisition_slave_set_add(&b, 2u);
+  acquisition_slave_set_add(&b, 255u);
+  acquisition_slave_set_merge(&a, &b);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&a, 1u));
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&a, 2u));
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&a, 255u));
+  TEST_ASSERT_FALSE(acquisition_slave_set_has(&a, 3u));
+  TEST_ASSERT_FALSE(acquisition_slave_set_has(&b, 1u));  // src untouched
+}
+
+void test_slave_set_merge_null_safe(void) {
+  acquisition_slave_set_t a = {};
+  acquisition_slave_set_merge(NULL, &a);
+  acquisition_slave_set_merge(&a, NULL);
+  TEST_ASSERT_TRUE(acquisition_slave_set_empty(&a));
+}
+
+void test_slave_set_has_bitmap_layout(void) {
+  // Same layout as modbus_take_went_down(): bit id & 7 of byte id >> 3.
+  TEST_ASSERT_EQUAL_UINT32(MODBUS_SLAVE_BITMAP_BYTES, sizeof(((acquisition_slave_set_t*)0)->bits));
+  acquisition_slave_set_t s = {};
+  s.bits[17u >> 3] = (uint8_t)(1u << (17u & 7u));
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&s, 17u));
+}
+
+void test_sweep_due_while_went_down_bits_kept(void) {
+  acquisition_down_sweep_t s = {};
+  acquisition_down_sweep_done(&s, 4u);
+  TEST_ASSERT_FALSE(acquisition_down_sweep_due(&s, 4u));
+  // Bits taken from modbus on a pass whose lock timed out: due with the same generation.
+  acquisition_slave_set_add(&s.wentDown, 7u);
+  TEST_ASSERT_TRUE(acquisition_down_sweep_due(&s, 4u));
+}
+
+void test_sweep_done_clears_kept_bits(void) {
+  acquisition_down_sweep_t s = {};
+  acquisition_slave_set_add(&s.wentDown, 7u);
+  acquisition_down_sweep_done(&s, 4u);
+  TEST_ASSERT_TRUE(acquisition_slave_set_empty(&s.wentDown));
+  TEST_ASSERT_FALSE(acquisition_down_sweep_due(&s, 4u));
+}
+
+void test_sweep_restart_keeps_bits_and_forces_sweep(void) {
+  acquisition_down_sweep_t s = {};
+  acquisition_down_sweep_done(&s, 4u);
+  acquisition_slave_set_add(&s.wentDown, 9u);
+  acquisition_down_sweep_restart(&s);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&s.wentDown, 9u));
+  acquisition_slave_set_clear(&s.wentDown);
+  TEST_ASSERT_TRUE(acquisition_down_sweep_due(&s, 4u));  // first pass of the new run
+  acquisition_down_sweep_restart(NULL);
+}
+
+/* Registry of the sweep tests and a fake "DOWN now" answer. */
+static tag_config_t gSweepTags[5];
+static const tag_config_t* sweep_tag_at(uint16_t i) {
+  if (i == 3u) return NULL;  // a hole in the registry
+  return (i < 5u) ? &gSweepTags[i] : NULL;
+}
+
+typedef struct {
+  acquisition_slave_set_t down;
+  unsigned calls[256];
+} fake_down_t;
+
+static bool fake_is_down(uint8_t slaveId, void* ctx) {
+  fake_down_t* f = (fake_down_t*)ctx;
+  f->calls[slaveId]++;
+  return acquisition_slave_set_has(&f->down, slaveId);
+}
+
+static void sweep_registry(void) {
+  gSweepTags[0] = make_tag(TAG_SOURCE_MODBUS, 1u);
+  gSweepTags[1] = make_tag(TAG_SOURCE_MODBUS, 1u);
+  gSweepTags[2] = make_tag(TAG_SOURCE_MODBUS, 2u);
+  gSweepTags[3] = make_tag(TAG_SOURCE_MODBUS, 3u);  // not reachable (hole)
+  gSweepTags[4] = make_tag(TAG_SOURCE_SYSTEM, 0u);
+}
+
+void test_sweep_targets_down_now(void) {
+  sweep_registry();
+  fake_down_t f;
+  memset(&f, 0, sizeof(f));
+  acquisition_slave_set_add(&f.down, 2u);
+  acquisition_down_sweep_t s = {};
+  acquisition_slave_set_t out;
+  memset(&out, 0xFF, sizeof(out));  // cleared first
+  acquisition_down_sweep_targets(&s, sweep_tag_at, 5u, fake_is_down, &f, &out);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&out, 2u));
+  TEST_ASSERT_FALSE(acquisition_slave_set_has(&out, 1u));
+  TEST_ASSERT_FALSE(acquisition_slave_set_has(&out, 0u));
+}
+
+void test_sweep_targets_include_kept_went_down_even_if_up(void) {
+  sweep_registry();
+  fake_down_t f;
+  memset(&f, 0, sizeof(f));  // nobody DOWN now
+  acquisition_down_sweep_t s = {};
+  acquisition_slave_set_add(&s.wentDown, 1u);  // went DOWN and came back
+  acquisition_slave_set_t out;
+  acquisition_down_sweep_targets(&s, sweep_tag_at, 5u, fake_is_down, &f, &out);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&out, 1u));
+  TEST_ASSERT_FALSE(acquisition_slave_set_has(&out, 2u));
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&s.wentDown, 1u));  // kept until _done
+}
+
+void test_sweep_targets_ask_each_slave_once(void) {
+  sweep_registry();
+  fake_down_t f;
+  memset(&f, 0, sizeof(f));
+  acquisition_slave_set_t out;
+  acquisition_down_sweep_targets(NULL, sweep_tag_at, 5u, fake_is_down, &f, &out);
+  TEST_ASSERT_EQUAL_UINT(1u, f.calls[1]);  // two tags, one question
+  TEST_ASSERT_EQUAL_UINT(1u, f.calls[2]);
+  TEST_ASSERT_EQUAL_UINT(0u, f.calls[3]);  // NULL entry skipped
+  TEST_ASSERT_EQUAL_UINT(0u, f.calls[0]);  // non-Modbus tag not asked
+}
+
+void test_sweep_targets_null_safe(void) {
+  acquisition_down_sweep_t s = {};
+  acquisition_slave_set_add(&s.wentDown, 4u);
+  acquisition_slave_set_t out;
+  acquisition_down_sweep_targets(&s, NULL, 5u, fake_is_down, NULL, &out);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&out, 4u));  // kept bits still count
+  acquisition_down_sweep_targets(&s, sweep_tag_at, 5u, NULL, NULL, &out);
+  TEST_ASSERT_TRUE(acquisition_slave_set_has(&out, 4u));
+  acquisition_down_sweep_targets(&s, sweep_tag_at, 5u, fake_is_down, NULL, NULL);
+}
+
+void test_sweep_invalidate_valid_tag_of_target(void) {
+  tag_config_t cfg = make_tag(TAG_SOURCE_MODBUS, 5u);
+  tag_runtime_t rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.config = &cfg;
+  rt.valid = true;
+  rt.timestamp = 1234u;
+  acquisition_slave_set_t targets = {};
+  acquisition_slave_set_add(&targets, 5u);
+  TEST_ASSERT_TRUE(acquisition_down_sweep_invalidate(&rt, &targets));
+  TEST_ASSERT_FALSE(rt.valid);
+  TEST_ASSERT_EQUAL_UINT32(1234u, rt.timestamp);
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(&rt, &targets));  // already invalid
+}
+
+void test_sweep_invalidate_leaves_others(void) {
+  tag_config_t cfg = make_tag(TAG_SOURCE_MODBUS, 6u);
+  tag_config_t sys = make_tag(TAG_SOURCE_SYSTEM, 0u);
+  tag_runtime_t rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.config = &cfg;
+  rt.valid = true;
+  acquisition_slave_set_t targets = {};
+  acquisition_slave_set_add(&targets, 5u);
+  acquisition_slave_set_add(&targets, 0u);
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(&rt, &targets));
+  TEST_ASSERT_TRUE(rt.valid);
+  rt.config = &sys;
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(&rt, &targets));
+  rt.config = NULL;
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(&rt, &targets));
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(NULL, &targets));
+  TEST_ASSERT_FALSE(acquisition_down_sweep_invalidate(&rt, NULL));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_pending_zero_initialised_is_idle);
@@ -409,5 +579,17 @@ int main(int, char**) {
   RUN_TEST(test_sweep_hits_modbus_tag_of_down_slave);
   RUN_TEST(test_sweep_ignores_non_modbus_tags);
   RUN_TEST(test_sweep_hits_null_safe);
+  RUN_TEST(test_slave_set_merge_is_union);
+  RUN_TEST(test_slave_set_merge_null_safe);
+  RUN_TEST(test_slave_set_has_bitmap_layout);
+  RUN_TEST(test_sweep_due_while_went_down_bits_kept);
+  RUN_TEST(test_sweep_done_clears_kept_bits);
+  RUN_TEST(test_sweep_restart_keeps_bits_and_forces_sweep);
+  RUN_TEST(test_sweep_targets_down_now);
+  RUN_TEST(test_sweep_targets_include_kept_went_down_even_if_up);
+  RUN_TEST(test_sweep_targets_ask_each_slave_once);
+  RUN_TEST(test_sweep_targets_null_safe);
+  RUN_TEST(test_sweep_invalidate_valid_tag_of_target);
+  RUN_TEST(test_sweep_invalidate_leaves_others);
   return UNITY_END();
 }

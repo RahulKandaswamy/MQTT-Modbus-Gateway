@@ -59,7 +59,7 @@
 
 /* Longest legitimate gap between two system_task_should_run(&gTask) calls:
  * one tag of a scan whose request is not sent (a dispatcher post that waits
- * its full time, then the tag_runtime lock that marks the tag invalid, bounded
+ * its full time, then the tag_runtime lock that applies the failure, bounded
  * to TAG_RUNTIME_LOCK_TIMEOUT_MS), plus the log lines: 2.1 s. The other gaps
  * are shorter (static_asserts below): the stale check at the top of a loop
  * pass (one lock + one line), the DOWN sweep (one lock + tag_runtime's
@@ -190,8 +190,10 @@ static uint32_t add_saturating(uint32_t a, uint32_t n){
 
 /**
  * @brief Marks valid tags with no good read for longer than gMaxAgeMs invalid
- * (ISS-043): a tag whose request was never sent, whose reply was dropped, or
- * whose reply never came (hung eModbus worker) is no longer published.
+ * (ISS-043): a tag whose request was never sent, whose reply was dropped,
+ * whose reply never came (hung eModbus worker), or whose reads keep failing
+ * temporarily (ISS-048: they keep the value and do not refresh its age) is no
+ * longer published. Per tag: acquisition_expire_tag (host-tested).
  *
  * Runs on every loop pass where gExpiry says a value can be stale (and once
  * when the task starts), so a value is invalid at most one pass (~0.5 s, or
@@ -219,13 +221,9 @@ static bool acquisition_expire_stale(uint32_t now){
   for(uint16_t i = 0; i < count; i++){
     // Cannot log here: i < tag_count() and the runtime is initialised (locked).
     tag_runtime_t* rt = tag_runtime_get_at(i);
-    if(rt == NULL || !rt->valid) continue;
     // `now` was read before the lock, after every timestamp this task wrote.
-    if(!acquisition_value_stale(now, rt->timestamp, gMaxAgeMs)){
-      acquisition_expiry_note(&gExpiry, rt->timestamp, now);
-      continue;
-    }
-    rt->valid = false;
+    // A fresh valid value is tracked in gExpiry again; a stale one is invalidated.
+    if(!acquisition_expire_tag(rt, &gExpiry, now, gMaxAgeMs)) continue;
     if(expired == 0){
       // config and its name are set at init and never change.
       firstName = (rt->config != NULL && rt->config->name != NULL) ? rt->config->name : "?";
@@ -239,7 +237,7 @@ static bool acquisition_expire_stale(uint32_t now){
   if(expired == 0) return true;
   gStaleNotNamed = add_saturating(gStaleNotNamed, expired);
   if(tag_runtime_limit_take(&gStaleLogLimit, now, ACQ_LOG_INTERVAL_MS, NULL)){
-    LOG_ERROR(MODULE, "Tag %s: no reply for %lu s, value invalid (%lu more tags since last report)",
+    LOG_ERROR(MODULE, "Tag %s: no good reply for %lu s, value invalid (%lu more tags since last report)",
               firstName, (unsigned long)(firstAgeMs / 1000u), (unsigned long)(gStaleNotNamed - 1u));
     gStaleNotNamed = 0;
   }
@@ -248,24 +246,28 @@ static bool acquisition_expire_stale(uint32_t now){
 
 /**
  * @brief A read request for the tag at registry index `index` could not be
- * sent, and logs it, rate-limited (acquisition_not_sent_invalidates, ISS-048):
+ * sent, and logs it, rate-limited (acquisition_apply_not_sent, ISS-048):
  *  - SYS_ERR_BUSY (dispatcher queue still full after its wait): a local,
- *    temporary problem. The value is kept (no lock, nothing written); the max
- *    age (ADR 0014) still invalidates it if no good reply comes.
+ *    temporary problem. A valid value is kept; the max age (ADR 0014) still
+ *    invalidates it if no good reply comes.
  *  - any other status (dispatcher not running, invalid request): the tag is
  *    marked invalid at once (ISS-043) instead of waiting for the age limit.
- * Bounded: at most one tag_runtime lock (on a timeout, logged by tag_runtime,
- * the tag is left as it is; the stale check still catches it) and one log line.
+ * The line says what happened to the value: kept, invalid, or stays invalid
+ * (it already was). Bounded: one tag_runtime lock (on a timeout, logged by
+ * tag_runtime, the tag is left as it is and the line names no value state;
+ * the stale check still catches it) and one log line.
  */
 static void acquisition_read_not_sent(uint16_t index, const tag_config_t* tag, sys_status_t status){
-  const bool invalidate = acquisition_not_sent_invalidates(status);
-  bool invalidated = false;
-  if(invalidate && tag_runtime_lock() == SYS_OK){
+  const char* effect = "";
+  if(tag_runtime_lock() == SYS_OK){
     // Runtime index i was built from tag_get_at(i); check it is the same tag.
     tag_runtime_t* rt = tag_runtime_get_at(index);
     if(rt != NULL && rt->config == tag){
-      rt->valid = false;
-      invalidated = true;
+      switch(acquisition_apply_not_sent(rt, status)){
+        case ACQ_APPLY_KEPT:        effect = ", value kept"; break;
+        case ACQ_APPLY_INVALIDATED: effect = ", value invalid"; break;
+        default:                    effect = ", value stays invalid"; break;
+      }
     }
     // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task.
     (void)tag_runtime_unlock();
@@ -274,63 +276,62 @@ static void acquisition_read_not_sent(uint16_t index, const tag_config_t* tag, s
   uint32_t suppressed = 0;
   if(tag_runtime_limit_take(&gNotSentLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
     LOG_ERROR(MODULE, "Read request for tag %s not sent (%d)%s (%lu more since last report)",
-              tag->name, (int)status,
-              !invalidate ? ", value kept" : (invalidated ? ", value invalid" : ""),
-              (unsigned long)suppressed);
+              tag->name, (int)status, effect, (unsigned long)suppressed);
   }
 }
 
 /**
  * @brief Marks the values of a DOWN slave's tags invalid when the slave goes
- * DOWN (ISS-010), instead of at their max age.
+ * DOWN (ISS-010), instead of at their max age. With ISS-048 (a timeout keeps
+ * the last good value) this is where "DOWN means invalid" reaches held values.
  *
- * Runs on a loop pass where the slave health generation changed since the
- * last complete sweep, and on the first pass of a task run (a slave may have
- * gone DOWN while acquisition was stopped). The generation is read first, so
- * a transition during the sweep is swept again on the next pass. The set of
- * DOWN slaves is built before the runtime lock (one modbus spinlock per
- * distinct slave, microseconds; lock order modbus -> tag_runtime), then one
- * tag_runtime lock if any slave is DOWN. On a lock timeout (logged by
- * tag_runtime) the generation is not recorded: the next pass retries. The
- * timestamp is kept (the time of the last good read). No log line: the
- * modbus module logs each slave transition once.
+ * Steps and rules: acquisition_sched.h, "DOWN sweep". Runs on a loop pass
+ * where the slave health generation changed since the last complete sweep,
+ * where went-down bits are still kept from a pass that could not apply them,
+ * and on the first pass of a task run (a slave may have gone DOWN while
+ * acquisition was stopped). The generation is read first, so a transition
+ * during the sweep is swept again on the next pass. The target set is the
+ * slaves that went DOWN since the last take (modbus_take_went_down: also those
+ * UP again by now) plus those DOWN now; it is built before the runtime lock
+ * (one modbus spinlock for the take and one per distinct slave, microseconds;
+ * lock order modbus -> tag_runtime), then one tag_runtime lock if it is not
+ * empty. On a lock timeout (logged by tag_runtime) neither the generation is
+ * recorded nor the taken bits dropped: the next pass retries with them. The
+ * timestamp is kept (the time of the last good read). No log line: the modbus
+ * module logs each slave transition once.
  *
  * @return true if it took or tried the runtime lock (the caller then checks
  * the run flag: ACQ_DOWN_SWEEP_GAP_MS).
  */
+static bool sweep_slave_is_down(uint8_t slaveId, void* ctx){
+  (void)ctx;
+  return modbus_slave_is_down(slaveId);
+}
+
 static bool acquisition_sweep_down(void){
   const uint32_t generation = modbus_slave_generation();
   if(!acquisition_down_sweep_due(&gDownSweep, generation)) return false;
 
-  const uint16_t count = tag_count();
-  acquisition_slave_set_t seen;
-  acquisition_slave_set_t down;
-  acquisition_slave_set_clear(&seen);
-  acquisition_slave_set_clear(&down);
-  for(uint16_t i = 0; i < count; i++){
-    const tag_config_t* tag = tag_get_at(i);
-    if(tag == NULL || tag->source != TAG_SOURCE_MODBUS) continue;
-    const uint8_t slaveId = tag->sourceConfig.modbus.slaveId;
-    if(acquisition_slave_set_has(&seen, slaveId)) continue;
-    acquisition_slave_set_add(&seen, slaveId);
-    if(modbus_slave_is_down(slaveId)) acquisition_slave_set_add(&down, slaveId);
-  }
+  // Bits are handed out once: they stay in gDownSweep until applied.
+  (void)modbus_take_went_down(gDownSweep.wentDown.bits);
 
-  if(acquisition_slave_set_empty(&down)){
-    acquisition_down_sweep_done(&gDownSweep, generation);  // nothing DOWN: no lock needed
+  const uint16_t count = tag_count();
+  acquisition_slave_set_t targets;
+  acquisition_down_sweep_targets(&gDownSweep, tag_get_at, count, sweep_slave_is_down, NULL, &targets);
+
+  if(acquisition_slave_set_empty(&targets)){
+    acquisition_down_sweep_done(&gDownSweep, generation);  // nothing to invalidate: no lock needed
     return false;
   }
-  if(tag_runtime_lock() != SYS_OK) return true;  // retried next pass
+  if(tag_runtime_lock() != SYS_OK) return true;  // retried next pass, bits kept
 
   for(uint16_t i = 0; i < count; i++){
     // Cannot log here: i < tag_count() and the runtime is initialised (locked).
-    tag_runtime_t* rt = tag_runtime_get_at(i);
-    if(rt == NULL || !rt->valid) continue;
-    if(acquisition_down_sweep_hits(rt->config, &down)) rt->valid = false;
+    (void)acquisition_down_sweep_invalidate(tag_runtime_get_at(i), &targets);
   }
   // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task.
   (void)tag_runtime_unlock();
-  acquisition_down_sweep_done(&gDownSweep, generation);
+  acquisition_down_sweep_done(&gDownSweep, generation);  // also drops the applied bits
   return true;
 }
 
@@ -470,7 +471,8 @@ static void acquisition_task(void* pvParameters){
   // still on the bus then clears a new mark early (one extra read, once).
   for(uint16_t i = 0; i < gSchedCount; i++) acquisition_sched_reset(&gSched[i]);
   // Sweep once on the first pass: a slave may have gone DOWN meanwhile.
-  memset(&gDownSweep, 0, sizeof(gDownSweep));
+  // Went-down bits taken by a previous run and not applied yet are kept.
+  acquisition_down_sweep_restart(&gDownSweep);
 
   while(system_task_should_run(&gTask)){
     uint32_t now = millis();
@@ -513,33 +515,23 @@ static void acquisition_task(void* pvParameters){
         runtime_tag = tag_runtime_get_at(index);
       }
 
-      // What the response does to the value (ISS-048, acquisition_result.h):
-      // a good reply stores it; a final failure (exception, rejected reply,
-      // read refused) invalidates it at once; a temporary failure (timeout,
-      // broken frame, slave busy, a local queue or lock) writes nothing, so
-      // the tag keeps its last good value, valid flag, timestamp and changed
-      // flag, and its age is not refreshed: the stale check (max age, ADR
-      // 0014) and the DOWN sweep (3 failures in a row, ADR 0015) still
-      // invalidate a value that stays unanswered. Only an explicit TEMPORARY
-      // keeps the value; any other fail kind is final.
-      const bool store = (response.status == SYS_OK);
-      const bool invalidate = acquisition_read_fail_invalidates(
-          response.status, response.fail == PROTOCOL_FAIL_TEMPORARY);
+      // What the response does to the value (ISS-048, acquisition_apply_response,
+      // host-tested): a good reply stores it; a final failure (exception,
+      // rejected reply, read refused) invalidates it at once; a temporary
+      // failure (timeout, broken frame, slave busy, a local queue or lock)
+      // writes nothing, so the tag keeps its last good value, valid flag,
+      // timestamp and changed flag, and its age is not refreshed: the stale
+      // check (max age, ADR 0014) and the DOWN sweep (3 failures in a row,
+      // ADR 0015) still invalidate a value that stays unanswered. Only an
+      // explicit TEMPORARY keeps the value; any other fail kind is final.
+      const bool temporary = (response.fail == PROTOCOL_FAIL_TEMPORARY);
 
       // On a lock timeout (logged by tag_runtime) this response is dropped and
       // nothing is written; the next scan reads the tag again.
-      if(runtime_tag != NULL && (store || invalidate) && tag_runtime_lock() == SYS_OK){
-        bool wasValid = runtime_tag->valid;
-        uint32_t readMs = millis();
-        if(store){
-          runtime_tag->value = response.value;
-          runtime_tag->valid = true;
-          runtime_tag->timestamp = readMs;
-          runtime_tag->changed = true;
-        }
-        else {
-          runtime_tag->valid = false;
-        }
+      if(runtime_tag != NULL && tag_runtime_lock() == SYS_OK){
+        const uint32_t readMs = millis();
+        const acquisition_apply_t applied = acquisition_apply_response(
+            runtime_tag, response.status, temporary, &response.value, readMs);
         // Cannot fail: tag_runtime_lock() just returned SYS_OK in this task
         // (initialised, and this task holds the mutex).
         (void)tag_runtime_unlock();
@@ -547,7 +539,7 @@ static void acquisition_task(void* pvParameters){
         // Task-only state: arms the stale check if no value was tracked (a
         // newer read never replaces the tracked oldest one). Good reads only:
         // a failure never refreshes the age.
-        if(store) acquisition_expiry_note(&gExpiry, readMs, readMs);
+        if(applied == ACQ_APPLY_STORED) acquisition_expiry_note(&gExpiry, readMs, readMs);
 
         // Logged after the unlock (no logging under a lock, firmware-conventions §4).
         // config is set once in tag_runtime_init() and never changes.
@@ -559,7 +551,7 @@ static void acquisition_task(void* pvParameters){
         // all tags, ISS-010); slave UP / DOWN transitions once each. Tags of a
         // DOWN slave are not read (SKIP) except one probe per period.
         // Temporary failures log nothing here (the value is kept).
-        if(invalidate && wasValid){
+        if(applied == ACQ_APPLY_INVALIDATED){
           uint32_t suppressed = 0;
           if(tag_runtime_limit_take(&gReadFailLogLimit, millis(), ACQ_LOG_INTERVAL_MS, &suppressed)){
             LOG_ERROR(MODULE, "Tag %s: read failed (%d), value invalid (%lu more since last report)",

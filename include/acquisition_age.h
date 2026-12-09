@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "tag_runtime_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +86,16 @@ void acquisition_expiry_note(acquisition_expiry_t* e, uint32_t tsMs, uint32_t no
  * (acquisition_value_stale(nowMs, oldestMs, maxAgeMs)); false when empty.
  * NULL returns true (check, rather than miss an expiry). */
 bool acquisition_expiry_due(const acquisition_expiry_t* e, uint32_t nowMs, uint32_t maxAgeMs);
+
+/* One tag of the full stale check (acquisition_expire_stale, under the
+ * runtime lock, after acquisition_expiry_clear(e)): a valid value whose last
+ * good read (rt->timestamp) is older than maxAgeMs at nowMs is marked invalid
+ * and true returned (timestamp, value and changed kept); a valid value still
+ * fresh is tracked in e (acquisition_expiry_note(e, rt->timestamp, nowMs)).
+ * An invalid value, or NULL rt: false, nothing changed. NULL e: the fresh
+ * value is not tracked. */
+bool acquisition_expire_tag(tag_runtime_t* rt, acquisition_expiry_t* e, uint32_t nowMs,
+                            uint32_t maxAgeMs);
 
 #ifdef __cplusplus
 }

@@ -3,15 +3,7 @@
 
 #include "tag_registry.h"
 #include "system_err.h"
-
-// Renamed from tag_data_t to tag_runtime_t
-typedef struct {
-  const tag_config_t* config;
-  tag_value_t value;         
-  uint32_t timestamp;
-  bool valid;
-  bool changed;
-} tag_runtime_t;
+#include "tag_runtime_types.h"  /* tag_runtime_t (host-includable) */
 
 /* tag_runtime_lock() waits at most this long for the mutex (ISS-005). Users
  * hold it for microseconds (copy a value in or out), so a timeout means the
