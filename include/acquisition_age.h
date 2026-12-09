@@ -8,8 +8,10 @@
  * No Arduino / FreeRTOS dependencies. acquisition.cpp computes the limit once
  * in acquisition_init() and, once per scan pass, marks every valid tag whose
  * last good read is older than it invalid. A tag that gets no reply at all
- * (request never sent, reply dropped, eModbus worker hung) then stops being
- * published instead of repeating its last value forever.
+ * (request never sent, reply dropped, eModbus worker hung) or only temporary
+ * failures (timeouts, broken frames: they keep the value and do not refresh
+ * its age, ISS-048, acquisition_result.h) then stops being published instead
+ * of repeating its last value forever.
  *
  * Time is uint32 milliseconds (millis()); ages use unsigned subtraction, so a
  * millis() wrap (every 49.7 days) between the last good read and the check is
@@ -18,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "tag_runtime_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -83,6 +86,16 @@ void acquisition_expiry_note(acquisition_expiry_t* e, uint32_t tsMs, uint32_t no
  * (acquisition_value_stale(nowMs, oldestMs, maxAgeMs)); false when empty.
  * NULL returns true (check, rather than miss an expiry). */
 bool acquisition_expiry_due(const acquisition_expiry_t* e, uint32_t nowMs, uint32_t maxAgeMs);
+
+/* One tag of the full stale check (acquisition_expire_stale, under the
+ * runtime lock, after acquisition_expiry_clear(e)): a valid value whose last
+ * good read (rt->timestamp) is older than maxAgeMs at nowMs is marked invalid
+ * and true returned (timestamp, value and changed kept); a valid value still
+ * fresh is tracked in e (acquisition_expiry_note(e, rt->timestamp, nowMs)).
+ * An invalid value, or NULL rt: false, nothing changed. NULL e: the fresh
+ * value is not tracked. */
+bool acquisition_expire_tag(tag_runtime_t* rt, acquisition_expiry_t* e, uint32_t nowMs,
+                            uint32_t maxAgeMs);
 
 #ifdef __cplusplus
 }

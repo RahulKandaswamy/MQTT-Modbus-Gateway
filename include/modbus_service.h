@@ -25,9 +25,16 @@ typedef struct{
 
 sys_status_t modbus_init(const modbus_config_t* cfg);
 /* Queue a read / write on the bus (asynchronous; the result arrives through
- * acquisition_post_response()). Blocks at most MODBUS_LOCK_TIMEOUT_MS.
- * SYS_ERR_TIMEOUT: lock not free (logged, rate-limited), nothing queued. */
-sys_status_t modbus_read_request(const protocol_request_t* request);
+ * acquisition_post_response(), failures with their kind, ISS-048).
+ * Blocks at most MODBUS_LOCK_TIMEOUT_MS.
+ * SYS_ERR_TIMEOUT: lock not free (logged, rate-limited), nothing queued.
+ * modbus_read_request: on any failure *fail (if not NULL) gets the kind of
+ * the failure for the tag's value (modbus_health.h "fail kind", local causes
+ * and addRequest errors): PROTOCOL_FAIL_TEMPORARY for a lock timeout or a
+ * full eModbus queue (only if the tag's slave is tracked), PROTOCOL_FAIL_FINAL
+ * for not initialised, a bad or refused request, and any failure of a tag
+ * whose slave is not tracked; on SYS_OK it gets PROTOCOL_FAIL_FINAL (unused). */
+sys_status_t modbus_read_request(const protocol_request_t* request, protocol_fail_t* fail);
 sys_status_t modbus_write_request(const protocol_request_t* request);
 
 /* Restarts the gateway if the eModbus worker is hung (ISS-043): requests are
@@ -56,10 +63,12 @@ void modbus_check_liveness(void);
  * from another slave (SERVER_ID_MISMATCH), do not count.
  * Tracked: the slaves of tags that are read (modbus_health_tag_tracked),
  * found in the tag registry by modbus_init(); up to MODBUS_HEALTH_MAX_SLAVES,
- * others are always POLL. Before modbus_init() (or if it failed) every slave
- * is POLL / not down. modbus_poll_decision, modbus_probe_cancel,
- * modbus_slave_is_down and modbus_slave_generation: any task, not from an
- * ISR; spinlocked for microseconds, no blocking, no logging.
+ * others are always POLL, never go DOWN, and every failed read of their tags
+ * is reported FINAL (ISS-048). Before modbus_init() (or if it failed) every
+ * slave is POLL / not down. modbus_poll_decision, modbus_probe_cancel,
+ * modbus_slave_is_down, modbus_take_went_down and modbus_slave_generation:
+ * any task, not from an ISR; spinlocked for microseconds, no blocking, no
+ * logging.
  * modbus_report_health: see there. */
 
 /* What to do with one read of `tag` at nowMs (millis()):
@@ -90,6 +99,19 @@ void modbus_probe_cancel(const tag_config_t* tag);
 
 /* True if slaveId is tracked and DOWN. */
 bool modbus_slave_is_down(uint8_t slaveId);
+
+/* Slaves that went DOWN since the last call (ISS-048), whatever their state
+ * now: a slave that went DOWN and came back UP before the caller looked is
+ * still reported, so its held values can be invalidated. ORs their bits
+ * into out (slave id: bit id & 7 of byte id >> 3; other bits of out are left
+ * as they are) and clears them, atomically (one spinlock, 32 bytes). True if
+ * at least one bit was added. NULL out: false, nothing cleared.
+ * Every UP -> DOWN transition also changes modbus_slave_generation(), so a
+ * caller can keep using the generation to know when to call this.
+ * The bits are handed out once: a caller that cannot apply them now (e.g. a
+ * tag_runtime lock timeout) must keep them for its next try.
+ * Meant for one consumer (the acquisition task); any task, not from an ISR. */
+bool modbus_take_went_down(uint8_t out[MODBUS_SLAVE_BITMAP_BYTES]);
 
 /* Changes (+1, wrapping) on every UP/DOWN transition of any slave: compare
  * with a saved value to notice changes cheaply. */

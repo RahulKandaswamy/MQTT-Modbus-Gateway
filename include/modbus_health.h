@@ -31,7 +31,11 @@
  * its raw exception byte (ModbusMessage::getError()), in the same Error space
  * as its own codes (0xE0 and up). A slave that sent an exception code of 0xE0
  * or more would therefore be classified as that library error (e.g. 0xE0 as
- * TIMEOUT). Standard exception codes are 01-0B, so this is not expected.
+ * TIMEOUT: NO_REPLY, and a temporary failure, see "fail kind"). An exception
+ * reply with code 0x00, or one cut short after [slave][fc|0x80], makes
+ * getError() return SUCCESS: it goes to onData, where the decoder returns
+ * EXCEPTION (or SHORT): REFUSED, final. Standard exception codes are 01-0B,
+ * so neither is expected.
  *
  * Per slave (only the slave IDs of tracked tags, modbus_health_tag_tracked,
  * added once at init, at most MODBUS_HEALTH_MAX_SLAVES; others are not tracked
@@ -94,6 +98,8 @@ extern "C" {
 #define MODBUS_BUS_EVENT_RETRY_MS 5000u
 /* Out-of-order window (see above). */
 #define MODBUS_HEALTH_MAX_SKEW_MS 60000u
+/* A set of slave IDs 0..255: bit (id & 7) of byte (id >> 3). */
+#define MODBUS_SLAVE_BITMAP_BYTES 32u
 
 /* eModbus 1.7.6 Error codes (ModbusTypeDefs.h) used by the classifier;
  * modbus_service.cpp static_asserts that they match the library. */
@@ -207,6 +213,9 @@ typedef struct {
   uint16_t untracked;          /* distinct slave IDs not tracked */
   uint8_t logCursor;           /* round robin of modbus_health_take_deferred_log */
   uint32_t generation;         /* +1 on every UP/DOWN transition (wraps) */
+  /* Slave IDs that went DOWN since the last modbus_health_take_went_down()
+   * (bit id & 7 of byte id >> 3), ISS-048. */
+  uint8_t wentDownBits[MODBUS_SLAVE_BITMAP_BYTES];
 } modbus_health_t;
 
 /* Outcome of an eModbus onError code. Exception codes 01-08 and any other
@@ -222,6 +231,93 @@ modbus_outcome_t modbus_health_classify_error(uint8_t errorCode);
  * WRITE_ECHO -> ANSWER; every other result (exception, SHORT, BYTECOUNT,
  * NOT_FINITE, ..., unknown values) -> REFUSED: the slave did answer. */
 modbus_outcome_t modbus_health_classify_decode(modbus_decode_result_t result);
+
+/* ------------------------------------------------------------ fail kind
+ * Temporary or final: what a failed read means for the tag's last good value
+ * (ISS-048). Health (above) asks "is the slave alive?"; this asks "is the
+ * last value still trustworthy?". A slave that answers every other request
+ * stays UP (3 in a row rule), so a single miss must not flip its tags.
+ *   temporary  no usable answer this time; the last good value stays valid.
+ *              Bounded by the value's maximum age (ADR 0014) and by the
+ *              slave going DOWN (ADR 0015).
+ *   final      the slave or the configuration says the value is not there;
+ *              the tag is invalid at once.
+ *
+ * eModbus error (onError, or addRequest's return), modbus_fail_is_temporary_error:
+ *   code                          health      kind        why
+ *   TIMEOUT, 0A, 0B,
+ *   IP_CONNECTION_FAILED          NO_REPLY    temporary   nobody answered this time
+ *   CRC, FC_MISMATCH,
+ *   PACKET_LENGTH, TCP_HEAD,
+ *   ASCII_FRAME/CRC/INVALID_CHAR  BAD_REPLY   temporary   noise or a broken frame
+ *   UNDEFINED_ERROR, unknown
+ *   codes from 0xE0 up            BAD_REPLY   final       unknown: do not hide it
+ *   SERVER_ID_MISMATCH            NEUTRAL     temporary   another slave's late reply
+ *   05 ACKNOWLEDGE,
+ *   06 SERVER_DEVICE_BUSY         REFUSED     temporary   the slave says "try later"
+ *                                                         (Modbus spec): it has no
+ *                                                         answer now, not a "no"
+ *   01-04, 07, 08 and any other
+ *   exception code below 0xE0     REFUSED     final       the slave refused the read
+ *   REQUEST_QUEUE_FULL            LOCAL       temporary   the queue drains
+ *   INVALID_SERVER, PARAMETER_*,
+ *   ILLEGAL_IP_OR_PORT,
+ *   EMPTY_MESSAGE, BROADCAST,
+ *   SUCCESS                       LOCAL       final       the request itself is refused
+ *                                                         (slave id, quantity); it would
+ *                                                         be refused again every scan
+ * A reply our decoder rejects (modbus_fail_is_temporary_decode): every result
+ * (EXCEPTION, BAD_FC, BAD_QUANTITY, BAD_TYPE, BAD_ORDER, SHORT, LONG,
+ * BYTECOUNT, BAD_PARAM, NOT_FINITE, unknown) is final: the slave answered
+ * (health REFUSED) and the answer is not a value. With eModbus 1.7.6 an
+ * exception reply normally goes to onError with its code (table above). Two
+ * exceptions to that (see "Limit of the classification" at the top): an
+ * exception with code 0x00 or cut short after [slave][fc|0x80] reaches the
+ * decoder (EXCEPTION / SHORT: final, harmless); an exception code of 0xE0 or
+ * more is read as that library code (0xE0 as TIMEOUT: temporary). Standard
+ * codes are 01-0B.
+ * A read that failed before the bus (modbus_fail_is_temporary_local):
+ *   NOT_INITIALISED  final       Modbus init failed: lasts until reboot
+ *   BAD_REQUEST      final       NULL request or tag, not a Modbus tag
+ *   READ_REFUSED     final       write function code or a type no read decodes
+ *   LOCK_TIMEOUT     temporary   the Modbus mutex was busy this time
+ *   UNLOCK_FAILED    temporary   only after addRequest() queued the request:
+ *                                its own reply decides (not expected)
+ * addRequest() refusing the request: by its error code (table above).
+ * Unknown values of any input: final. Zero (MODBUS_ERR_SUCCESS, decode OK,
+ * MODBUS_LOCAL_NOT_INITIALISED) is final.
+ * Untracked slaves (not in the health table: beyond MODBUS_HEALTH_MAX_SLAVES,
+ * or the table is empty) never go DOWN, so only the maximum age would bound a
+ * held value: every failure of their tags is final
+ * (modbus_health_fail_temporary). */
+
+/* Why a read failed before it reached the bus (modbus_read_request). */
+typedef enum {
+  MODBUS_LOCAL_NOT_INITIALISED = 0,
+  MODBUS_LOCAL_BAD_REQUEST,
+  MODBUS_LOCAL_READ_REFUSED,
+  MODBUS_LOCAL_LOCK_TIMEOUT,
+  MODBUS_LOCAL_UNLOCK_FAILED
+} modbus_local_cause_t;
+
+/* True if a request that ended with eModbus error errorCode (onError, or
+ * the return of addRequest) is a temporary failure for its tag. */
+bool modbus_fail_is_temporary_error(uint8_t errorCode);
+
+/* True if a reply the decoder answered with `result` is a temporary failure:
+ * never (false also for OK / WRITE_ECHO, which are not failures). */
+bool modbus_fail_is_temporary_decode(modbus_decode_result_t result);
+
+/* True if a read that failed locally for `cause` is a temporary failure. */
+bool modbus_fail_is_temporary_local(modbus_local_cause_t cause);
+
+/* The kind actually reported for a failure of `tag`: `temporary` (one of the
+ * three helpers above) only if tag is a Modbus tag whose slave is tracked in
+ * h (modbus_health_is_tracked; DOWN or UP); false otherwise, and for NULL h
+ * or tag. Uses the slave, not modbus_health_tag_tracked(tag): a write-only
+ * tag of a tracked slave keeps the kind. */
+bool modbus_health_fail_temporary(const modbus_health_t* h, const tag_config_t* tag,
+                                  bool temporary);
 
 /* Short constant name of an eModbus error code for logs ("TIMEOUT",
  * "CRC_ERROR", ...); "EXCEPTION" for other codes below 0xE0, "UNKNOWN" from
@@ -296,6 +392,19 @@ bool modbus_health_take_deferred_log(modbus_health_t* h, uint32_t nowMs, modbus_
 
 /* True if slaveId is tracked and DOWN. */
 bool modbus_health_is_down(const modbus_health_t* h, uint8_t slaveId);
+
+/* True if slaveId is in the table (UP or DOWN). False for NULL h, for an ID
+ * never added and for one refused because the table was full. */
+bool modbus_health_is_tracked(const modbus_health_t* h, uint8_t slaveId);
+
+/* Went-DOWN latch (ISS-048): every UP -> DOWN transition sets the slave's bit;
+ * it stays set whatever happens next (the slave may be UP again) until taken.
+ * ORs the latched bits into out (bit id & 7 of byte id >> 3; other bits of
+ * out are left as they are) and clears the latch. True if at least one bit
+ * was taken. NULL h or out: false, the latch is kept. The caller owns the
+ * taken bits: if it cannot apply them now, it must keep them for its next
+ * try (they are not handed out again). */
+bool modbus_health_take_went_down(modbus_health_t* h, uint8_t out[MODBUS_SLAVE_BITMAP_BYTES]);
 
 /* True if at least one slave is tracked, every tracked slave is DOWN and no
  * slave ID went untracked (untracked slaves count as always UP). */

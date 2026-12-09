@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <unity.h>
 
 #include "acquisition_age.h"
@@ -191,6 +192,55 @@ void test_expiry_null_is_safe_and_due(void) {
   TEST_ASSERT_TRUE(acquisition_expiry_due(NULL, 0u, 30000u));
 }
 
+/* ---------------------------------------------------------- expire one tag */
+
+static tag_runtime_t valid_tag(uint32_t lastGoodMs) {
+  tag_runtime_t rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.valid = true;
+  rt.changed = true;
+  rt.timestamp = lastGoodMs;
+  rt.value.u16v = 42u;
+  return rt;
+}
+
+void test_expire_tag_fresh_value_is_tracked(void) {
+  acquisition_expiry_t e = {};
+  tag_runtime_t rt = valid_tag(1000u);
+  TEST_ASSERT_FALSE(acquisition_expire_tag(&rt, &e, 11000u, 10000u));  // exactly max age
+  TEST_ASSERT_TRUE(rt.valid);
+  TEST_ASSERT_TRUE(e.armed);
+  TEST_ASSERT_EQUAL_UINT32(1000u, e.oldestMs);
+}
+
+void test_expire_tag_stale_value_invalidated_rest_kept(void) {
+  acquisition_expiry_t e = {};
+  tag_runtime_t rt = valid_tag(1000u);
+  TEST_ASSERT_TRUE(acquisition_expire_tag(&rt, &e, 11001u, 10000u));
+  TEST_ASSERT_FALSE(rt.valid);
+  TEST_ASSERT_EQUAL_UINT32(1000u, rt.timestamp);
+  TEST_ASSERT_EQUAL_UINT16(42u, rt.value.u16v);
+  TEST_ASSERT_TRUE(rt.changed);
+  TEST_ASSERT_FALSE(e.armed);  // an invalid value is not tracked
+}
+
+void test_expire_tag_invalid_value_untouched(void) {
+  acquisition_expiry_t e = {};
+  tag_runtime_t rt = valid_tag(1000u);
+  rt.valid = false;
+  TEST_ASSERT_FALSE(acquisition_expire_tag(&rt, &e, 50000u, 10000u));
+  TEST_ASSERT_FALSE(rt.valid);
+  TEST_ASSERT_FALSE(e.armed);
+}
+
+void test_expire_tag_null_safe(void) {
+  acquisition_expiry_t e = {};
+  TEST_ASSERT_FALSE(acquisition_expire_tag(NULL, &e, 1u, 1u));
+  tag_runtime_t rt = valid_tag(1000u);
+  TEST_ASSERT_FALSE(acquisition_expire_tag(&rt, NULL, 2000u, 10000u));  // fresh, not tracked
+  TEST_ASSERT_TRUE(acquisition_expire_tag(&rt, NULL, 20000u, 10000u));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_max_age_default_scan_is_three_intervals);
@@ -217,5 +267,9 @@ int main(int, char**) {
   RUN_TEST(test_expiry_cleared_with_no_valid_value_is_not_due);
   RUN_TEST(test_expiry_across_millis_wrap);
   RUN_TEST(test_expiry_null_is_safe_and_due);
+  RUN_TEST(test_expire_tag_fresh_value_is_tracked);
+  RUN_TEST(test_expire_tag_stale_value_invalidated_rest_kept);
+  RUN_TEST(test_expire_tag_invalid_value_untouched);
+  RUN_TEST(test_expire_tag_null_safe);
   return UNITY_END();
 }

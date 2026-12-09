@@ -27,11 +27,33 @@ typedef struct {
   tag_value_t value; // Only used for OP_WRITE
 } protocol_request_t;
 
+/* Kind of a failed response (status != SYS_OK), ISS-048. FINAL is 0, so a
+ * producer that zero-initialises the response (memset, `= {}`) and never sets
+ * the field keeps the behaviour from before: the tag is invalid at once.
+ *   PROTOCOL_FAIL_FINAL      the value is not there (refused, rejected,
+ *                            misconfigured, unknown error): tag invalid now.
+ *   PROTOCOL_FAIL_TEMPORARY  no usable answer this time (timeout, broken
+ *                            frame, busy, local queue or lock): the tag keeps
+ *                            its last good value and valid flag; its maximum
+ *                            age (ADR 0014) and its slave going DOWN (ADR
+ *                            0015) still invalidate it.
+ * Modbus fills it from the table in modbus_health.h ("fail kind"); a slave
+ * that is not tracked (never goes DOWN) gets FINAL for every failure.
+ * Ignored when status is SYS_OK. */
+typedef enum {
+  PROTOCOL_FAIL_FINAL = 0,
+  PROTOCOL_FAIL_TEMPORARY = 1
+} protocol_fail_t;
+
+static_assert(PROTOCOL_FAIL_FINAL == 0,
+              "a zero-initialised protocol_response_t must be a final failure");
+
 // The generic Response returned FROM a protocol service
 typedef struct {
   uint32_t tagId;
   sys_status_t status;
-  tag_value_t value; // Only valid on successful OP_READ
+  tag_value_t value;    // Only valid on successful OP_READ
+  protocol_fail_t fail; // Only for status != SYS_OK (see protocol_fail_t)
 } protocol_response_t;
 
 /* protocol_dispatcher_post() blocks at most this long while the request queue

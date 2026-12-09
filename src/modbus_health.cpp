@@ -66,6 +66,68 @@ modbus_outcome_t modbus_health_classify_decode(modbus_decode_result_t result) {
   return MODBUS_OUTCOME_REFUSED;
 }
 
+/* Table and reasons in modbus_health.h ("fail kind"). Written out per code
+ * rather than derived from the outcome, so every code has an explicit row;
+ * test_modbus_fail_kind checks both against each other. */
+bool modbus_fail_is_temporary_error(uint8_t errorCode) {
+  switch (errorCode) {
+    // No answer this time.
+    case MODBUS_ERR_TIMEOUT:
+    case MODBUS_ERR_GATEWAY_PATH_UNAVAIL:
+    case MODBUS_ERR_GATEWAY_TARGET_NO_RESP:
+    case MODBUS_ERR_IP_CONNECTION_FAILED:
+    // Noise or a broken frame.
+    case MODBUS_ERR_CRC_ERROR:
+    case MODBUS_ERR_FC_MISMATCH:
+    case MODBUS_ERR_PACKET_LENGTH_ERROR:
+    case MODBUS_ERR_TCP_HEAD_MISMATCH:
+    case MODBUS_ERR_ASCII_FRAME_ERR:
+    case MODBUS_ERR_ASCII_CRC_ERR:
+    case MODBUS_ERR_ASCII_INVALID_CHAR:
+    // Another slave's late reply in this request's window.
+    case MODBUS_ERR_SERVER_ID_MISMATCH:
+    // The slave says "try later".
+    case MODBUS_ERR_ACKNOWLEDGE:
+    case MODBUS_ERR_SERVER_DEVICE_BUSY:
+    // The eModbus queue drains.
+    case MODBUS_ERR_REQUEST_QUEUE_FULL:
+      return true;
+
+    // Refusing exceptions (01-04, 07, 08, others below 0xE0), requests the
+    // library refuses for good, UNDEFINED_ERROR and unknown codes.
+    default:
+      return false;
+  }
+}
+
+bool modbus_fail_is_temporary_decode(modbus_decode_result_t result) {
+  // The slave answered and the answer is not a value (or it is a value):
+  // never a reason to keep the old one.
+  (void)result;
+  return false;
+}
+
+bool modbus_fail_is_temporary_local(modbus_local_cause_t cause) {
+  switch (cause) {
+    case MODBUS_LOCAL_LOCK_TIMEOUT:
+    case MODBUS_LOCAL_UNLOCK_FAILED:
+      return true;
+    case MODBUS_LOCAL_NOT_INITIALISED:
+    case MODBUS_LOCAL_BAD_REQUEST:
+    case MODBUS_LOCAL_READ_REFUSED:
+    default:
+      return false;
+  }
+}
+
+bool modbus_health_fail_temporary(const modbus_health_t* h, const tag_config_t* tag,
+                                  bool temporary) {
+  if (!temporary || h == NULL || tag == NULL || tag->source != TAG_SOURCE_MODBUS) return false;
+  // An untracked slave never goes DOWN: only the max age would bound a held
+  // value, so its failures are final.
+  return modbus_health_is_tracked(h, tag->sourceConfig.modbus.slaveId);
+}
+
 const char* modbus_health_error_name(uint8_t errorCode) {
   switch (errorCode) {
     case MODBUS_ERR_SUCCESS:                return "SUCCESS";
@@ -232,6 +294,7 @@ void modbus_health_record(modbus_health_t* h, uint8_t slaveId, modbus_outcome_t 
           s->downSinceMs = nowMs;
           s->probeFromMs = nowMs;
           s->probePeriodMs = MODBUS_SLAVE_PROBE_FIRST_MS;
+          h->wentDownBits[slaveId >> 3] |= (uint8_t)(1u << (slaveId & 7u));  // latch (ISS-048)
           t.change = MODBUS_HEALTH_WENT_DOWN;
           t.failCount = s->failStreak;
           t.failCode = failCode;
@@ -336,6 +399,22 @@ bool modbus_health_take_deferred_log(modbus_health_t* h, uint32_t nowMs, modbus_
 bool modbus_health_is_down(const modbus_health_t* h, uint8_t slaveId) {
   const modbus_slave_health_t* s = find_const(h, slaveId);
   return s != NULL && s->down;
+}
+
+bool modbus_health_is_tracked(const modbus_health_t* h, uint8_t slaveId) {
+  return find_const(h, slaveId) != NULL;
+}
+
+bool modbus_health_take_went_down(modbus_health_t* h, uint8_t out[MODBUS_SLAVE_BITMAP_BYTES]) {
+  if (h == NULL || out == NULL) return false;
+  bool any = false;
+  for (unsigned i = 0; i < MODBUS_SLAVE_BITMAP_BYTES; i++) {
+    if (h->wentDownBits[i] == 0u) continue;
+    out[i] |= h->wentDownBits[i];
+    h->wentDownBits[i] = 0u;
+    any = true;
+  }
+  return any;
 }
 
 bool modbus_health_all_down(const modbus_health_t* h) {

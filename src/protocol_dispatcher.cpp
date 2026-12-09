@@ -150,15 +150,19 @@ sys_status_t protocol_dispatcher_post(const protocol_request_t *request){
 
 /* A Modbus read request failed before it reached the bus (refused function
  * code or type, Modbus lock timeout, eModbus refused it, Modbus not
- * initialised): no reply will ever come for it, so tell acquisition now and
- * the tag is marked invalid at once (ISS-043). Non-blocking; if acquisition's
- * queue is full (logged there, rate-limited) or it is stopping, the failure is
- * dropped and the value age limit invalidates the tag later. */
-static void post_read_failure(const tag_config_t *tag){
+ * initialised): no reply will ever come for it, so tell acquisition now; it
+ * ends the tag's pending read. `fail` comes from modbus_read_request()
+ * (ISS-048): FINAL (not initialised, refused by configuration or by eModbus
+ * for good) marks the tag invalid at once (ISS-043), TEMPORARY (lock timeout,
+ * eModbus queue full) keeps its last good value. Non-blocking; if
+ * acquisition's queue is full (logged there, rate-limited) or it is stopping,
+ * the failure is dropped and the value age limit invalidates the tag later. */
+static void post_read_failure(const tag_config_t *tag, protocol_fail_t fail){
   protocol_response_t resp;
   memset(&resp, 0, sizeof(resp));
   resp.tagId = tag->tagId;
   resp.status = SYS_ERR_FAIL;
+  resp.fail = fail;
   (void)acquisition_post_response(&resp);
 }
 
@@ -178,13 +182,16 @@ static sys_status_t dispatch_request(const protocol_request_t *request){
         // No line here: every failure path of modbus_read_request() logs its
         // own, rate-limited where it repeats every scan (refused reads, lock
         // timeouts). A second unthrottled line per tag per scan would undo that.
-        if(modbus_read_request(request) != SYS_OK){
+        protocol_fail_t fail = PROTOCOL_FAIL_FINAL;
+        if(modbus_read_request(request, &fail) != SYS_OK){
           // Only reads: the dispatcher posts nothing for a failed write (a
           // command, ISS-009). Note: a write that fails on the bus still
-          // invalidates the tag, because on_modbus_error posts SYS_ERR_FAIL
-          // under the same token (tagId) for reads and writes; that stays
-          // until tokens encode the operation (ISS-009).
-          post_read_failure(request->tag);
+          // reaches acquisition as a read failure, because on_modbus_error
+          // posts SYS_ERR_FAIL under the same token (tagId) for reads and
+          // writes (an exception invalidates the tag, a timeout keeps its
+          // value, ISS-048); that stays until tokens encode the operation
+          // (ISS-009).
+          post_read_failure(request->tag, fail);
           return SYS_ERR_FAIL;
         }
       }

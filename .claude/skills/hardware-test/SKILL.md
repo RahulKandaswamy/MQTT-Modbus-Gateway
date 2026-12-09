@@ -87,6 +87,7 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 22 | Gateway with Modbus read tags (9600 baud, 2 s timeout): (a) unplug the slave; (b) fault build: `fault hang Modbus01RTU` | (a) tags go invalid (timeouts), no restart; (b) "eModbus worker hung" then restart after about 14.4 s with `health_watchdog (modbus)`. The start-up log line shows the limit |
 | 23 | Broker reachable, then blocked for > 5 min (firewall or wrong port at the broker), `mqtt.autoReconnect` true | One "No broker connection for 300 s ... restarting mqtt" every 5 min; reconnects by itself when the broker is back; settings unchanged |
 | 24 | Same with `mqtt.autoReconnect` false | No MQTT restart, MQTT stays disconnected until reboot or a Wi-Fi flap |
+| 25 | Simulator answering only every other request for one slave (or a noisy line), 10 s scan | That slave's tags stay valid and published with the last value (`ts` = last good reply), no DOWN line; stop it answering entirely: DOWN after 3 failures and tags invalid |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.

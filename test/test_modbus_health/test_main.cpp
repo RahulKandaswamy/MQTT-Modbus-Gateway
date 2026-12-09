@@ -812,8 +812,180 @@ void test_bus_event_millis_wrap_in_retry(void) {
   TEST_ASSERT_EQUAL(MODBUS_BUS_EVENT_DOWN, modbus_bus_event_next(&s, true, 4000u));
 }
 
+/* ------------------------------------------------------------ went-DOWN latch */
+
+static bool bit_set(const uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES], uint8_t id) {
+  return (bits[id >> 3] & (uint8_t)(1u << (id & 7u))) != 0u;
+}
+
+static unsigned bits_count(const uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES]) {
+  unsigned n = 0;
+  for (unsigned id = 0; id < 256u; id++) n += bit_set(bits, (uint8_t)id) ? 1u : 0u;
+  return n;
+}
+
+void test_went_down_latch_empty_at_start(void) {
+  modbus_health_add_slave(&h, 1);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_EQUAL(0u, bits_count(bits));
+}
+
+void test_went_down_latch_set_on_went_down(void) {
+  modbus_health_add_slave(&h, 7);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  timeout(7, 0);
+  timeout(7, 0);  // two failures: still UP, no latch
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, bits));
+  modbus_health_transition_t t = timeout(7, 0);  // the third: DOWN
+  TEST_ASSERT_EQUAL(MODBUS_HEALTH_WENT_DOWN, t.change);
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 7));
+  TEST_ASSERT_EQUAL(1u, bits_count(bits));
+}
+
+void test_went_down_latch_cleared_by_take(void) {
+  modbus_health_add_slave(&h, 3);
+  take_down(3, 0);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  uint8_t again[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(again, 0, sizeof(again));
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, again));
+  TEST_ASSERT_EQUAL(0u, bits_count(again));
+  // Still DOWN: further failures do not set it again (no new transition).
+  timeout(3, 100);
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, again));
+}
+
+void test_went_down_latch_survives_up_in_between(void) {
+  modbus_health_add_slave(&h, 9);
+  take_down(9, 0);
+  modbus_health_transition_t t = answer(9, 25);  // back UP before anyone looked
+  TEST_ASSERT_EQUAL(MODBUS_HEALTH_CAME_UP, t.change);
+  TEST_ASSERT_FALSE(modbus_health_is_down(&h, 9));
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 9));
+}
+
+void test_went_down_latch_several_slaves(void) {
+  modbus_health_add_slave(&h, 0);
+  modbus_health_add_slave(&h, 2);
+  modbus_health_add_slave(&h, 8);
+  modbus_health_add_slave(&h, 255);
+  take_down(0, 0);
+  take_down(8, 0);
+  take_down(255, 0);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 0));
+  TEST_ASSERT_FALSE(bit_set(bits, 2));
+  TEST_ASSERT_TRUE(bit_set(bits, 8));
+  TEST_ASSERT_TRUE(bit_set(bits, 255));
+  TEST_ASSERT_EQUAL(3u, bits_count(bits));
+}
+
+void test_went_down_take_ors_into_caller_bits(void) {
+  modbus_health_add_slave(&h, 4);
+  take_down(4, 0);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  bits[100 >> 3] |= (uint8_t)(1u << (100 & 7u));  // caller's own, not applied yet
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 4));
+  TEST_ASSERT_TRUE(bit_set(bits, 100));
+  TEST_ASSERT_EQUAL(2u, bits_count(bits));
+  // Nothing new: false, caller's bits untouched.
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_EQUAL(2u, bits_count(bits));
+}
+
+void test_went_down_latch_set_again_after_second_transition(void) {
+  modbus_health_add_slave(&h, 5);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  take_down(5, 0);
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  answer(5, 10);
+  take_down(5, 20);
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 5));
+}
+
+void test_went_down_latch_cleared_by_reset(void) {
+  modbus_health_add_slave(&h, 6);
+  take_down(6, 0);
+  modbus_health_reset(&h);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, bits));
+}
+
+void test_went_down_take_null_is_harmless(void) {
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(NULL, bits));
+  TEST_ASSERT_EQUAL(0u, bits_count(bits));
+  modbus_health_add_slave(&h, 1);
+  take_down(1, 0);
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, NULL));
+  // The latch is kept when there is nowhere to put it.
+  TEST_ASSERT_TRUE(modbus_health_take_went_down(&h, bits));
+  TEST_ASSERT_TRUE(bit_set(bits, 1));
+}
+
+void test_untracked_slave_never_latched(void) {
+  // Untracked slaves are never recorded, so they never go DOWN.
+  for (unsigned id = 1; id <= MODBUS_HEALTH_MAX_SLAVES; id++) modbus_health_add_slave(&h, (uint8_t)id);
+  TEST_ASSERT_FALSE(modbus_health_add_slave(&h, 200));
+  timeout(200, 0);
+  timeout(200, 0);
+  timeout(200, 0);
+  uint8_t bits[MODBUS_SLAVE_BITMAP_BYTES];
+  memset(bits, 0, sizeof(bits));
+  TEST_ASSERT_FALSE(modbus_health_take_went_down(&h, bits));
+}
+
+/* ------------------------------------------------------------ is_tracked */
+
+void test_is_tracked(void) {
+  TEST_ASSERT_FALSE(modbus_health_is_tracked(&h, 1));
+  modbus_health_add_slave(&h, 1);
+  TEST_ASSERT_TRUE(modbus_health_is_tracked(&h, 1));
+  TEST_ASSERT_FALSE(modbus_health_is_tracked(&h, 2));
+  TEST_ASSERT_FALSE(modbus_health_is_tracked(NULL, 1));
+  take_down(1, 0);
+  TEST_ASSERT_TRUE(modbus_health_is_tracked(&h, 1));  // DOWN is still tracked
+}
+
+void test_is_tracked_false_beyond_table(void) {
+  for (unsigned id = 1; id <= MODBUS_HEALTH_MAX_SLAVES; id++) modbus_health_add_slave(&h, (uint8_t)id);
+  TEST_ASSERT_TRUE(modbus_health_is_tracked(&h, (uint8_t)MODBUS_HEALTH_MAX_SLAVES));
+  TEST_ASSERT_FALSE(modbus_health_add_slave(&h, 100));
+  TEST_ASSERT_FALSE(modbus_health_is_tracked(&h, 100));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_went_down_latch_empty_at_start);
+  RUN_TEST(test_went_down_latch_set_on_went_down);
+  RUN_TEST(test_went_down_latch_cleared_by_take);
+  RUN_TEST(test_went_down_latch_survives_up_in_between);
+  RUN_TEST(test_went_down_latch_several_slaves);
+  RUN_TEST(test_went_down_take_ors_into_caller_bits);
+  RUN_TEST(test_went_down_latch_set_again_after_second_transition);
+  RUN_TEST(test_went_down_latch_cleared_by_reset);
+  RUN_TEST(test_went_down_take_null_is_harmless);
+  RUN_TEST(test_untracked_slave_never_latched);
+  RUN_TEST(test_is_tracked);
+  RUN_TEST(test_is_tracked_false_beyond_table);
   RUN_TEST(test_classify_server_id_mismatch_is_neutral);
   RUN_TEST(test_server_id_mismatch_neither_counts_nor_resets);
   RUN_TEST(test_untracked_tag_gets_poll_and_leaves_the_probe);
