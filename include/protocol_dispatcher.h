@@ -37,8 +37,9 @@ typedef struct {
  *                            its last good value and valid flag; its maximum
  *                            age (ADR 0014) and its slave going DOWN (ADR
  *                            0015) still invalidate it.
- * Modbus fills it from the table in modbus_health.h ("fail kind"). Ignored
- * when status is SYS_OK. */
+ * Modbus fills it from the table in modbus_health.h ("fail kind"); a slave
+ * that is not tracked (never goes DOWN) gets FINAL for every failure.
+ * Ignored when status is SYS_OK. */
 typedef enum {
   PROTOCOL_FAIL_FINAL = 0,
   PROTOCOL_FAIL_TEMPORARY = 1

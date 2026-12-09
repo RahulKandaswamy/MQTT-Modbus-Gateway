@@ -120,6 +120,14 @@ bool modbus_fail_is_temporary_local(modbus_local_cause_t cause) {
   }
 }
 
+bool modbus_health_fail_temporary(const modbus_health_t* h, const tag_config_t* tag,
+                                  bool temporary) {
+  if (!temporary || h == NULL || tag == NULL || tag->source != TAG_SOURCE_MODBUS) return false;
+  // An untracked slave never goes DOWN: only the max age would bound a held
+  // value, so its failures are final.
+  return modbus_health_is_tracked(h, tag->sourceConfig.modbus.slaveId);
+}
+
 const char* modbus_health_error_name(uint8_t errorCode) {
   switch (errorCode) {
     case MODBUS_ERR_SUCCESS:                return "SUCCESS";
@@ -286,6 +294,7 @@ void modbus_health_record(modbus_health_t* h, uint8_t slaveId, modbus_outcome_t 
           s->downSinceMs = nowMs;
           s->probeFromMs = nowMs;
           s->probePeriodMs = MODBUS_SLAVE_PROBE_FIRST_MS;
+          h->wentDownBits[slaveId >> 3] |= (uint8_t)(1u << (slaveId & 7u));  // latch (ISS-048)
           t.change = MODBUS_HEALTH_WENT_DOWN;
           t.failCount = s->failStreak;
           t.failCode = failCode;
@@ -390,6 +399,22 @@ bool modbus_health_take_deferred_log(modbus_health_t* h, uint32_t nowMs, modbus_
 bool modbus_health_is_down(const modbus_health_t* h, uint8_t slaveId) {
   const modbus_slave_health_t* s = find_const(h, slaveId);
   return s != NULL && s->down;
+}
+
+bool modbus_health_is_tracked(const modbus_health_t* h, uint8_t slaveId) {
+  return find_const(h, slaveId) != NULL;
+}
+
+bool modbus_health_take_went_down(modbus_health_t* h, uint8_t out[MODBUS_SLAVE_BITMAP_BYTES]) {
+  if (h == NULL || out == NULL) return false;
+  bool any = false;
+  for (unsigned i = 0; i < MODBUS_SLAVE_BITMAP_BYTES; i++) {
+    if (h->wentDownBits[i] == 0u) continue;
+    out[i] |= h->wentDownBits[i];
+    h->wentDownBits[i] = 0u;
+    any = true;
+  }
+  return any;
 }
 
 bool modbus_health_all_down(const modbus_health_t* h) {

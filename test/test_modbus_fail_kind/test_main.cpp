@@ -203,8 +203,97 @@ void test_zero_local_cause_is_final(void) {
   TEST_ASSERT_FALSE(modbus_fail_is_temporary_local(c));
 }
 
+/* ------------------------------------------------------------ untracked slaves
+ * A slave beyond the health table never goes DOWN, so nothing but the max age
+ * would bound a held value: every failure of its tags is final. */
+
+static modbus_health_t h;
+
+static tag_config_t mb_tag(uint8_t slave) {
+  tag_config_t t;
+  memset(&t, 0, sizeof(t));
+  t.source = TAG_SOURCE_MODBUS;
+  t.access = TAG_ACCESS_READ_ONLY;
+  t.dataType = TAG_UINT16;
+  t.sourceConfig.modbus.slaveId = slave;
+  t.sourceConfig.modbus.functionCode = 0x03;
+  t.sourceConfig.modbus.quantity = 1;
+  return t;
+}
+
+static void fill_table(void) {
+  modbus_health_reset(&h);
+  for (unsigned id = 1; id <= MODBUS_HEALTH_MAX_SLAVES; id++) {
+    TEST_ASSERT_TRUE(modbus_health_add_slave(&h, (uint8_t)id));
+  }
+}
+
+void test_tracked_slave_keeps_temporary(void) {
+  fill_table();
+  tag_config_t t = mb_tag(1);
+  TEST_ASSERT_TRUE(modbus_health_fail_temporary(&h, &t, true));
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, false));
+}
+
+void test_tracked_down_slave_keeps_temporary(void) {
+  // DOWN is handled by the sweep; the kind does not change.
+  fill_table();
+  tag_config_t t = mb_tag(2);
+  for (unsigned i = 0; i < MODBUS_SLAVE_DOWN_AFTER; i++) {
+    modbus_health_record(&h, 2, MODBUS_OUTCOME_NO_REPLY, MODBUS_ERR_TIMEOUT, 0, NULL);
+  }
+  TEST_ASSERT_TRUE(modbus_health_is_down(&h, 2));
+  TEST_ASSERT_TRUE(modbus_health_fail_temporary(&h, &t, true));
+}
+
+void test_untracked_slave_makes_every_failure_final(void) {
+  fill_table();
+  TEST_ASSERT_FALSE(modbus_health_add_slave(&h, 100));  // table full
+  tag_config_t t = mb_tag(100);
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, true));
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, false));
+  // With the error table: a timeout of an untracked slave is final.
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, modbus_fail_is_temporary_error(MODBUS_ERR_TIMEOUT)));
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(
+      &h, &t, modbus_fail_is_temporary_error(MODBUS_ERR_REQUEST_QUEUE_FULL)));
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(
+      &h, &t, modbus_fail_is_temporary_local(MODBUS_LOCAL_LOCK_TIMEOUT)));
+}
+
+void test_slave_never_added_is_final(void) {
+  // Empty table (Modbus init failed or not run): nothing is tracked.
+  modbus_health_reset(&h);
+  tag_config_t t = mb_tag(1);
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, true));
+}
+
+void test_fail_temporary_null_or_not_modbus_is_final(void) {
+  fill_table();
+  tag_config_t t = mb_tag(1);
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(NULL, &t, true));
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, NULL, true));
+  t.source = TAG_SOURCE_SYSTEM;
+  TEST_ASSERT_FALSE(modbus_health_fail_temporary(&h, &t, true));
+}
+
+void test_fail_temporary_follows_slave_not_tag_tracking(void) {
+  // A write-only tag of a tracked slave (its own token: a failed write) keeps
+  // the kind: the slave can still go DOWN.
+  fill_table();
+  tag_config_t t = mb_tag(3);
+  t.access = TAG_ACCESS_WRITE_ONLY;
+  t.sourceConfig.modbus.functionCode = 0x06;
+  TEST_ASSERT_TRUE(modbus_health_fail_temporary(&h, &t, true));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_tracked_slave_keeps_temporary);
+  RUN_TEST(test_tracked_down_slave_keeps_temporary);
+  RUN_TEST(test_untracked_slave_makes_every_failure_final);
+  RUN_TEST(test_slave_never_added_is_final);
+  RUN_TEST(test_fail_temporary_null_or_not_modbus_is_final);
+  RUN_TEST(test_fail_temporary_follows_slave_not_tag_tracking);
   RUN_TEST(test_every_error_code_maps_as_documented);
   RUN_TEST(test_no_answer_errors_are_temporary);
   RUN_TEST(test_server_id_mismatch_is_temporary);
