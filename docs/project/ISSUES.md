@@ -66,6 +66,8 @@ Done when: a host-tested validator rejects/skips each remaining case with a logg
 The runtime now refuses such reads and mismatched writes (ISS-008); the load-time check should
 use the same rules (`modbus_is_read_fc`, `modbus_write_fc_fits` in `src/modbus_codec.cpp`) so
 the tag is reported as a config fault instead.
+A 64-character `wifi.password` is taken by the driver as a hex key but non-hex is accepted.
+
 
 ### ISS-004 · config · low · open
 `tag_find_by_id(uint16_t)` while `tagId` is `uint32_t` (`include/tag_registry.h`): IDs above
@@ -389,7 +391,7 @@ Leftovers from ISS-006.
   2 s `vTaskDelay` retries); convert to `system_task` when it is wired in (Q-005, ISS-023).
 - ~~`protocol_dispatcher_stop` calls `vTaskDelete`~~: fixed in `fix/iss-005-watchdog-safe-mode`
   (dispatcher on `system_task`, bounded stop, 10 s watchdog).
-- Wi-Fi state machine (`src/wifi_service.cpp`): with `autoReconnect=false` a DISCONNECTED in
+- ~~Wi-Fi state machine~~: fixed with ISS-044 (ADR 0017). Former text: with `autoReconnect=false` a DISCONNECTED in
   CONNECTING/CONNECTED does nothing (intended: the owner decided that auto-reconnect off means
   no reconnect, ADR 0014) but in GOT_IP posts DOWN and stays GOT_IP (a state bug); a failed
   `xTimerReset` leaves the state unchanged with no retry; GOT_IP in RETRY_WAIT is dropped and
@@ -437,7 +439,7 @@ review. **Not verified on hardware** (`hardware-test` tests 22-24). Left: values
 acquisition is ever stopped at runtime (not done today); a reply that waited in a long eModbus
 backlog gets a fresh timestamp (ISS-010); no counter of MQTT restarts in `/api/system`.
 
-### ISS-044 · network · medium · open
+### ISS-044 · network · medium · fixed (`fix/iss-044-wifi-state-machine`)
 **`WiFi.begin()` result ignored: the station may never retry.** `src/wifi_service.cpp`
 (START and RETRY_TIMEOUT paths) moves to CONNECTING whatever `WiFi.begin()` returns. If it
 fails at once (empty or over-long SSID accepted at boot from a hand-edited file, a
@@ -445,6 +447,10 @@ fails at once (empty or over-long SSID accepted at boot from a hand-edited file,
 never retries until a reboot; the watchdog cannot see it (the task keeps beating). Done
 when: a failed begin schedules the normal retry, and an empty SSID at boot disables the
 station with a config fault instead of trying.
+Fixed (ADR 0017): pure station state machine (`src/wifi_fsm.cpp`, 71 tests) with begin-result
+decision, 30 s connect limit, retry deadline, link check; config faults for an empty SSID and
+short passwords; `/api/system` `wifiStationDisabled`. **Not verified on hardware**
+(`hardware-test` tests 26-30).
 
 ### ISS-045 · web · medium · open
 **Tags page adds its listeners on every visit.** `portal/src/pages/tags.js` `init()` adds the
@@ -454,6 +460,9 @@ upload-zone, file-input and upload-button listeners each time the page is opened
 accepted tag upload also does not call `markRebootPending()` (`portal/src/utils/reboot.js`),
 and the topbar and dashboard poll `/api/system` separately. Done when: listeners are added
 once and the upload marks the reboot pending.
+Also: `navigate()` (`portal/src/utils/router.js`) refills a page from the loaded configuration on
+every visit, so unsaved edits are lost when the user switches pages and comes back.
+
 
 ### ISS-046 · system, modbus, acquisition · low · open
 Hot-path logging and leftovers found during ISS-005.

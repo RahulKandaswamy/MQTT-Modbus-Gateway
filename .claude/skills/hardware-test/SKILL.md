@@ -88,6 +88,11 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 23 | Broker reachable, then blocked for > 5 min (firewall or wrong port at the broker), `mqtt.autoReconnect` true | One "No broker connection for 300 s ... restarting mqtt" every 5 min; reconnects by itself when the broker is back; settings unchanged |
 | 24 | Same with `mqtt.autoReconnect` false | No MQTT restart, MQTT stays disconnected until reboot or a Wi-Fi flap |
 | 25 | Simulator answering only every other request for one slave (or a noisy line), 10 s scan | That slave's tags stay valid and published with the last value (`ts` = last good reply), no DOWN line; stop it answering entirely: DOWN after 3 failures and tags invalid |
+| 26 | Router off at boot, then on after 2 min; once with `wifi.autoReconnect` true, once false | true: retries every `reconnectTimeoutMs`, joins when the router is back, MQTT starts; false: one attempt (plus Arduino's one retry), then "not reconnecting", stays off |
+| 27 | Wrong Wi-Fi password | Retries (on), one WARN then at most one per minute, no stuck state |
+| 28 | Router with DHCP disabled | true: "no IP" after 30 s, disconnect, retry; false: stays associated ("Acquiring IP..."), gets the IP as soon as DHCP is back |
+| 29 | `"ssid": ""` in `system_config.json` | Station off, fault "wifi.ssid empty: Wi-Fi station off, hotspot only", dashboard "Station off", hotspot and portal work |
+| 30 | Online, then force a deauth or switch the AP off for 10 s | NETWORK_DOWN once, reconnect (on), NETWORK_UP once, MQTT back; no duplicate events in the log |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.

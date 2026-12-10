@@ -202,7 +202,9 @@ validated, the current file is kept as `<file>.bak`, and only then is the new fi
 in. A power cut at any point leaves the old or the new complete file. Saves are strict: any
 problem rejects the whole save and nothing changes (boot loading stays tolerant). A system
 save must contain all six sections and a non-empty `wifi.ssid`, `mqtt.broker`,
-`portal.username` and `portal.password`, plus `mqtt.port`.
+`portal.username` and `portal.password`, plus `mqtt.port`. `wifi.password` must be empty (open
+network) or 8-64 characters, and `wifi.reconnectTimeoutMs` at least 1000. An empty `wifi.ssid`
+in a hand-edited file leaves the Wi-Fi station off (hotspot and portal only) and shows a fault.
 
 | Reply | Meaning | Reboot |
 |---|---|---|
