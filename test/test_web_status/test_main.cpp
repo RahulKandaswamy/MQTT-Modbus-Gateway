@@ -739,21 +739,190 @@ void test_health_max_size_fits_budget(void) {
 void test_all_members_max_size_fits_budgets(void) {
   fill_worst_case(SYS_ERR_INVALID_PARAM);
   fill_health_worst_case(SYSTEM_RESET_SW, SYSTEM_RESTART_BOOT_OOM);
+  web_wifi_status_t wifi;
+  memset(&wifi, 0, sizeof(wifi));
+  wifi.state = WIFI_CONNECTION_STATE_GOT_IP;
+  memset(wifi.ip, 255, sizeof(wifi.ip));
+  wifi.rssi = INT8_MIN;
   gDoc.clear();
   JsonObject root = gDoc.to<JsonObject>();
+  web_status_add_wifi(root, &wifi);
   web_status_add_config(root, &gCfg);
   web_status_add_boot(root, &gBoot, false);
   web_status_add_health(root, &gHealth, 0);
   web_status_add_watchdog(root, &gMon, UINT32_MAX);
   TEST_ASSERT_FALSE(gDoc.overflowed());
   size_t len = measureJson(gDoc);
-  TEST_ASSERT_LESS_OR_EQUAL(WEB_STATUS_JSON_MAX_LEN + WEB_STATUS_HEALTH_JSON_MAX_LEN + 2, len);
+  TEST_ASSERT_LESS_OR_EQUAL(WEB_STATUS_WIFI_JSON_MAX_LEN + WEB_STATUS_JSON_MAX_LEN +
+                                WEB_STATUS_HEALTH_JSON_MAX_LEN + 2,
+                            len);
   TEST_ASSERT_LESS_THAN(sizeof(gOut), len);
   TEST_ASSERT_EQUAL(len, serializeJson(gDoc, gOut, sizeof(gOut)));
   JsonDocument parsed;
   TEST_ASSERT_TRUE(deserializeJson(parsed, (const char*)gOut) == DeserializationError::Ok);
   char m[48];
   snprintf(m, sizeof(m), "all members %u bytes", (unsigned)(len - 2));
+  TEST_MESSAGE(m);
+}
+
+// ------------------------------------------------------------------ Wi-Fi
+
+static web_wifi_status_t gWifi;
+
+static void wifi_set(connection_state_t state, bool disabled) {
+  memset(&gWifi, 0, sizeof(gWifi));
+  gWifi.state = state;
+  gWifi.stationDisabled = disabled;
+  gWifi.ip[0] = 192;
+  gWifi.ip[1] = 168;
+  gWifi.ip[2] = 1;
+  gWifi.ip[3] = 57;
+  gWifi.rssi = -61;
+}
+
+// Builds only the Wi-Fi members into gOut (and back into gDoc).
+static size_t build_wifi(void) {
+  gDoc.clear();
+  JsonObject root = gDoc.to<JsonObject>();
+  web_status_add_wifi(root, &gWifi);
+  TEST_ASSERT_FALSE(gDoc.overflowed());
+  size_t len = measureJson(gDoc);
+  TEST_ASSERT_LESS_THAN(sizeof(gOut), len);
+  TEST_ASSERT_EQUAL(len, serializeJson(gDoc, gOut, sizeof(gOut)));
+  JsonDocument parsed;
+  TEST_ASSERT_TRUE(deserializeJson(parsed, (const char*)gOut) == DeserializationError::Ok);
+  gDoc = parsed;
+  return len;
+}
+
+void test_wifi_got_ip_exact_shape(void) {
+  wifi_set(WIFI_CONNECTION_STATE_GOT_IP, false);
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"wifiStatus\":true,\"wifiStateCode\":154,\"wifiStationDisabled\":false,"
+      "\"ipAddress\":\"192.168.1.57\",\"rssi\":-61}",
+      gOut);
+}
+
+void test_wifi_connected_without_ip_is_not_connected(void) {
+  wifi_set(WIFI_CONNECTION_STATE_CONNECTED, false);
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"wifiStatus\":false,\"wifiStateCode\":152,\"wifiStationDisabled\":false,"
+      "\"ipAddress\":\"Acquiring IP...\",\"rssi\":-61}",
+      gOut);
+}
+
+// Every state but GOT_IP: wifiStatus false (also IDLE after an AUTH_EXPIRE
+// disconnect, where Arduino's WiFi.isConnected() would still say true), no IP
+// even if the adapter handed one in, no rssi.
+void test_wifi_status_true_only_in_got_ip(void) {
+  const connection_state_t notUp[] = {WIFI_CONNECTION_STATE_IDLE,
+                                      WIFI_CONNECTION_STATE_CONNECTING,
+                                      WIFI_CONNECTION_STATE_RETRY_WAIT};
+  for (size_t i = 0; i < sizeof(notUp) / sizeof(notUp[0]); i++) {
+    wifi_set(notUp[i], false);
+    build_wifi();
+    TEST_ASSERT_FALSE(gDoc["wifiStatus"].as<bool>());
+    TEST_ASSERT_EQUAL((int)notUp[i], gDoc["wifiStateCode"].as<int>());
+    TEST_ASSERT_EQUAL_STRING("0.0.0.0", gDoc["ipAddress"].as<const char*>());
+    TEST_ASSERT_FALSE(gDoc["rssi"].is<int>());
+  }
+  wifi_set(WIFI_CONNECTION_STATE_CONNECTED, false);
+  build_wifi();
+  TEST_ASSERT_FALSE(gDoc["wifiStatus"].as<bool>());
+  wifi_set(WIFI_CONNECTION_STATE_GOT_IP, false);
+  build_wifi();
+  TEST_ASSERT_TRUE(gDoc["wifiStatus"].as<bool>());
+}
+
+void test_wifi_station_disabled_exact_shape(void) {
+  wifi_set(WIFI_CONNECTION_STATE_IDLE, true);
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"wifiStatus\":false,\"wifiStateCode\":150,\"wifiStationDisabled\":true,"
+      "\"ipAddress\":\"0.0.0.0\"}",
+      gOut);
+}
+
+void test_wifi_ip_octet_boundaries(void) {
+  wifi_set(WIFI_CONNECTION_STATE_GOT_IP, false);
+  memset(gWifi.ip, 0, sizeof(gWifi.ip));
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING("0.0.0.0", gDoc["ipAddress"].as<const char*>());
+  memset(gWifi.ip, 255, sizeof(gWifi.ip));
+  gWifi.rssi = -128;
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING("255.255.255.255", gDoc["ipAddress"].as<const char*>());
+  TEST_ASSERT_EQUAL(-128, gDoc["rssi"].as<int>());
+  gWifi.ip[0] = 10;
+  gWifi.ip[1] = 0;
+  gWifi.ip[2] = 200;
+  gWifi.ip[3] = 9;
+  gWifi.rssi = 0;
+  build_wifi();
+  TEST_ASSERT_EQUAL_STRING("10.0.200.9", gDoc["ipAddress"].as<const char*>());
+  TEST_ASSERT_EQUAL(0, gDoc["rssi"].as<int>());
+}
+
+// A state value outside 150..154 (corrupted memory) is reported as is and
+// treated as not connected.
+void test_wifi_unknown_state_is_not_connected(void) {
+  wifi_set((connection_state_t)999, false);
+  build_wifi();
+  TEST_ASSERT_FALSE(gDoc["wifiStatus"].as<bool>());
+  TEST_ASSERT_EQUAL(999, gDoc["wifiStateCode"].as<int>());
+  TEST_ASSERT_EQUAL_STRING("0.0.0.0", gDoc["ipAddress"].as<const char*>());
+  TEST_ASSERT_FALSE(gDoc["rssi"].is<int>());
+}
+
+void test_wifi_null_adds_nothing(void) {
+  gDoc.clear();
+  JsonObject root = gDoc.to<JsonObject>();
+  web_status_add_wifi(root, NULL);
+  web_status_add_wifi(JsonObject(), &gWifi);
+  serializeJson(gDoc, gOut, sizeof(gOut));
+  TEST_ASSERT_EQUAL_STRING("{}", gOut);
+}
+
+// The members keep their place among the other /api/system members (the
+// adapter adds them after the flash fields, before mqttStatus).
+void test_wifi_members_keep_order_with_others(void) {
+  wifi_set(WIFI_CONNECTION_STATE_GOT_IP, false);
+  gDoc.clear();
+  JsonObject root = gDoc.to<JsonObject>();
+  root["flashUsed"] = 1;
+  web_status_add_wifi(root, &gWifi);
+  root["mqttStatus"] = false;
+  serializeJson(gDoc, gOut, sizeof(gOut));
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"flashUsed\":1,\"wifiStatus\":true,\"wifiStateCode\":154,"
+      "\"wifiStationDisabled\":false,\"ipAddress\":\"192.168.1.57\",\"rssi\":-61,"
+      "\"mqttStatus\":false}",
+      gOut);
+}
+
+// Worst case over every state value at its widest, the longest texts and rssi.
+void test_wifi_max_size_fits_budget(void) {
+  const int states[] = {INT32_MIN, INT32_MAX, WIFI_CONNECTION_STATE_IDLE,
+                        WIFI_CONNECTION_STATE_CONNECTING, WIFI_CONNECTION_STATE_CONNECTED,
+                        WIFI_CONNECTION_STATE_RETRY_WAIT, WIFI_CONNECTION_STATE_GOT_IP};
+  size_t worst = 0;
+  for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+    for (int disabled = 0; disabled < 2; disabled++) {
+      memset(&gWifi, 0, sizeof(gWifi));
+      gWifi.state = (connection_state_t)states[i];
+      gWifi.stationDisabled = disabled != 0;
+      memset(gWifi.ip, 255, sizeof(gWifi.ip));
+      gWifi.rssi = INT8_MIN;
+      size_t len = build_wifi();
+      size_t members = len - 2 + 1;  // no braces, plus the joining comma
+      TEST_ASSERT_LESS_OR_EQUAL(WEB_STATUS_WIFI_JSON_MAX_LEN, members);
+      if (members > worst) worst = members;
+    }
+  }
+  char m[48];
+  snprintf(m, sizeof(m), "wifi worst case %u bytes", (unsigned)worst);
   TEST_MESSAGE(m);
 }
 
@@ -858,6 +1027,15 @@ int main(int, char**) {
   RUN_TEST(test_watchdog_null_status_adds_only_log_dropped);
   RUN_TEST(test_health_max_size_fits_budget);
   RUN_TEST(test_all_members_max_size_fits_budgets);
+  RUN_TEST(test_wifi_got_ip_exact_shape);
+  RUN_TEST(test_wifi_connected_without_ip_is_not_connected);
+  RUN_TEST(test_wifi_status_true_only_in_got_ip);
+  RUN_TEST(test_wifi_station_disabled_exact_shape);
+  RUN_TEST(test_wifi_ip_octet_boundaries);
+  RUN_TEST(test_wifi_unknown_state_is_not_connected);
+  RUN_TEST(test_wifi_null_adds_nothing);
+  RUN_TEST(test_wifi_members_keep_order_with_others);
+  RUN_TEST(test_wifi_max_size_fits_budget);
   RUN_TEST(test_normal_boot_gate_reboot_pending_is_503);
   RUN_TEST(test_normal_boot_gate_not_in_safe_mode_is_409);
   RUN_TEST(test_normal_boot_gate_safe_mode_goes_ahead);

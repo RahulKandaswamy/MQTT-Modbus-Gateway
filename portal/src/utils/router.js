@@ -12,7 +12,10 @@ export function setConfigData(data) {
   if (page && page.setData) page.setData(configData);
 }
 
-export function navigate(pageId) {
+// keepValues: do not refill the page's form from the loaded config (used when
+// a save sends the user to a field to fix: refilling would replace the value
+// the error is about).
+export function navigate(pageId, { keepValues = false } = {}) {
   const page = pages[pageId];
   if (!page) return;
   currentPage = pageId;
@@ -29,7 +32,7 @@ export function navigate(pageId) {
   }
 
   if (page.init) page.init();
-  if (configData && page.setData) page.setData(configData);
+  if (configData && page.setData && !keepValues) page.setData(configData);
 
   document.querySelectorAll('.nav-item').forEach(item => {
     item.classList.toggle('active', item.dataset.panel === pageId);

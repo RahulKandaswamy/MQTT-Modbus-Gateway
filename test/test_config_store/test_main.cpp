@@ -16,7 +16,7 @@
 /* ----------------------------------------------------------------- inputs */
 
 #define SYSTEM_JSON(ssid, port, scan)                                                       \
-  "{\"wifi\":{\"ssid\":\"" ssid "\",\"password\":\"pw\",\"autoReconnect\":true,"           \
+  "{\"wifi\":{\"ssid\":\"" ssid "\",\"password\":\"wifi-pass\",\"autoReconnect\":true,"    \
   "\"reconnectTimeoutMs\":20000},"                                                         \
   "\"mqtt\":{\"broker\":\"b.example\",\"port\":" #port ",\"username\":\"u\","              \
   "\"password\":\"p\",\"clientId\":\"c\",\"secure\":false,\"cleanSession\":false,"         \
@@ -1113,8 +1113,76 @@ static void assert_required_rejected(const char* from, const char* to, const cha
 void test_save_system_rejects_missing_wifi_ssid(void) {
   assert_required_rejected("\"ssid\":\"new-net\",", "", "system: missing wifi.ssid");
 }
+// Boot keeps "" (station off, hotspot only) and reports it (ISS-044).
 void test_save_system_rejects_empty_wifi_ssid(void) {
-  assert_required_rejected("\"ssid\":\"new-net\"", "\"ssid\":\"\"", "system: wifi.ssid empty");
+  assert_required_rejected_boot("\"ssid\":\"new-net\"", "\"ssid\":\"\"", "system: wifi.ssid empty",
+                                "system: wifi.ssid empty: Wi-Fi station off, hotspot only");
+}
+
+/* ------------------------------------------------- Wi-Fi fields (ISS-044) */
+
+static const char kWifiPassFault[] =
+    "system: wifi.password must be empty (open) or 8-64 characters";
+
+// A stored file with an empty SSID (hand-edited, uploadfs) boots from the main
+// file with the station off: "" kept, one fault, config.ok false. The backup
+// is not used for a field fault.
+void test_boot_system_empty_wifi_ssid_kept_with_fault(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, sys_new_with("\"ssid\":\"new-net\"", "\"ssid\":\"\""));
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_UINT16(8883, sys.mqtt.port);  // rest of the main file used
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system: wifi.ssid empty: Wi-Fi station off, hotspot only",
+                           st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+}
+
+void test_boot_system_short_wifi_password_kept_with_fault(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH,
+              sys_new_with("\"password\":\"wifi-pass\"", "\"password\":\"1234567\""));
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  boot_system();
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_STRING("new-net", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("1234567", sys.wifi.password);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING(kWifiPassFault, st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+}
+
+// The valid fixture (8+ character password, 20 s retry) boots unchanged.
+void test_boot_system_valid_wifi_unchanged_without_faults(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysNew);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysNew));
+  TEST_ASSERT_EQUAL_STRING("new-net", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("wifi-pass", sys.wifi.password);
+  TEST_ASSERT_EQUAL_UINT32(20000, sys.wifi.reconnectTimeoutMs);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_FALSE(config_has_faults(&st));
+}
+
+void test_save_system_accepts_open_network(void) {
+  char text[1024];
+  strcpy(text, sys_new_with("\"password\":\"wifi-pass\"", "\"password\":\"\""));
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(text));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+  assert_live_system(text, kSysOld);
+}
+
+void test_save_system_accepts_64_char_hex_psk(void) {
+  char to[96];
+  snprintf(to, sizeof(to), "\"password\":\"%s\"", rep('f', 64));
+  char text[1024];
+  strcpy(text, sys_new_with("\"password\":\"wifi-pass\"", to));
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(text));
+  assert_live_system(text, kSysOld);
 }
 void test_save_system_rejects_missing_mqtt_broker(void) {
   assert_required_rejected("\"broker\":\"b.example\",", "", "system: missing mqtt.broker");
@@ -1243,6 +1311,23 @@ void test_reject_text_system_too_long(void) {
 void test_reject_text_system_unknown_value(void) {
   assert_system_rejected_exact("\"serialConfig\":\"SERIAL_8E1\"", "\"serialConfig\":\"SERIAL_9X9\"",
                                "system: modbus.serialConfig unknown value");
+}
+// ISS-044: same text as the boot fault (it states no outcome to strip).
+void test_reject_text_system_wifi_password_one_char(void) {
+  assert_system_rejected_exact("\"password\":\"wifi-pass\"", "\"password\":\"x\"", kWifiPassFault);
+}
+void test_reject_text_system_wifi_password_seven_chars(void) {
+  assert_system_rejected_exact("\"password\":\"wifi-pass\"", "\"password\":\"1234567\"",
+                               kWifiPassFault);
+}
+void test_reject_text_system_wifi_password_too_long(void) {
+  char to[96];
+  snprintf(to, sizeof(to), "\"password\":\"%s\"", rep('f', 65));
+  assert_system_rejected_exact("\"password\":\"wifi-pass\"", to, "system: wifi.password too long");
+}
+void test_reject_text_system_wifi_reconnect_below_1000(void) {
+  assert_system_rejected_exact("\"reconnectTimeoutMs\":20000", "\"reconnectTimeoutMs\":999",
+                               "system: wifi.reconnectTimeoutMs out of range");
 }
 void test_reject_text_system_not_an_object(void) {
   assert_system_rejected_exact("\"publisher\":{\"publishIntervalMs\":5000}", "\"publisher\":7",
@@ -1887,6 +1972,11 @@ int main(int, char**) {
   RUN_TEST(test_boot_tags_overlong_main_uses_backup_without_memory_flag);
   RUN_TEST(test_save_system_rejects_missing_wifi_ssid);
   RUN_TEST(test_save_system_rejects_empty_wifi_ssid);
+  RUN_TEST(test_boot_system_empty_wifi_ssid_kept_with_fault);
+  RUN_TEST(test_boot_system_short_wifi_password_kept_with_fault);
+  RUN_TEST(test_boot_system_valid_wifi_unchanged_without_faults);
+  RUN_TEST(test_save_system_accepts_open_network);
+  RUN_TEST(test_save_system_accepts_64_char_hex_psk);
   RUN_TEST(test_save_system_rejects_missing_mqtt_broker);
   RUN_TEST(test_save_system_rejects_empty_mqtt_broker);
   RUN_TEST(test_save_system_rejects_missing_mqtt_port);
@@ -1904,6 +1994,10 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_system_out_of_range_negative);
   RUN_TEST(test_reject_text_system_too_long);
   RUN_TEST(test_reject_text_system_unknown_value);
+  RUN_TEST(test_reject_text_system_wifi_password_one_char);
+  RUN_TEST(test_reject_text_system_wifi_password_seven_chars);
+  RUN_TEST(test_reject_text_system_wifi_password_too_long);
+  RUN_TEST(test_reject_text_system_wifi_reconnect_below_1000);
   RUN_TEST(test_reject_text_system_not_an_object);
   RUN_TEST(test_reject_text_system_bad_json);
   RUN_TEST(test_reject_text_system_root_not_object);

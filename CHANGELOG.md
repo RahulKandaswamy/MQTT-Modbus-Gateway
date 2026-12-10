@@ -74,6 +74,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   sent, reply lost, Modbus library stuck): a value older than its maximum age (3 scan
   intervals, at least 10 s, longer on a busy bus) is marked invalid and no longer published;
   a read refused by the dispatcher (other than a full queue) invalidates its tag at once (ISS-043, ADR 0014).
+- The Wi-Fi station can no longer get stuck: a `WiFi.begin()` that fails at once is retried
+  (or, with auto-reconnect off, stopped with a clear log line); a connection that never
+  completes is given up after 30 s; an IP gained while waiting to retry now starts MQTT; a lost
+  Wi-Fi event is caught by a once-per-second link check (ISS-044, ISS-041, ADR 0017).
+- `wifiStatus` in `/api/system` is true only when the station has an IP (it could stay true
+  after a disconnect).
 - A slave that misses some replies (noisy line, busy slave) no longer makes its values flicker
   between valid and missing: a temporary failure (timeout, broken frame, busy reply, full queue)
   keeps the last good value until a reply comes or its maximum age runs out; refusals and bad
@@ -97,6 +103,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   to set up the login with an empty credential (ISS-030).
 
 ### Added
+- `/api/system` `wifiStationDisabled`; the dashboard shows "Station off (no SSID set)" (ISS-044).
 - `GET /api/system` reports why the previous run ended and the boot history (`health`:
   reset reason, boot/crash/brownout counters, crash streak, last crash with the task name,
   safe mode), the watchdog status (`watchdog`) and `logDropped`; `boot.safeMode` and
@@ -119,6 +126,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   against real data without flashing.
 
 ### Changed
+- Wi-Fi: an empty `wifi.ssid` in `system_config.json` now leaves the station off (hotspot and
+  portal only) with a config fault, instead of trying to connect. A `wifi.password` of 1-7
+  characters is a boot fault and is rejected on save (WPA2: empty or 8-64); `reconnectTimeoutMs`
+  must be at least 1000 (upgrade note: a stored value below 1000 now loads as the default
+  20000 with a fault; set it to 1000 or more). The default Wi-Fi password is empty (open
+  network) instead of `1234`.
+  The portal accepts an empty Wi-Fi password and no longer trims the SSID or password.
+- With `wifi.autoReconnect` off the station no longer pretends to be online after the link is
+  lost: it stops (no reconnect, as configured). An associated station that loses its IP waits
+  for DHCP; with auto-reconnect on it retries after 30 s without an IP (ISS-044, ADR 0017).
 - `MODBUS_NETWORK_DOWN` is posted only when all Modbus slaves are down (it used to flip with every
   failed request), and Modbus no longer posts `SYSTEM_FAULT` (ISS-010).
 - **FLOAT32 word order** (upgrade note): FLOAT32 tags are now read in their configured

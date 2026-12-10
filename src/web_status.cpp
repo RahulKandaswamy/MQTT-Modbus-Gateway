@@ -1,8 +1,32 @@
 #include "web_status.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "web_config_api.h"
+
+// ------------------------------------------------------------------ Wi-Fi
+
+void web_status_add_wifi(JsonObject root, const web_wifi_status_t* w) {
+  if (root.isNull() || w == NULL) return;
+
+  bool gotIp = w->state == WIFI_CONNECTION_STATE_GOT_IP;
+  bool associated = gotIp || w->state == WIFI_CONNECTION_STATE_CONNECTED;
+  root["wifiStatus"] = gotIp;
+  root["wifiStateCode"] = (int)w->state;
+  root["wifiStationDisabled"] = w->stationDisabled;
+  if (gotIp) {
+    char ip[16];  // "255.255.255.255" + NUL
+    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", (unsigned)w->ip[0], (unsigned)w->ip[1],
+             (unsigned)w->ip[2], (unsigned)w->ip[3]);
+    root["ipAddress"] = (const char*)ip;  // const char*: copied into the document
+  } else if (associated) {
+    root["ipAddress"] = "Acquiring IP...";
+  } else {
+    root["ipAddress"] = "0.0.0.0";
+  }
+  if (associated) root["rssi"] = w->rssi;
+}
 
 void web_copy_printable(char* dst, size_t dstSize, const char* src, size_t srcSize) {
   if (dst == NULL || dstSize == 0) return;

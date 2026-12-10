@@ -23,3 +23,4 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0014](0014-stale-values-and-library-liveness.md) | Values expire, a hung Modbus worker restarts, MQTT reconnects with the user's settings | Accepted ("not sent" rule amended by 0016) |
 | [0015](0015-modbus-health-per-slave.md) | Modbus health per slave, one read in flight per tag | Accepted |
 | [0016](0016-hold-last-value-on-temporary-failures.md) | A temporary read failure keeps the last good value | Accepted |
+| [0017](0017-wifi-station-state-machine.md) | Wi-Fi station as a tested state machine | Accepted |

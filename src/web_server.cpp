@@ -42,15 +42,18 @@
 // differs from Content-Length (a NUL byte in it).
 #define WEB_CONFIG_MSG_BODY_INCOMPLETE "system_config.json: request body incomplete or contains NUL"
 
-// /api/system: budget for the fields built here (15 keys: numbers at their
-// widest, a float, "Acquiring IP...", fwVersion), the braces and the comma
-// before the web_status members: about 375 bytes with a 9-char fwVersion, so
-// a version string up to about 140 chars still fits. Plus the worst cases of
-// the web_status members ("config"/"boot", and "health"/"watchdog"/
-// "logDropped", both checked by test_web_status).
-#define SYSTEM_JSON_BASE_MAX_LEN 512
-#define SYSTEM_JSON_MAX_LEN \
-  (SYSTEM_JSON_BASE_MAX_LEN + WEB_STATUS_JSON_MAX_LEN + WEB_STATUS_HEALTH_JSON_MAX_LEN)
+// /api/system: budget for the fields built here (10 keys: numbers at their
+// widest, a float, fwVersion), the braces and the comma before the
+// web_status members: about 245 bytes with a 9-char fwVersion, so a version
+// string up to about 140 chars still fits. Plus the worst cases of the
+// web_status members (the Wi-Fi members, "config"/"boot", and
+// "health"/"watchdog"/"logDropped", all checked by test_web_status).
+// The Wi-Fi members were counted here before ISS-044 (512 then): the total
+// is unchanged.
+#define SYSTEM_JSON_BASE_MAX_LEN 384
+#define SYSTEM_JSON_MAX_LEN                                                    \
+  (SYSTEM_JSON_BASE_MAX_LEN + WEB_STATUS_WIFI_JSON_MAX_LEN + WEB_STATUS_JSON_MAX_LEN + \
+   WEB_STATUS_HEALTH_JSON_MAX_LEN)
 
 // Response buffers and the save result below are static (not on the httpd
 // task stack) and shared by the handlers. That is only safe because httpd
@@ -586,6 +589,7 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     (void)body;
     (void)len;
     JsonDocument doc;
+    JsonObject root = doc.to<JsonObject>();
     // ── System Overview ──
     doc["uptime"] = esp_timer_get_time() / 1000000;
     doc["freeHeap"] = ESP.getFreeHeap();
@@ -595,26 +599,28 @@ sys_status_t web_server_init(const portal_config_t* cfg) {
     // ── Flash Storage ──
     doc["flashTotal"] = LittleFS.totalBytes();
     doc["flashUsed"] = LittleFS.usedBytes();
-    // ── Wi-Fi ──
-    connection_state_t wifiState = wifi_get_connection_state();
-    doc["wifiStatus"] = wifi_is_connected();
-    doc["wifiStateCode"] = (int)wifiState;
-    if (wifiState == WIFI_CONNECTION_STATE_GOT_IP) {
-      doc["ipAddress"] = WiFi.localIP().toString();
-      doc["rssi"] = WiFi.RSSI();
-    } else if (wifiState == WIFI_CONNECTION_STATE_CONNECTED) {
-      doc["ipAddress"] = "Acquiring IP...";
-      doc["rssi"] = WiFi.RSSI();
-    } else {
-      doc["ipAddress"] = "0.0.0.0";
+    // ── Wi-Fi (ISS-044): connected = the state machine's GOT_IP, not
+    // WiFi.isConnected() (stays true after an AUTH_EXPIRE disconnect in
+    // Arduino-ESP32 2.0.17). IP and RSSI are read only in the states that show
+    // them (web_status_add_wifi). ──
+    web_wifi_status_t wifi = {};
+    wifi.state = wifi_get_connection_state();
+    wifi.stationDisabled = wifi_station_disabled();
+    if (wifi.state == WIFI_CONNECTION_STATE_GOT_IP) {
+      IPAddress ip = WiFi.localIP();
+      for (int i = 0; i < 4; i++) wifi.ip[i] = ip[i];
     }
+    if (wifi.state == WIFI_CONNECTION_STATE_GOT_IP ||
+        wifi.state == WIFI_CONNECTION_STATE_CONNECTED) {
+      wifi.rssi = WiFi.RSSI();
+    }
+    web_status_add_wifi(root, &wifi);
     // ── MQTT ──
     doc["mqttStatus"] = (mqtt_get_connection_state() == MQTT_CONN_CONNECTED);
     // ── Fieldbus ──
     doc["activeTags"] = tag_count();
     doc["publisherStatus"] = (publisher_get_state() == PUBLISHER_STATE_RUNNING);
     // ── Config load and boot faults (ISS-001) ──
-    JsonObject root = doc.as<JsonObject>();
     web_status_add_config(root, config_get_status());
     bool bootComplete = system_boot_is_complete();  // read before the status
     web_status_add_boot(root, system_get_boot_status(), bootComplete);

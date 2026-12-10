@@ -3,15 +3,19 @@
 
 /**
  * @file web_status.h
- * @brief Host-testable JSON building for GET /api/system (fault, health and
- *        watchdog objects) and the decision of POST /api/system/normal-boot.
+ * @brief Host-testable JSON building for GET /api/system (Wi-Fi members,
+ *        fault, health and watchdog objects) and the decision of
+ *        POST /api/system/normal-boot.
  *
  * No Arduino / PsychicHttp / LittleFS / ESP-IDF dependencies. web_server.cpp
- * reads the status (config_get_status(), system_get_boot_status(),
+ * reads the status (wifi_get_connection_state(), wifi_station_disabled(),
+ * WiFi.localIP() / WiFi.RSSI(), config_get_status(), system_get_boot_status(),
  * system_boot_is_complete(), system_health_get(), system_monitor_get_status(),
  * logger_dropped_count(), the uptime) and passes plain copies in.
  *
  * Shape (fixed: the portal and other clients rely on it; additions only):
+ *   "wifiStatus", "wifiStateCode", "wifiStationDisabled", "ipAddress",
+ *   "rssi"   (top-level members; see web_status_add_wifi)
  *   "config": { "ok", "fsMounted", "fsFormatted", "system": "file"|"defaults",
  *               "tags": "file"|"defaults", "systemFromBackup",
  *               "tagsFromBackup", "tagsLoaded", "tagsSkipped",
@@ -60,6 +64,13 @@
 #include "system_err.h"
 #include "system_health.h"
 #include "system_monitor.h"
+#include "wifi_fsm.h"
+
+/* Upper bound of the serialized Wi-Fi members (web_status_add_wifi) together,
+ * including one comma that joins them to the other members (not the enclosing
+ * braces): any state code at its widest (int), the longest ipAddress text,
+ * rssi -128. Measured worst case is 109 bytes; checked by test_web_status. */
+#define WEB_STATUS_WIFI_JSON_MAX_LEN 128
 
 /* Upper bound of the serialized "config" and "boot" members together
  * (keys, values, the comma between them; not the enclosing braces):
@@ -88,6 +99,27 @@ const char* web_status_error_name(sys_status_t status);
  * outside printable ASCII (0x20..0x7E) with '?'. dst is always
  * NUL-terminated. No-op if dst is NULL or dstSize is 0; src NULL gives "". */
 void web_copy_printable(char* dst, size_t dstSize, const char* src, size_t srcSize);
+
+/* Wi-Fi station status, read by web_server.cpp (ISS-044). */
+typedef struct {
+  connection_state_t state;  /* wifi_get_connection_state() */
+  bool stationDisabled;      /* wifi_station_disabled(): empty SSID, hotspot only */
+  uint8_t ip[4];             /* WiFi.localIP() octets, first octet in ip[0]; read
+                                in GOT_IP only (else ignored) */
+  int8_t rssi;               /* WiFi.RSSI(); read in GOT_IP and CONNECTED only */
+} web_wifi_status_t;
+
+/* Adds the top-level Wi-Fi members of /api/system from *w:
+ *   "wifiStatus":          true only in GOT_IP (the state machine, not
+ *                          WiFi.isConnected(), which stays true after an
+ *                          AUTH_EXPIRE disconnect in Arduino-ESP32 2.0.17)
+ *   "wifiStateCode":       (int)state, 150..154 (wifi_fsm.h)
+ *   "wifiStationDisabled": stationDisabled
+ *   "ipAddress":           GOT_IP: "a.b.c.d" from ip; CONNECTED:
+ *                          "Acquiring IP..."; any other state: "0.0.0.0"
+ *   "rssi":                only in GOT_IP and CONNECTED
+ * No-op if root is null or w is NULL. */
+void web_status_add_wifi(JsonObject root, const web_wifi_status_t* w);
 
 /* Adds root["config"] built from *cs. cs is written once by config_init()
  * before the web server starts, so it is read without synchronisation.
