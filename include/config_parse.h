@@ -142,7 +142,7 @@ typedef struct {
   char ssid[CONFIG_WIFI_SSID_LEN];
   char password[CONFIG_WIFI_PASS_LEN];
   bool autoReconnect;
-  uint32_t reconnectTimeoutMs;  /* > 0 */
+  uint32_t reconnectTimeoutMs;  /* >= 1000 */
 } config_sys_wifi_t;
 
 typedef struct {
@@ -195,6 +195,14 @@ void config_system_defaults(config_system_t* out);
  * "system: portal.password empty, defaults used" /
  * "system: portal credentials empty, defaults used" (both). The result never
  * holds an empty portal username or password.
+ * Wi-Fi (ISS-044):
+ *  - "wifi.ssid": "" is kept (the station stays off, hotspot only) with the
+ *    fault "system: wifi.ssid empty: Wi-Fi station off, hotspot only". A
+ *    missing ssid key keeps the default without a fault.
+ *  - a wifi.password of 1..7 characters (WPA2 needs 8..63, 64 = hex PSK) is
+ *    kept with the fault "system: wifi.password must be empty (open) or 8-64
+ *    characters". "" (open network) is valid and is the default.
+ *  - wifi.reconnectTimeoutMs must be >= 1000 (else default + out of range).
  * Returns SYS_OK, or SYS_ERR_INVALID_PARAM (out/status NULL). */
 sys_status_t config_parse_system(const char* text, size_t len,
                                  config_system_t* out, config_status_t* status);
@@ -206,7 +214,9 @@ sys_status_t config_parse_system(const char* text, size_t len,
  * is absent from a present section, and "system: <path> empty" for an empty
  * wifi.ssid, mqtt.broker, portal.username or portal.password (empty portal
  * credentials are reset in *out as in config_parse_system, without a second
- * fault).
+ * fault; an empty wifi.ssid gets only "system: wifi.ssid empty", not the
+ * boot-time station-off fault). The wifi.password length fault of
+ * config_parse_system applies here too and rejects the save.
  * Running out of memory sets status->noMemory (also in config_parse_system
  * and config_parse_tags). Used to validate content before it is SAVED
  * (a save must be complete); boot-time loading stays tolerant and uses

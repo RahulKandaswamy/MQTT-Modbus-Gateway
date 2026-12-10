@@ -50,7 +50,7 @@ static bool fault_contains(const char* needle) {
 // Every built-in default, pinned literally (a changed default must fail here).
 static void assert_system_defaults(void) {
   TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
-  TEST_ASSERT_EQUAL_STRING("1234", sys.wifi.password);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.password);  // open network (ISS-044)
   TEST_ASSERT_TRUE(sys.wifi.autoReconnect);
   TEST_ASSERT_EQUAL_UINT32(20000, sys.wifi.reconnectTimeoutMs);
 
@@ -243,7 +243,7 @@ void test_system_shipped_file_parses_without_faults(void) {
 // ------------------------------------------------------------ system: content
 
 static const char* FULL_SYSTEM =
-    "{\"wifi\":{\"ssid\":\"plant\",\"password\":\"wpass\",\"autoReconnect\":false,"
+    "{\"wifi\":{\"ssid\":\"plant\",\"password\":\"wpass-123\",\"autoReconnect\":false,"
     "\"reconnectTimeoutMs\":5000},"
     "\"mqtt\":{\"broker\":\"10.0.0.2\",\"port\":8883,\"username\":\"u\",\"password\":\"p\","
     "\"clientId\":\"gw1\",\"secure\":true,\"cleanSession\":true,\"autoReconnect\":false,"
@@ -259,7 +259,7 @@ void test_system_valid_full_file(void) {
   TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
   TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
   TEST_ASSERT_EQUAL_STRING("plant", sys.wifi.ssid);
-  TEST_ASSERT_EQUAL_STRING("wpass", sys.wifi.password);
+  TEST_ASSERT_EQUAL_STRING("wpass-123", sys.wifi.password);
   TEST_ASSERT_FALSE(sys.wifi.autoReconnect);
   TEST_ASSERT_EQUAL_UINT32(5000, sys.wifi.reconnectTimeoutMs);
   TEST_ASSERT_EQUAL_STRING("10.0.0.2", sys.mqtt.broker);
@@ -518,7 +518,7 @@ void test_system_string_too_long_defaults_and_hides_value(void) {
            "TOPSECRETTOPSECRETTOPSECRETTOPSECRETTOPSECRETTOPSECRETTOPSECRETXX");
   parse_sys(json);
   TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
-  TEST_ASSERT_EQUAL_STRING("1234", sys.wifi.password);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.password);
   TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
   TEST_ASSERT_TRUE(fault_contains("wifi.password too long"));
   TEST_ASSERT_FALSE(fault_contains("TOPSECRET"));
@@ -528,6 +528,217 @@ void test_system_ssid_max_length_accepted(void) {
   parse_sys("{\"wifi\":{\"ssid\":\"SSIDSSIDSSIDSSIDSSIDSSIDSSIDSSID\"}}");
   TEST_ASSERT_EQUAL_STRING("SSIDSSIDSSIDSSIDSSIDSSIDSSIDSSID", sys.wifi.ssid);
   TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+// ------------------------------------------------- system: Wi-Fi (ISS-044)
+// An explicit empty SSID leaves the station off (hotspot only): kept as ""
+// and reported. A WPA2 password needs 8..63 characters (64 = hex PSK); 1..7
+// make WiFi.begin() fail at every retry: kept and reported on boot, rejected
+// on save. "" = open network.
+
+static const char kSsidOffFault[] = "system: wifi.ssid empty: Wi-Fi station off, hotspot only";
+static const char kWifiPassFault[] =
+    "system: wifi.password must be empty (open) or 8-64 characters";
+
+static sys_status_t parse_wifi(const char* wifiObject) {
+  static char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"wifi\":%s,\"mqtt\":{\"broker\":\"b\"},\"portal\":{\"username\":\"op\","
+           "\"password\":\"pw\"}}",
+           wifiObject);
+  return parse_sys(buf);
+}
+
+// A complete file as a save needs it, with the given wifi object.
+static sys_status_t parse_wifi_for_save(const char* wifiObject) {
+  static char buf[320];
+  snprintf(buf, sizeof(buf),
+           "{\"wifi\":%s,\"mqtt\":{\"broker\":\"b\",\"port\":1883},\"modbus\":{},"
+           "\"acquisition\":{},\"publisher\":{},"
+           "\"portal\":{\"username\":\"op\",\"password\":\"pw\"}}",
+           wifiObject);
+  return config_parse_system_for_save(buf, strlen(buf), &sys, &st);
+}
+
+static void assert_one_fault(const char* exact) {
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT8(1, st.faultCount);
+  TEST_ASSERT_EQUAL_STRING(exact, st.faults[0]);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+}
+
+static void assert_no_fault(void) {
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.faultTotal, st.faultCount ? st.faults[0] : "");
+  TEST_ASSERT_FALSE(config_has_faults(&st));
+}
+
+void test_system_wifi_fault_texts_fit_unchanged(void) {
+  // Longer than CONFIG_FAULT_MSG_LEN - 1 would be cut in the status.
+  TEST_ASSERT_TRUE(strlen(kSsidOffFault) < CONFIG_FAULT_MSG_LEN);
+  TEST_ASSERT_TRUE(strlen(kWifiPassFault) < CONFIG_FAULT_MSG_LEN);
+}
+
+void test_system_wifi_empty_ssid_kept_with_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_wifi("{\"ssid\":\"\",\"password\":\"wifi-pass\"}"));
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_FILE, st.systemSource);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.ssid);  // not the default "abcd": station off
+  TEST_ASSERT_EQUAL_STRING("wifi-pass", sys.wifi.password);
+  TEST_ASSERT_EQUAL_STRING("b", sys.mqtt.broker);  // rest of the file still used
+  assert_one_fault(kSsidOffFault);
+}
+
+void test_system_wifi_empty_ssid_fault_reaches_hook(void) {
+  config_set_fault_hook(count_hook);
+  parse_wifi("{\"ssid\":\"\"}");
+  TEST_ASSERT_EQUAL(1, hookCalls);
+  TEST_ASSERT_EQUAL_STRING(kSsidOffFault, lastHookMsg);
+}
+
+// Today's behaviour kept: a missing key is the default SSID, no fault.
+void test_system_wifi_missing_ssid_keeps_default_without_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_wifi("{\"password\":\"wifi-pass\"}"));
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
+  assert_no_fault();
+}
+
+void test_system_wifi_space_ssid_is_not_empty(void) {
+  parse_wifi("{\"ssid\":\" \"}");
+  TEST_ASSERT_EQUAL_STRING(" ", sys.wifi.ssid);
+  assert_no_fault();
+}
+
+// Wrong type / too long: the field default as before, no station-off fault.
+void test_system_wifi_ssid_wrong_type_no_station_off_fault(void) {
+  parse_wifi("{\"ssid\":7}");
+  TEST_ASSERT_EQUAL_STRING("abcd", sys.wifi.ssid);
+  assert_one_fault("system: wifi.ssid wrong type, default used");
+}
+
+void test_system_wifi_open_network_empty_password_valid(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"password\":\"\"}");
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.password);
+  assert_no_fault();
+}
+
+void test_system_wifi_password_one_char_kept_with_fault(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"password\":\"x\"}");
+  TEST_ASSERT_EQUAL_STRING("x", sys.wifi.password);
+  TEST_ASSERT_EQUAL_STRING("plant", sys.wifi.ssid);
+  assert_one_fault(kWifiPassFault);
+}
+
+void test_system_wifi_password_seven_chars_kept_with_fault(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"password\":\"1234567\"}");
+  TEST_ASSERT_EQUAL_STRING("1234567", sys.wifi.password);
+  assert_one_fault(kWifiPassFault);
+  TEST_ASSERT_FALSE(fault_contains("1234567"));  // never the value
+}
+
+void test_system_wifi_password_eight_chars_valid(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"password\":\"12345678\"}");
+  TEST_ASSERT_EQUAL_STRING("12345678", sys.wifi.password);
+  assert_no_fault();
+}
+
+void test_system_wifi_password_63_and_64_chars_valid(void) {
+  char wifi[160];
+  char pass[65];
+  memset(pass, 'a', 63);
+  pass[63] = '\0';
+  snprintf(wifi, sizeof(wifi), "{\"ssid\":\"plant\",\"password\":\"%s\"}", pass);
+  parse_wifi(wifi);
+  TEST_ASSERT_EQUAL_STRING(pass, sys.wifi.password);
+  assert_no_fault();
+
+  setUp();
+  memset(pass, 'f', 64);  // hex PSK
+  pass[64] = '\0';
+  snprintf(wifi, sizeof(wifi), "{\"ssid\":\"plant\",\"password\":\"%s\"}", pass);
+  parse_wifi(wifi);
+  TEST_ASSERT_EQUAL_STRING(pass, sys.wifi.password);
+  assert_no_fault();
+}
+
+// 65: does not fit, "too long" + default as before; no length fault on top.
+void test_system_wifi_password_65_chars_too_long_only(void) {
+  char wifi[160];
+  char pass[66];
+  memset(pass, 'a', 65);
+  pass[65] = '\0';
+  snprintf(wifi, sizeof(wifi), "{\"ssid\":\"plant\",\"password\":\"%s\"}", pass);
+  parse_wifi(wifi);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.password);
+  assert_one_fault("system: wifi.password too long, default used");
+}
+
+// A missing key gives the default "" (open network), which is valid.
+void test_system_wifi_missing_password_keeps_default_without_fault(void) {
+  parse_wifi("{\"ssid\":\"plant\"}");
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.password);
+  assert_no_fault();
+}
+
+// The built-in defaults pass the new Wi-Fi checks on boot and on save (a
+// device running on defaults can be saved from the portal unchanged).
+void test_system_wifi_defaults_pass_checks(void) {
+  config_system_t def;
+  config_system_defaults(&def);
+  TEST_ASSERT_EQUAL_STRING("", def.wifi.password);
+  TEST_ASSERT_TRUE(def.wifi.reconnectTimeoutMs >= 1000);
+  TEST_ASSERT_TRUE(def.wifi.ssid[0] != '\0');
+}
+
+void test_system_wifi_password_counts_bytes(void) {
+  // 4 characters, 8 bytes of UTF-8: the driver counts bytes.
+  parse_wifi("{\"ssid\":\"plant\",\"password\":\"\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\"}");
+  assert_no_fault();
+}
+
+void test_system_wifi_empty_ssid_and_short_password_two_faults(void) {
+  parse_wifi("{\"ssid\":\"\",\"password\":\"short\"}");
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("short", sys.wifi.password);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING(kSsidOffFault, st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING(kWifiPassFault, st.faults[1]);
+}
+
+void test_system_wifi_reconnect_below_1000_defaults(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"reconnectTimeoutMs\":999}");
+  TEST_ASSERT_EQUAL_UINT32(20000, sys.wifi.reconnectTimeoutMs);
+  assert_one_fault("system: wifi.reconnectTimeoutMs out of range, default used");
+}
+
+void test_system_wifi_reconnect_1000_accepted(void) {
+  parse_wifi("{\"ssid\":\"plant\",\"reconnectTimeoutMs\":1000}");
+  TEST_ASSERT_EQUAL_UINT32(1000, sys.wifi.reconnectTimeoutMs);
+  assert_no_fault();
+}
+
+// Save path: the required-field check rejects "" with its own fault; the
+// boot-only station-off fault is not added.
+void test_system_for_save_empty_ssid_one_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_wifi_for_save("{\"ssid\":\"\",\"password\":\"wifi-pass\"}"));
+  assert_one_fault("system: wifi.ssid empty");
+}
+
+void test_system_for_save_short_password_rejected(void) {
+  parse_wifi_for_save("{\"ssid\":\"plant\",\"password\":\"1234567\"}");
+  assert_one_fault(kWifiPassFault);
+}
+
+void test_system_for_save_open_network_and_valid_password_accepted(void) {
+  parse_wifi_for_save("{\"ssid\":\"plant\",\"password\":\"\"}");
+  assert_no_fault();
+  setUp();
+  parse_wifi_for_save("{\"ssid\":\"plant\",\"password\":\"12345678\"}");
+  assert_no_fault();
+  TEST_ASSERT_EQUAL_STRING("12345678", sys.wifi.password);
+}
+
+void test_system_for_save_reconnect_below_1000_rejected(void) {
+  parse_wifi_for_save("{\"ssid\":\"plant\",\"reconnectTimeoutMs\":999}");
+  assert_one_fault("system: wifi.reconnectTimeoutMs out of range, default used");
 }
 
 void test_system_null_args_rejected(void) {
@@ -1210,6 +1421,28 @@ int main(int, char**) {
   RUN_TEST(test_system_section_not_object);
   RUN_TEST(test_system_string_too_long_defaults_and_hides_value);
   RUN_TEST(test_system_ssid_max_length_accepted);
+  RUN_TEST(test_system_wifi_fault_texts_fit_unchanged);
+  RUN_TEST(test_system_wifi_empty_ssid_kept_with_fault);
+  RUN_TEST(test_system_wifi_empty_ssid_fault_reaches_hook);
+  RUN_TEST(test_system_wifi_missing_ssid_keeps_default_without_fault);
+  RUN_TEST(test_system_wifi_space_ssid_is_not_empty);
+  RUN_TEST(test_system_wifi_ssid_wrong_type_no_station_off_fault);
+  RUN_TEST(test_system_wifi_open_network_empty_password_valid);
+  RUN_TEST(test_system_wifi_password_one_char_kept_with_fault);
+  RUN_TEST(test_system_wifi_password_seven_chars_kept_with_fault);
+  RUN_TEST(test_system_wifi_password_eight_chars_valid);
+  RUN_TEST(test_system_wifi_password_63_and_64_chars_valid);
+  RUN_TEST(test_system_wifi_password_65_chars_too_long_only);
+  RUN_TEST(test_system_wifi_missing_password_keeps_default_without_fault);
+  RUN_TEST(test_system_wifi_defaults_pass_checks);
+  RUN_TEST(test_system_wifi_password_counts_bytes);
+  RUN_TEST(test_system_wifi_empty_ssid_and_short_password_two_faults);
+  RUN_TEST(test_system_wifi_reconnect_below_1000_defaults);
+  RUN_TEST(test_system_wifi_reconnect_1000_accepted);
+  RUN_TEST(test_system_for_save_empty_ssid_one_fault);
+  RUN_TEST(test_system_for_save_short_password_rejected);
+  RUN_TEST(test_system_for_save_open_network_and_valid_password_accepted);
+  RUN_TEST(test_system_for_save_reconnect_below_1000_rejected);
   RUN_TEST(test_system_null_args_rejected);
   RUN_TEST(test_tags_null_gives_zero_tags);
   RUN_TEST(test_tags_empty_gives_zero_tags);

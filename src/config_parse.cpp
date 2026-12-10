@@ -232,7 +232,10 @@ void config_system_defaults(config_system_t* out) {
   memset(out, 0, sizeof(*out));
 
   copy_str(out->wifi.ssid, sizeof(out->wifi.ssid), "abcd");
-  copy_str(out->wifi.password, sizeof(out->wifi.password), "1234");
+  // "" = open network (ISS-044). The old placeholder "1234" could never work
+  // (WPA2 needs 8..63 characters) and would fail a strict save of the
+  // running defaults (GET /api/config -> POST /api/config).
+  copy_str(out->wifi.password, sizeof(out->wifi.password), "");
   out->wifi.autoReconnect = true;
   out->wifi.reconnectTimeoutMs = 20000;
 
@@ -342,21 +345,62 @@ static void read_u8(JsonObjectConst obj, const char* key, const char* path,
   if (read_uint(obj, key, path, minV, maxV, &x, st)) *dst = (uint8_t)x;
 }
 
-static void read_str(JsonObjectConst obj, const char* key, const char* path,
+// Returns true if *dst now holds the file's value ("" included); false if the
+// key is missing or invalid (*dst keeps the default).
+static bool read_str(JsonObjectConst obj, const char* key, const char* path,
                      char* dst, size_t cap, config_status_t* st) {
   JsonVariantConst v = obj[key];
-  if (v.isNull()) return;
+  if (v.isNull()) return false;
   if (!v.is<const char*>()) {
     config_status_add_fault(st, "system: %s wrong type, default used", path);
-    return;
+    return false;
   }
   const char* s = v.as<const char*>();
   if (s == NULL || strlen(s) >= cap) {
     config_status_add_fault(st, "system: %s too long, default used", path);
-    return;
+    return false;
   }
   copy_str(dst, cap, s);
+  return true;
 }
+
+// ISS-044: an explicit "wifi.ssid": "" is kept (the Wi-Fi service then leaves
+// the station off; hotspot and portal stay up) and reported, so the portal
+// shows why the gateway never joins a network. A MISSING ssid key keeps the
+// default "abcd" without a fault, as before (ISS-003 tracks missing fields).
+// reportFault false on the save path: kSaveRequired already rejects "" there
+// with "system: wifi.ssid empty". This fault is boot-only, so it never reaches
+// a save rejection and needs no outcome suffix (config_store strip_outcome).
+static void check_wifi_ssid(const config_system_t* out, bool readFromFile, bool reportFault,
+                            config_status_t* st) {
+  if (!readFromFile || !reportFault || out->wifi.ssid[0] != '\0') return;
+  config_status_add_fault(st, "system: wifi.ssid empty: Wi-Fi station off, hotspot only");
+}
+
+// WPA2: a passphrase has 8..63 characters, 64 is a hex PSK; WiFi.begin()
+// fails at every retry with 1..7 (Arduino-ESP32 2.0.17). "" = open network.
+// Lengths above 64 do not fit the buffer and are already "too long" in
+// read_str. Counted in bytes, as the driver does.
+static const size_t kWifiMinPasswordLen = 8;
+
+// ISS-044: a password of 1..7 characters is kept (the default "" would turn a
+// WPA2 network into a failing open-network attempt; neither connects) and
+// reported; on the save path the same fault rejects the save. The text states
+// no outcome, so it reads correctly in both places. The default "" passes.
+static void check_wifi_password(const config_system_t* out, config_status_t* st) {
+  size_t n = strlen(out->wifi.password);
+  if (n == 0 || n >= kWifiMinPasswordLen) return;
+  config_status_add_fault(st, "system: wifi.password must be empty (open) or 8-64 characters");
+}
+
+// Shortest Wi-Fi retry delay (wifi.reconnectTimeoutMs). The Wi-Fi task checks
+// the retry deadline right after each event and after every 1 s receive, so
+// a few milliseconds mean a new WiFi.begin() almost at once after every
+// failure (an immediate begin failure can loop with only the log lines in
+// between), hammering the access point and the log. Below 1 s gains nothing
+// over the task's 1 s deadline resolution. Smaller values get the default
+// with "out of range" (boot) or reject the save.
+static const uint32_t kWifiMinReconnectMs = 1000;
 
 static void read_serial(JsonObjectConst obj, const char* key, const char* path,
                         config_serial_mode_t* dst, config_status_t* st) {
@@ -467,12 +511,15 @@ static sys_status_t parse_system_doc(JsonDocument& doc, const char* text, size_t
   }
 
   JsonObjectConst wifi = section(root, "wifi", st);
-  read_str(wifi, "ssid", "wifi.ssid", out->wifi.ssid, sizeof(out->wifi.ssid), st);
-  read_str(wifi, "password", "wifi.password", out->wifi.password,
-           sizeof(out->wifi.password), st);
+  bool ssidRead =
+      read_str(wifi, "ssid", "wifi.ssid", out->wifi.ssid, sizeof(out->wifi.ssid), st);
+  check_wifi_ssid(out, ssidRead, !requireSections, st);
+  read_str(wifi, "password", "wifi.password", out->wifi.password, sizeof(out->wifi.password),
+           st);
+  check_wifi_password(out, st);
   read_bool(wifi, "autoReconnect", "wifi.autoReconnect", &out->wifi.autoReconnect, st);
-  read_u32(wifi, "reconnectTimeoutMs", "wifi.reconnectTimeoutMs", 1, UINT32_MAX,
-           &out->wifi.reconnectTimeoutMs, st);
+  read_u32(wifi, "reconnectTimeoutMs", "wifi.reconnectTimeoutMs", kWifiMinReconnectMs,
+           UINT32_MAX, &out->wifi.reconnectTimeoutMs, st);
 
   JsonObjectConst mqtt = section(root, "mqtt", st);
   read_str(mqtt, "broker", "mqtt.broker", out->mqtt.broker, sizeof(out->mqtt.broker), st);

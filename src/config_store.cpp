@@ -111,7 +111,10 @@ static config_read_t load_candidate(const config_fs_ops_t* ops, const file_desc_
 // Outcome suffixes the parser appends; they describe what the LOADER did
 // with the file, so they are replaced when the outcome differs.
 // Must cover every ending config_parse.cpp produces (test_reject_text_* in
-// test_config_store pin the resulting rejection texts).
+// test_config_store pin the resulting rejection texts). Exceptions: faults
+// that state no outcome (the value is kept, e.g. the wifi.password length
+// fault) read correctly as rejections, and boot-only faults (the wifi.ssid
+// station-off fault) never reach a save rejection.
 static const char* const kOutcomeSuffixes[] = {", defaults used", ", default used", ", 0 tags",
                                                ", rest skipped", ", skipped"};
 
