@@ -129,7 +129,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - Wi-Fi: an empty `wifi.ssid` in `system_config.json` now leaves the station off (hotspot and
   portal only) with a config fault, instead of trying to connect. A `wifi.password` of 1-7
   characters is a boot fault and is rejected on save (WPA2: empty or 8-64); `reconnectTimeoutMs`
-  must be at least 1000. The default Wi-Fi password is empty (open network) instead of `1234`.
+  must be at least 1000 (upgrade note: a stored value below 1000 now loads as the default
+  20000 with a fault; set it to 1000 or more). The default Wi-Fi password is empty (open
+  network) instead of `1234`.
   The portal accepts an empty Wi-Fi password and no longer trims the SSID or password.
 - With `wifi.autoReconnect` off the station no longer pretends to be online after the link is
   lost: it stops (no reconnect, as configured). An associated station that loses its IP waits

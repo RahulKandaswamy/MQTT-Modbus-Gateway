@@ -44,8 +44,11 @@ only its part; list the other parts in its report so they can be done in the sam
    adds required sections/fields), boot is TOLERANT. A new field needs both: a boot default
    and, if it has no safe default, a save-time "required" check. Every new fault text must
    end in one of the outcome suffixes `strip_outcome` removes, and needs an exact-text test.
+   Exceptions: a boot-only fault, and a fault that states no outcome because the value is kept
+   (e.g. "wifi.password must be empty (open) or 8-64 characters"); never add a suffix to those.
 6. **Secrets**: password fields are write-only through the API (GET returns them masked or
-   empty; an empty value on POST means "unchanged").
+   empty; an empty value on POST means "unchanged"). Exception: `wifi.password` "" means an
+   open network (ISS-044), so for it "unchanged" must be a missing key or `null` (ISS-017).
 7. **Portal**: form field, client-side validation (`portal/src/utils/validation.js`),
    rebuild `portal/build/index.html` (`portal-change` skill). If the field is part of the
    system config, also extend `config_system_to_json()` (`src/config_json.cpp`), which

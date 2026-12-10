@@ -213,6 +213,11 @@ Done when: passwords are write-only through the API (masked on GET, empty on POS
 unchanged); first-boot credential change is enforced or credentials are per device (Q-007).
 Note (ADR 0008): saves currently reject an empty password and `GET /api/config` returns the
 running config incl. passwords; masking and "empty = unchanged" must change both together.
+Since ISS-044 an empty `wifi.password` means an open network, so "empty = unchanged" cannot be
+used for it: use "key absent or `null` = unchanged" (or an explicit flag) when passwords are
+masked. Also: on built-in defaults the station now tries to join an open network named "abcd"
+(the old default password "1234" could never connect); consider keeping the station off on
+defaults (Q-007).
 
 ### ISS-018 · web · medium · open
 Portal firmware upload calls `/api/update` (`portal/src/api/ota.js`), which the firmware does
@@ -404,6 +409,9 @@ Leftovers from ISS-006.
   publisher's worst gap plus its exit line (`src/publisher.cpp`).
 - Acquisition: the stop-bound comment overstates the margin (two 500 ms waits can add up);
   first scan waits a full interval after boot; `scanIntervalMs` < 500 ms is not honoured.
+- `wifi_is_connected()` (`src/wifi_service.cpp`) has no callers since ISS-044 but still returns
+  Arduino's `WiFi.isConnected()`, which can stay true after a disconnect: remove it or base it
+  on the station state machine.
 
 ### ISS-042 · system, config, web, network · high · open
 **Safe mode cannot stop a crash loop inside a recovery step.** Safe mode (ADR 0012) skips only
