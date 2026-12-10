@@ -19,6 +19,10 @@
 .field input.error, .field select.error { border-color: var(--border-error); background: var(--error-muted); }
 .field .error-msg { font-size: 11px; color: var(--error); display: none; }
 .field input.error ~ .error-msg, .field select.error ~ .error-msg { display: block; }
+/* Set by markInvalid (utils/validation.js): also shows the message of a
+   password field, whose input is inside .pw-wrap. */
+.field.error .error-msg { display: block; }
+.field .field-hint { font-size: 11px; color: var(--text-muted); }
 
 .pw-wrap { position: relative; display: flex; align-items: center; }
 .pw-wrap input { padding-right: 36px; }

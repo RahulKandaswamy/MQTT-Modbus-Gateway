@@ -10,17 +10,23 @@ export function textField({ id, label, placeholder = '', required = false }) {
   `;
 }
 
-export function numberField({ id, label, placeholder = '', required = false }) {
+// min / max / step: optional input limits (the page's validate() still checks
+// them; the browser does not block a save on them).
+export function numberField({ id, label, placeholder = '', required = false, min, max, step }) {
+  const limits = (min !== undefined ? ` min="${min}"` : '') +
+    (max !== undefined ? ` max="${max}"` : '') +
+    (step !== undefined ? ` step="${step}"` : '');
   return `
     <div class="field">
       <label for="${id}">${label}${required ? ' <span class="req">*</span>' : ''}</label>
-      <input type="number" id="${id}" placeholder="${placeholder}"${required ? ' data-required' : ''}>
+      <input type="number" id="${id}" placeholder="${placeholder}"${limits}${required ? ' data-required' : ''}>
       <div class="error-msg">${label} is required</div>
     </div>
   `;
 }
 
-export function passwordField({ id, label, placeholder = '', required = false }) {
+// hint: optional constant help text under the field.
+export function passwordField({ id, label, placeholder = '', required = false, hint = '' }) {
   return `
     <div class="field">
       <label for="${id}">${label}${required ? ' <span class="req">*</span>' : ''}</label>
@@ -28,6 +34,7 @@ export function passwordField({ id, label, placeholder = '', required = false })
         <input type="password" id="${id}" placeholder="${placeholder}"${required ? ' data-required' : ''}>
         <button type="button" class="pw-toggle" title="Toggle visibility">${icons.eyeOpen}</button>
       </div>
+      ${hint ? `<div class="field-hint">${hint}</div>` : ''}
       <div class="error-msg">${label} is required</div>
     </div>
   `;

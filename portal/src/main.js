@@ -7,7 +7,7 @@ import { renderTopbar, initTopbar } from './components/topbar.js';
 import { renderSidebar, initSidebar } from './components/sidebar.js';
 import { showToast } from './components/toast.js';
 import { registerPage, navigate, setConfigData } from './utils/router.js';
-import { validateRequired } from './utils/validation.js';
+import { validateRequired, validatePages, clearFieldError } from './utils/validation.js';
 import { icons } from './utils/icons.js';
 import { apiGet, apiPost, describeFailure } from './api/client.js';
 import { RELOAD_AFTER_REBOOT_MS } from './api/system.js';
@@ -62,13 +62,13 @@ function init() {
     else { input.type = 'password'; toggle.innerHTML = icons.eyeOpen; }
   });
 
-  // Delegated validation clear
-  document.addEventListener('input', (e) => {
-    if (e.target.hasAttribute('data-required')) e.target.classList.remove('error');
-  });
-  document.addEventListener('change', (e) => {
-    if (e.target.hasAttribute('data-required')) e.target.classList.remove('error');
-  });
+  // Delegated validation clear: editing a field clears its error (required
+  // or a page's own check).
+  const clearOnEdit = (e) => {
+    if (e.target instanceof Element && e.target.closest('.field')) clearFieldError(e.target);
+  };
+  document.addEventListener('input', clearOnEdit);
+  document.addEventListener('change', clearOnEdit);
 
   // Save
   document.getElementById('btn-save').addEventListener('click', handleSave);
@@ -91,14 +91,26 @@ async function loadConfig() {
   }
 }
 
+// Opens the page that holds a field the user has to fix, keeping the values
+// entered (navigate would otherwise refill the form from the loaded config).
+function showFieldPage(field) {
+  const panel = field && field.closest('.panel');
+  if (panel) navigate(panel.id.replace('panel-', ''), { keepValues: true });
+}
+
 async function handleSave() {
   const { valid, firstInvalidField } = validateRequired();
   if (!valid) {
-    if (firstInvalidField) {
-      const panel = firstInvalidField.closest('.panel');
-      if (panel) navigate(panel.id.replace('panel-', ''));
-    }
+    showFieldPage(firstInvalidField);
     showToast('Please complete all required fields', 'warning');
+    return;
+  }
+  // Each page's own checks (e.g. Wi-Fi password length). The device checks
+  // again; its 400 reply is shown below.
+  const bad = validatePages(allPages);
+  if (bad) {
+    showFieldPage(bad.field);
+    showToast(bad.message, 'warning');
     return;
   }
   const config = {};

@@ -276,22 +276,27 @@ async function fetchSystemInfo() {
     const wifiIpEl = document.getElementById('kpi-wifi-ip');
     const wifiRssiEl = document.getElementById('kpi-wifi-rssi');
 
-    if (info.wifiStateCode !== undefined) {
+    // Station states 150..154 (include/wifi_fsm.h). wifiStationDisabled
+    // (ISS-044): no SSID set, only the hotspot runs; checked first because
+    // the state is then IDLE, which would read as "Disconnected".
+    if (info.wifiStationDisabled === true) {
+      setStatus(wifiStatusEl, 'offline', 'Station off (no SSID set)');
+    } else if (info.wifiStateCode !== undefined) {
       const state = info.wifiStateCode;
       if (state === 154) {
-        wifiStatusEl.innerHTML = '<span class="status-dot online"></span>Connected';
+        setStatus(wifiStatusEl, 'online', 'Connected');
       } else if (state === 152) {
-        wifiStatusEl.innerHTML = '<span class="status-dot waiting"></span>Acquiring IP...';
+        setStatus(wifiStatusEl, 'waiting', 'Acquiring IP...');
       } else if (state === 151) {
-        wifiStatusEl.innerHTML = '<span class="status-dot waiting"></span>Connecting...';
+        setStatus(wifiStatusEl, 'waiting', 'Connecting...');
       } else if (state === 153) {
-        wifiStatusEl.innerHTML = '<span class="status-dot offline"></span>Retrying...';
+        setStatus(wifiStatusEl, 'offline', 'Retrying...');
       } else {
-        wifiStatusEl.innerHTML = '<span class="status-dot offline"></span>Disconnected';
+        setStatus(wifiStatusEl, 'offline', 'Disconnected');
       }
     }
 
-    wifiIpEl.textContent = info.ipAddress || '0.0.0.0';
+    wifiIpEl.textContent = info.ipAddress ? String(info.ipAddress) : '0.0.0.0';
 
     if (info.rssi !== undefined) {
       wifiRssiEl.textContent = `${info.rssi} dBm`;
