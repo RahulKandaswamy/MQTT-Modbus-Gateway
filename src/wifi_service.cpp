@@ -22,7 +22,8 @@
  * caller of wifi_fsm_step(), WiFi.begin() and WiFi.disconnect() and the only
  * poster of NETWORK_UP / NETWORK_DOWN. It feeds each queued event, then a
  * TICK (deadlines: the 30 s connect time limit and the retry time) after
- * every receive, so a deadline is acted on at most WIFI_RX_TIMEOUT_MS late.
+ * every receive, so a deadline is acted on at most WIFI_RX_TIMEOUT_MS late,
+ * then (GOT_IP / CONNECTED) a link check that catches lost events.
  * There is no FreeRTOS timer (the retry timer was replaced by the deadline).
  */
 
@@ -37,7 +38,8 @@
 
 /* Allowance for one driver call group (Arduino-ESP32 2.0.17): WiFi.begin() with
  * the status checks after it (and, rarely, an esp_wifi_connect(), see
- * wifi_call_begin), WiFi.disconnect() or WiFi.disconnect(true). A mode change
+ * wifi_call_begin), WiFi.disconnect() or WiFi.disconnect(true), or the link
+ * check's reads (wifi_read_link, in a step that calls nothing else). A mode change
  * (esp_wifi_set_mode AP <-> AP+STA; the soft-AP stays up), a few esp_wifi_*
  * requests served by the Wi-Fi driver task and one DHCP client start/stop
  * through the lwIP thread. None of them waits for the connection (no
@@ -53,8 +55,10 @@
  * connected" + event_post's own error line + our post WARN = 4. The others
  * write fewer: begin with a stale status = "Connecting" + stale WARN +
  * esp_wifi_connect WARN + "WiFi.begin failed" = 4 (no post); GOT_IP / a lost
- * link = 1 + 2 around the post; time limit = 1 + a disconnect WARN; STOP =
- * 2 around the post + a disconnect WARN. */
+ * link = 1 + 2 around the post; a lost event found by the link check = its
+ * WARN + 1 + 2 around the post = 4; time limit = 1 + a disconnect WARN;
+ * recovery = 1 + 2 around the post + a disconnect WARN = 4; STOP = 2 around
+ * the post + a disconnect WARN. */
 #define WIFI_STEP_LOG_LINES 4u
 
 /* Longest wifi_step(): at most one driver call group (no output carries BEGIN
@@ -67,8 +71,9 @@
 
 /* Longest legitimate gap between two beats of the wifi task. The loop calls
  * system_task_should_run(&gTask) (which beats) before and after every 1 s
- * receive and between the event step and the TICK step, so a gap is one
- * receive or one wifi_step(); the step is the longer one (3.3 s). */
+ * receive, between the event step and the TICK step and before the link
+ * check, so a gap is one receive or one wifi_step() (the link check counts as
+ * one); the step is the longer one (3.3 s). */
 #define WIFI_LONGEST_GAP_MS WIFI_STEP_GAP_MS
 
 static_assert(WIFI_LONGEST_GAP_MS >= WIFI_RX_TIMEOUT_MS,
@@ -77,26 +82,27 @@ static_assert(WIFI_LONGEST_GAP_MS >= WIFI_RX_TIMEOUT_MS,
 /* Scheduling allowance on a busy core 1 (as in acquisition.cpp). */
 #define WIFI_STOP_SCHED_MARGIN_MS 1000u
 
-/* Bound for wifi_stop(). After the stop request the task finishes what it is
- * in: the 1 s receive or one wifi_step() (3.3 s); every one of them is
+/* Bound for wifi_stop(): 9 s. After the stop request the task finishes what
+ * it is in: the 1 s receive or one wifi_step() (3.3 s); every one of them is
  * followed by a run flag check, so only one can follow the request; both are
  * counted anyway (simple, conservative). Then the cleanup step (3.3 s) and the
  * exit, which logs nothing (system_task_exit() does not log). Plus 1 s
- * scheduling: 1 + 3.3 + 3.3 + 1 = 8.6 s (was 7.6 s with the retry timer: the
- * handler gap grew by one event post and its lines, the timer stop is gone).
+ * scheduling: 1 + 3.3 + 3.3 + 1 = 8.6 s <= 9 s (was 7.6 s with the retry
+ * timer: the step gained one event post and its lines, the timer stop is
+ * gone). A literal, so that the assert below fails when a step grows.
  * Not covered: a log line blocked on a full USB-CDC buffer for longer than the
  * HWCDC tx timeout (ISS-024), or a driver call slower than WIFI_DRIVER_CALL_MS;
  * stop() then returns SYS_ERR_TIMEOUT and can be called again. */
-#define WIFI_STOP_TIMEOUT_MS (WIFI_RX_TIMEOUT_MS + WIFI_STEP_GAP_MS + WIFI_STEP_GAP_MS + \
-                              WIFI_STOP_SCHED_MARGIN_MS)
+#define WIFI_STOP_TIMEOUT_MS 9000u
 
-static_assert(WIFI_STOP_TIMEOUT_MS > WIFI_RX_TIMEOUT_MS + 2u * WIFI_STEP_GAP_MS,
-              "wifi stop timeout must cover a receive or a step plus the cleanup step");
+static_assert(WIFI_STOP_TIMEOUT_MS >= WIFI_RX_TIMEOUT_MS + WIFI_STEP_GAP_MS + WIFI_STEP_GAP_MS +
+                                      WIFI_STOP_SCHED_MARGIN_MS,
+              "wifi stop timeout must cover a receive, a step, the cleanup step and scheduling");
 static_assert(WIFI_STOP_TIMEOUT_MS <= SYSTEM_TASK_MAX_STOP_TIMEOUT_MS,
               "system_task_stop clamps longer timeouts");
 
 /* Software watchdog (ISS-005): 15 s, 4.5x the longest gap (3.3 s; normally
- * well under 1 s) and above the stop bound (8.6 s). Restarts on a Wi-Fi driver,
+ * well under 1 s) and above the stop bound (9 s). Restarts on a Wi-Fi driver,
  * lwIP or event loop call that never returns, or a loop that stops checking
  * the run flag. Covers the wifi task only: the Arduino event handler runs on
  * another task, and the soft-AP and portal do not depend on this task. A
@@ -174,54 +180,43 @@ static void wifi_post(int32_t eventId, const char* name){
   }
 }
 
-// WiFi.begin() and what its result means (Arduino-ESP32 2.0.17, WiFiSTA.cpp).
-// It returns WL_CONNECT_FAILED without raising any STA event when it fails at
-// once (SSID empty or > 32 chars, password > 64 chars, esp_wifi_set_config or
-// esp_wifi_connect error); otherwise status(), which is the status left by the
-// LAST event, not by this attempt.
-static wifi_fsm_event_t wifi_call_begin(void){
-  wl_status_t before = WiFi.status();
-  wl_status_t r = WiFi.begin(gConfig.ssid, gConfig.password);
+// The pure code mirrors these wl_status_t values (WiFiType.h).
+static_assert(WIFI_FSM_WL_CONNECTED == (int)WL_CONNECTED, "wl_status_t changed");
+static_assert(WIFI_FSM_WL_CONNECT_FAILED == (int)WL_CONNECT_FAILED, "wl_status_t changed");
 
-  if(r == WL_CONNECTED){
-    // begin() returns early without connecting when the config is unchanged
-    // and status() is WL_CONNECTED. That status is stale after a disconnect
-    // with reason AUTH_EXPIRE (Arduino leaves it unchanged), so ask the driver.
-    wifi_ap_record_t ap;
-    bool associated = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-    if(associated && (uint32_t)WiFi.localIP() != 0){
-      return WIFI_FSM_EV_BEGIN_CONNECTED;  // no GOT_IP event will come for this link
-    }
-    if(associated){
-      return WIFI_FSM_EV_BEGIN_OK;         // waiting for DHCP; the connect time limit applies
-    }
+// Link level straight from the driver and the interface; never stale (unlike
+// WiFi.status(), see wifi_fsm_begin_result). associated: the driver has an
+// access point. hasIp: Arduino's STA_HAS_IP_BIT (set on GOT_IP, cleared on
+// every DISCONNECTED / LOST_IP / STA_STOP in 2.0.17; the Arduino event queue
+// waits forever, so it loses no event) and a non-zero interface address.
+static void wifi_read_link(bool* associated, bool* hasIp){
+  wifi_ap_record_t ap;
+  *associated = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+  *hasIp = (WiFi.getStatusBits() & STA_HAS_IP_BIT) != 0 && (uint32_t)WiFi.localIP() != 0;
+}
+
+// WiFi.begin(); what its result means is decided by wifi_fsm_begin_result()
+// (host-tested table in wifi_fsm.h).
+static wifi_fsm_event_t wifi_call_begin(void){
+  int before = (int)WiFi.status();
+  int r = (int)WiFi.begin(gConfig.ssid, gConfig.password);
+  bool associated = false, hasIp = false;
+  if(r == WIFI_FSM_WL_CONNECTED){
+    wifi_read_link(&associated, &hasIp);
+  }
+  uint32_t pwLen = gConfig.password != NULL ? (uint32_t)strlen(gConfig.password) : 0u;
+  wifi_begin_decision_t d = wifi_fsm_begin_result(r, before, associated, hasIp, pwLen);
+
+  if(d.directConnect){
     LOG_WARN(MODULE, "WiFi.begin skipped the connect (stale WL_CONNECTED); connecting directly");
     esp_err_t err = esp_wifi_connect();
     if(err != ESP_OK){
       LOG_WARN(MODULE, "esp_wifi_connect failed (%s)", esp_err_to_name(err));
-      gBeginFailReason = "esp_wifi_connect error";
-      return WIFI_FSM_EV_BEGIN_FAILED;
     }
-    return WIFI_FSM_EV_BEGIN_OK;
+    d = wifi_fsm_direct_connect_result(err == ESP_OK);
   }
-
-  if(r == WL_CONNECT_FAILED){
-    if(before == WL_CONNECT_FAILED){
-      // Ambiguous: the status of the previous attempt (auth/assoc failure)
-      // or a new failure. Treated as started: if no event follows, the
-      // connect time limit ends the attempt and retries (or gives up).
-      return WIFI_FSM_EV_BEGIN_OK;
-    }
-    // The SSID length is checked by the config (1..32 here); the driver error
-    // itself is only in Arduino's own [E] line.
-    if(gConfig.password != NULL && gConfig.password[0] != '\0' && strlen(gConfig.password) < 8){
-      gBeginFailReason = "driver refused; the password has fewer than 8 characters";
-    } else {
-      gBeginFailReason = "driver refused, see the [E] line before";
-    }
-    return WIFI_FSM_EV_BEGIN_FAILED;
-  }
-  return WIFI_FSM_EV_BEGIN_OK;
+  gBeginFailReason = wifi_fsm_begin_fail_text(d.fail);
+  return d.event;
 }
 
 static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reason,
@@ -230,7 +225,10 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
   const unsigned long limitS = (unsigned long)(gFsmSettings.connectTimeoutMs / 1000u);
   const bool hasReason = o.log == WIFI_LOG_DISCONNECTED_RETRY || o.log == WIFI_LOG_DISCONNECTED_GIVE_UP ||
                          o.log == WIFI_LOG_DISCONNECTED_WAITING;
-  const char* reasonName = hasReason ? WiFi.disconnectReasonName((wifi_err_reason_t)reason) : "";
+  // reason 0: synthesized by the link check (a lost event), not from the driver.
+  const char* reasonName = !hasReason ? ""
+                           : reason == 0 ? "link check"
+                                         : WiFi.disconnectReasonName((wifi_err_reason_t)reason);
   switch(o.log){
     case WIFI_LOG_NONE:
     case WIFI_LOG_STOPPED:
@@ -247,9 +245,17 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
     case WIFI_LOG_RECONNECTING:
       LOG_INFO(MODULE, "Reconnecting to '%s'...", gConfig.ssid);
       break;
+    case WIFI_LOG_RECONNECTING_QUIET:
+      LOG_DEBUG(MODULE, "Reconnecting to '%s'...", gConfig.ssid);
+      break;
     case WIFI_LOG_BEGIN_FAILED_RETRY:
-      LOG_WARN(MODULE, "Station not connecting: WiFi.begin failed (%s, %lu in a row); retry in %lu ms",
+      // First failure, then at most once per WIFI_FSM_BEGIN_FAIL_LOG_MS (wifi_fsm.h).
+      LOG_WARN(MODULE, "Station not connecting: WiFi.begin failed (%s, %lu in a row); retry every %lu ms",
                gBeginFailReason, (unsigned long)gFsm.beginFailures, retryMs);
+      break;
+    case WIFI_LOG_BEGIN_FAILED_QUIET:
+      LOG_DEBUG(MODULE, "WiFi.begin failed (%s, %lu in a row)", gBeginFailReason,
+                (unsigned long)gFsm.beginFailures);
       break;
     case WIFI_LOG_BEGIN_FAILED_GIVE_UP:
       LOG_WARN(MODULE, "Station not connecting: WiFi.begin failed (%s); auto-reconnect off, no retry",
@@ -267,14 +273,18 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
       LOG_INFO(MODULE, "Already connected, IP %s", WiFi.localIP().toString().c_str());
       break;
     case WIFI_LOG_LOST_IP:
-      LOG_WARN(MODULE, "Lost IP address; waiting up to %lu s for DHCP", limitS);
+      if(gFsmSettings.autoReconnect){
+        LOG_WARN(MODULE, "Lost IP address; waiting up to %lu s for DHCP", limitS);
+      } else {
+        LOG_WARN(MODULE, "Lost IP address; waiting for DHCP (auto-reconnect off: no time limit)");
+      }
       break;
     case WIFI_LOG_DISCONNECTED_RETRY:
       LOG_WARN(MODULE, "Disconnected (reason %u: %s); retry in %lu ms", (unsigned)reason, reasonName, retryMs);
       break;
     case WIFI_LOG_DISCONNECTED_GIVE_UP:
-      LOG_WARN(MODULE, "Disconnected (reason %u: %s); auto-reconnect off, not reconnecting",
-               (unsigned)reason, reasonName);
+      LOG_WARN(MODULE, "Disconnected (reason %u: %s); auto-reconnect off, not reconnecting "
+               "(the Wi-Fi driver may still retry once by itself)", (unsigned)reason, reasonName);
       break;
     case WIFI_LOG_DISCONNECTED_WAITING:
       LOG_DEBUG(MODULE, "Disconnected (reason %u: %s) while waiting to retry", (unsigned)reason, reasonName);
@@ -284,8 +294,14 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
                before == WIFI_CONNECTION_STATE_CONNECTED ? "IP address" : "connection", limitS, retryMs);
       break;
     case WIFI_LOG_TIMEOUT_GIVE_UP:
+      // No driver-retry note: our disconnect has reason ASSOC_LEAVE, which
+      // Arduino never retries.
       LOG_WARN(MODULE, "No %s within %lu s; auto-reconnect off, not reconnecting",
                before == WIFI_CONNECTION_STATE_CONNECTED ? "IP address" : "connection", limitS);
+      break;
+    case WIFI_LOG_RECOVERED:
+      LOG_WARN(MODULE, "Inconsistent station state (%d) recovered; %s", (int)before,
+               gFsmSettings.autoReconnect ? "retrying" : "auto-reconnect off, not reconnecting");
       break;
   }
 }
@@ -354,6 +370,20 @@ static void wifiFSTMTask(void *pv){
     }
     // Deadlines: connect time limit, retry time.
     wifi_step(WIFI_FSM_EV_TICK, 0);
+    // Link check (GOT_IP and CONNECTED, once per pass): a DISCONNECTED /
+    // LOST_IP lost to a full queue would otherwise leave GOT_IP with no link,
+    // or CONNECTED waiting forever (no time limit with auto-reconnect off).
+    if(gFsm.state == WIFI_CONNECTION_STATE_GOT_IP || gFsm.state == WIFI_CONNECTION_STATE_CONNECTED){
+      if(!system_task_should_run(&gTask)) break;
+      bool associated, hasIp;
+      wifi_read_link(&associated, &hasIp);
+      wifi_fsm_event_t lost = wifi_fsm_link_check(&gFsm, associated, hasIp);
+      if(lost != WIFI_FSM_EV_TICK){
+        LOG_WARN(MODULE, "Link check: %s although no event said so (event lost)",
+                 associated ? "no IP address" : "not associated");
+        wifi_step(lost, 0);
+      }
+    }
   }
 
   wifi_task_cleanup();
