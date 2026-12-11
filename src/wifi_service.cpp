@@ -145,38 +145,49 @@ static volatile bool gStationDisabled = false;
 // Why the last WiFi.begin() failed (static text), for its log line.
 static const char* gBeginFailReason = "";
 
-static connection_state_t wConnectionState = WIFI_CONNECTION_STATE_IDLE;
 static wifi_state_t gWifiState = WIFI_STATE_DEINITIALIZED;
 
-// Spinlock to protect cross-task queries (e.g., from system_service)
+// Published station state, "network up" level and GOT_IP counter (ISS-040,
+// include/wifi_link.h): one snapshot for wifi_get_connection_state() and
+// wifi_get_link(). Written by the wifi task (and wifi_start() while no task is
+// alive), read from any task: only under gWifiStateMux. Statically
+// initialised: valid before wifi_init().
+static wifi_link_t gLink = WIFI_LINK_INIT;
 static portMUX_TYPE gWifiStateMux = portMUX_INITIALIZER_UNLOCKED;
 
 // --- Thread Safe State Management ---
 connection_state_t wifi_get_connection_state(void){
-  connection_state_t stateCopy;
   portENTER_CRITICAL(&gWifiStateMux);
-  stateCopy = wConnectionState;
+  connection_state_t stateCopy = gLink.state;
   portEXIT_CRITICAL(&gWifiStateMux);
   return stateCopy;
 }
 
-static void wifi_set_connection_state(connection_state_t newState){
+void wifi_get_link(bool *up, uint32_t *gotIpCount){
   portENTER_CRITICAL(&gWifiStateMux);
-  wConnectionState = newState;
+  wifi_link_t copy = gLink;
   portEXIT_CRITICAL(&gWifiStateMux);
+  if(up != NULL) *up = copy.up;
+  if(gotIpCount != NULL) *gotIpCount = copy.gotIpCount;
 }
 
-bool wifi_is_connected(){
-  return WiFi.isConnected();
+// After every FSM step, before its posts: state, level and counter together.
+static void wifi_publish_link(connection_state_t newState, uint8_t actions){
+  portENTER_CRITICAL(&gWifiStateMux);
+  wifi_link_publish(&gLink, newState, actions);
+  portEXIT_CRITICAL(&gWifiStateMux);
 }
 
 bool wifi_station_disabled(void){
   return gStationDisabled;
 }
 
+// The post only wakes the supervisor: the level and the counter are already
+// published (wifi_publish_link), so a lost event is corrected by the
+// supervisor polling wifi_get_link() (ISS-040).
 static void wifi_post(int32_t eventId, const char* name){
   if(event_post(APP_EVENTS, eventId, NULL, 0) != SYS_OK){
-    LOG_WARN(MODULE, "%s post failed", name);  // lost event: ISS-040
+    LOG_WARN(MODULE, "%s post failed, supervisor polls the link (ISS-040)", name);
   }
 }
 
@@ -312,9 +323,9 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
 static void wifi_step(wifi_fsm_event_t ev, uint8_t reason){
   connection_state_t before = gFsm.state;
   wifi_fsm_out_t o = wifi_fsm_step(&gFsm, &gFsmSettings, ev, (uint32_t)millis());
-  // State first, then the posts: a reader that reacts to NETWORK_UP/DOWN sees
-  // the matching state.
-  wifi_set_connection_state(gFsm.state);
+  // State, level and counter first, then the posts: a reader that reacts to
+  // NETWORK_UP/DOWN (or polls after losing one) sees the matching link.
+  wifi_publish_link(gFsm.state, o.actions);
   wifi_log(o, ev, reason, before);
 
   if(o.actions & WIFI_ACT_POST_DOWN){
@@ -526,7 +537,14 @@ sys_status_t wifi_start(){
   // false), so the queue stays empty until the START below.
   xQueueReset(xWifiQueueHandle);
   wifi_fsm_init(&gFsm);
-  wifi_set_connection_state(gFsm.state);
+  portENTER_CRITICAL(&gWifiStateMux);
+  bool wasUp = wifi_link_reset(&gLink);  // IDLE, not up; the counter is kept
+  portEXIT_CRITICAL(&gWifiStateMux);
+  if(wasUp){
+    // Every task exit runs the STOP step (NETWORK_DOWN), so this means a lost
+    // pairing; the reset makes the level match the new FSM (nothing announced).
+    LOG_WARN(MODULE, "Network still marked up at start; cleared");
+  }
 
   // START before the task exists: if either step fails nothing is running, the
   // state stays INITIALIZED/STOPPED and start can be retried (the queue is reset
