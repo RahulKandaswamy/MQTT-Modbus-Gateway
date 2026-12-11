@@ -16,8 +16,10 @@
 #include <string.h>
 
 #include "logger.h"
+#include "system_fault_drop.h"
 #include "system_health.h"
 #include "system_monitor.h"
+#include "system_supervisor.h"
 
 #define MODULE "FAULT"
 
@@ -28,7 +30,8 @@
 #define FAULT_TASK_PRIORITY 1
 #define FAULT_TASK_CORE 1
 #define FAULT_POLL_MS 50u
-/* Longest valid command: "fault hang " + a 15-char task name = 26 chars. */
+/* Longest valid command: "fault drop-event mqtt-disconnected" = 34 chars
+ * ("fault hang " + a 15-char task name = 26). */
 #define FAULT_LINE_LEN 48u
 
 /* Above every service (5) so it starves its core's idle task and services,
@@ -43,6 +46,7 @@
 static_assert(FAULT_SPIN_PRIORITY > 5 && FAULT_SPIN_PRIORITY < SYSTEM_MONITOR_PRIORITY,
               "spin must starve services and idle, not the monitor");
 static_assert(FAULT_LINE_LEN > sizeof("fault hang ") + configMAX_TASK_NAME_LEN, "line buffer too small");
+static_assert(FAULT_LINE_LEN > sizeof("fault drop-event mqtt-disconnected"), "line buffer too small");
 
 static esp_timer_handle_t gRestartTimer = NULL;
 
@@ -91,6 +95,43 @@ static void cmd_help(void){
   out("  fault spin <0|1>     busy loop at priority %d on core 0 or 1 (starves IDLE)", FAULT_SPIN_PRIORITY);
   out("  fault panic          abort(): a crash");
   out("  fault restart        planned restart through system_restart(): not a crash");
+  out("  fault drop-event <e> drop the next post of link event e (one-shot), e = network-up,");
+  out("                       network-down, mqtt-connected, mqtt-disconnected, all-link; none disarms");
+}
+
+/* Armed drops as "mqtt-connected network-up" ("none" if nothing). */
+static void armed_names(char* buf, size_t len){
+  static const int32_t kIds[] = {SYSTEM_FAULT_DROP_ID_NETWORK_UP, SYSTEM_FAULT_DROP_ID_NETWORK_DOWN,
+                                 SYSTEM_FAULT_DROP_ID_MQTT_CONNECTED, SYSTEM_FAULT_DROP_ID_MQTT_DISCONNECTED};
+  uint32_t armed = system_fault_drop_armed();
+  size_t used = 0;
+  buf[0] = '\0';
+  for(size_t i = 0; i < sizeof(kIds) / sizeof(kIds[0]); i++){
+    if((armed & system_fault_drop_bit(kIds[i])) == 0u) continue;
+    int n = snprintf(buf + used, len - used, "%s%s", used ? " " : "", system_fault_drop_name(kIds[i]));
+    if(n < 0 || (size_t)n >= len - used) break;
+    used += (size_t)n;
+  }
+  if(used == 0) snprintf(buf, len, "none");
+}
+
+static void cmd_drop_event(const char* arg){
+  uint32_t mask = 0;
+  if(system_fault_drop_parse(arg, &mask) != SYS_OK){
+    out("usage: fault drop-event <network-up|network-down|mqtt-connected|mqtt-disconnected|all-link|none>");
+    return;
+  }
+  char names[80];
+  if(mask == 0u){
+    system_fault_drop_disarm_all();
+    out("drop-event: all drops disarmed");
+    return;
+  }
+  system_fault_drop_arm(mask);
+  armed_names(names, sizeof(names));
+  out("drop-event armed: %s (next post of each is dropped once, as if the event queue were full)", names);
+  out("expect 'fault: dropped <event>', the poster's 'post failed, supervisor polls the link (ISS-040)', "
+      "then the supervisor acting within %lu ms", (unsigned long)SUPERVISOR_TICK_MS);
 }
 
 static void cmd_status(void){
@@ -142,6 +183,9 @@ static void cmd_status(void){
   out("logDropped %lu, uptime %lu s, free heap %lu, console stack min free %lu",
       (unsigned long)logger_dropped_count(), ms_ul(up / 1000u), (unsigned long)esp_get_free_heap_size(),
       (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+  char names[80];
+  armed_names(names, sizeof(names));
+  out("drop-event armed: %s", names);
 }
 
 static void cmd_hang(const char* name){
@@ -276,6 +320,8 @@ static void handle_line(char* line){
   } else if(strcmp(cmd, "restart") == 0){
     if(arg != NULL){ out("refused: 'restart' takes no argument"); return; }
     cmd_restart();
+  } else if(strcmp(cmd, "drop-event") == 0){
+    cmd_drop_event(arg);
   } else {
     out("refused: unknown command '%s' (try 'fault help')", cmd);
   }

@@ -54,9 +54,21 @@ static void ev(link_event_t e) {
   }
 }
 
+// Torn read (io_read_facts reads wifi, then mqtt): when set, the next
+// read_facts returns this network pair instead of the live one, with the live
+// mqtt pair, as if the network changed between the two getter calls. One call.
+static bool gStaleNetworkOnce;
+static bool gStaleNetworkUp;
+static uint32_t gStaleNetworkGen;
+
 static void fake_read_facts(supervisor_facts_t* out, void*) {
   gReads++;
   *out = gFacts;
+  if (gStaleNetworkOnce) {
+    gStaleNetworkOnce = false;
+    out->networkUp = gStaleNetworkUp;
+    out->networkGen = gStaleNetworkGen;
+  }
 }
 
 static const char* short_name(supervisor_service_id_t id) {
@@ -165,6 +177,9 @@ void setUp(void) {
   gConnectOnMqttStart = false;
   gActionCount = 0;
   gReads = 0;
+  gStaleNetworkOnce = false;
+  gStaleNetworkUp = false;
+  gStaleNetworkGen = 0;
   memset(&gLastReportedFacts, 0, sizeof(gLastReportedFacts));
   gNow = 1000;
 }
@@ -265,6 +280,46 @@ void test_missed_disconnected_connected_pair_restarts_only_subscriber(void) {
   TEST_ASSERT_EQUAL_STRING("", pass());
 }
 
+// ------------------------------------------------------------ torn snapshot
+// io_read_facts reads wifi_get_link(), then mqtt_get_link(): a change between
+// the two calls gives a network pair one step older than the mqtt pair.
+
+void test_torn_snapshot_old_network_new_mqtt_converges_next_pass(void) {
+  bring_all_up();  // networkGen 1, mqttGen 1
+  ev(EV_MQTT_DISCONNECTED);
+  TEST_ASSERT_EQUAL_STRING("-pub -sub ", pass());
+  // The network goes down and up (gen 2) and mqtt connects again (gen 2), but
+  // this pass read the network pair before the flap: up, gen 1.
+  ev(EV_NETWORK_DOWN);
+  ev(EV_NETWORK_UP);
+  ev(EV_MQTT_CONNECTED);
+  gStaleNetworkOnce = true;
+  gStaleNetworkUp = true;
+  gStaleNetworkGen = 1;
+  gNow += 1000;
+  // Looks like a broker reconnect of the running mqtt: pub/sub may start.
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  TEST_ASSERT_EQUAL_UINT32(1, gLastReportedFacts.networkGen);
+  // The next pass sees network gen 2 and restarts mqtt (and pub/sub with it).
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_NETWORK_RECONNECT, gActions[2].reason);
+  TEST_ASSERT_EQUAL(SUPERVISOR_REASON_NETWORK_RECONNECT, gActions[3].reason);
+  TEST_ASSERT_EQUAL_UINT32(2, gSup.svc[SUPERVISOR_SVC_MQTT].startNetworkGen);
+  // The old mqtt task's cleanup cleared the link; the new task connects.
+  ev(EV_MQTT_DISCONNECTED);
+  ev(EV_MQTT_CONNECTED);  // mqttGen 3
+  gNow += 1000;
+  TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
+  TEST_ASSERT_EQUAL_STRING("", pass());
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_MQTT));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_PUBLISHER));
+  TEST_ASSERT_TRUE(running(SUPERVISOR_SVC_SUBSCRIBER));
+  TEST_ASSERT_EQUAL(2, gFake[SUPERVISOR_SVC_MQTT].starts);
+  TEST_ASSERT_EQUAL_UINT32(3, gSup.svc[SUPERVISOR_SVC_SUBSCRIBER].startMqttGen);
+  TEST_ASSERT_EQUAL_UINT32(3, gSup.svc[SUPERVISOR_SVC_PUBLISHER].startMqttGen);
+}
+
 // ------------------------------------------------------------ sync
 
 void test_sync_maps_module_states(void) {
@@ -324,8 +379,9 @@ void test_connected_starts_publisher_then_subscriber(void) {
 }
 
 void test_up_and_connected_in_one_pass_waits_for_a_connect_of_the_new_mqtt(void) {
-  // Facts say connected, but mqtt was not running: that connection belongs to an
-  // older mqtt task (or is stale). Only a CONNECTED after the start counts.
+  // Facts say connected, but mqtt was not running: a snapshot older than the
+  // start (defensive; the getter is cleared when an mqtt task ends). Only a
+  // connect counted after the start counts.
   ev(EV_NETWORK_UP);
   ev(EV_MQTT_CONNECTED);
   TEST_ASSERT_EQUAL_STRING("+mqtt ", pass());
@@ -344,18 +400,24 @@ void test_connected_during_the_mqtt_start_pass_is_used_by_the_next_pass(void) {
   TEST_ASSERT_EQUAL_STRING("", pass());
 }
 
+// Defensive: with the getters the mqtt link is cleared by the old task's
+// cleanup before mqtt_stop() returns, so a connection counted after the restart
+// belongs to the new task. These tests feed a link that does not follow that
+// (a connect counted after the start that the planner cannot tell from a real
+// one, then a drop and a new connect) and check that the services still
+// converge without a start while alive.
 void test_stale_connected_after_mqtt_restart_converges(void) {
   bring_all_up();  // mqttGen 1
   // Network flap collapsed into one pass: mqtt restarted with snapshot mqttGen 1.
   ev(EV_NETWORK_DOWN);
   ev(EV_NETWORK_UP);
   TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
-  // A CONNECTED posted by the OLD mqtt task just before its stop is handled only
-  // now: it looks like a connect of the new task, so pub/sub start early.
-  ev(EV_MQTT_CONNECTED);  // mqttGen 2 (stale)
+  // A connect counted after the start that is not a session of the new task:
+  // it cannot be told from a real one, so pub/sub start early.
+  ev(EV_MQTT_CONNECTED);  // mqttGen 2 (not a real session)
   TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
-  // Then the old task's DISCONNECTED and the new task's real CONNECTED, collapsed:
-  // the subscriber renews its subscriptions on the new session.
+  // Then a drop and the new task's real connect between two passes: the
+  // subscriber renews its subscriptions on the new session.
   ev(EV_MQTT_DISCONNECTED);
   ev(EV_MQTT_CONNECTED);  // mqttGen 3 (real)
   TEST_ASSERT_EQUAL_STRING("-sub +sub ", pass());
@@ -371,9 +433,9 @@ void test_stale_connected_after_mqtt_restart_not_collapsed_converges(void) {
   ev(EV_NETWORK_DOWN);
   ev(EV_NETWORK_UP);
   TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
-  ev(EV_MQTT_CONNECTED);  // stale
+  ev(EV_MQTT_CONNECTED);  // not a real session (defensive, see above)
   TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
-  ev(EV_MQTT_DISCONNECTED);  // old task's pair
+  ev(EV_MQTT_DISCONNECTED);  // seen by a pass of its own
   TEST_ASSERT_EQUAL_STRING("-pub -sub ", pass());
   ev(EV_MQTT_CONNECTED);  // real
   TEST_ASSERT_EQUAL_STRING("+pub +sub ", pass());
@@ -392,9 +454,10 @@ void test_disconnected_stops_publisher_and_subscriber_keeps_mqtt(void) {
 void test_network_down_stops_in_order_publisher_subscriber_mqtt(void) {
   bring_all_up();
   ev(EV_NETWORK_DOWN);
-  // DISCONNECTED (posted by the mqtt cleanup) not processed yet: still stops all.
+  // The snapshot still reads the broker connected (mqtt has not noticed the
+  // loss; its cleanup clears the link during this pass's stop): still stops all.
   TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt ", pass());
-  ev(EV_MQTT_DISCONNECTED);
+  ev(EV_MQTT_DISCONNECTED);  // the cleanup (the fake stop does not clear the link)
   TEST_ASSERT_EQUAL_STRING("", pass());
 }
 
@@ -416,7 +479,10 @@ void test_fast_network_down_up_restarts_mqtt(void) {
   ev(EV_NETWORK_DOWN);
   ev(EV_NETWORK_UP);  // both before the next pass
   TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
-  // The old session's DISCONNECTED arrives later; pub/sub wait for a new CONNECTED.
+  // Defensive: the fake mqtt stop does not clear the link (the real cleanup
+  // does, before mqtt_stop() returns), so the next snapshots are older than
+  // the start: connected with the old generation. Pub/sub wait for a connect
+  // counted after the start.
   TEST_ASSERT_EQUAL_STRING("", pass());
   ev(EV_MQTT_DISCONNECTED);
   TEST_ASSERT_EQUAL_STRING("", pass());
@@ -429,7 +495,9 @@ void test_fast_network_flap_with_stale_connected_does_not_start_pub_sub(void) {
   ev(EV_NETWORK_DOWN);
   ev(EV_NETWORK_UP);
   TEST_ASSERT_EQUAL_STRING("-pub -sub -mqtt +mqtt ", pass());
-  TEST_ASSERT_TRUE(gFacts.mqttConnected);  // stale: DISCONNECTED not processed yet
+  // Defensive: a link older than the start (the real cleanup clears it before
+  // mqtt_stop() returns; the fake stop does not).
+  TEST_ASSERT_TRUE(gFacts.mqttConnected);
   TEST_ASSERT_EQUAL_STRING("", pass());
   TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_PUBLISHER));
   TEST_ASSERT_FALSE(running(SUPERVISOR_SVC_SUBSCRIBER));
@@ -1059,6 +1127,7 @@ int main(int, char**) {
   RUN_TEST(test_lost_network_up_next_pass_starts_mqtt);
   RUN_TEST(test_missed_network_down_up_pair_restarts_mqtt);
   RUN_TEST(test_missed_disconnected_connected_pair_restarts_only_subscriber);
+  RUN_TEST(test_torn_snapshot_old_network_new_mqtt_converges_next_pass);
   RUN_TEST(test_sync_maps_module_states);
   RUN_TEST(test_sync_running_module_keeps_stop_pending);
   RUN_TEST(test_sync_ignores_bad_arguments);
