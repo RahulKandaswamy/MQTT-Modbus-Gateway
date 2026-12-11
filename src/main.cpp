@@ -100,10 +100,12 @@ static void boot_log(log_level_t level, const char* fmt, ...){
  *
  * Runs on the default event loop task (small stack, shared with Wi-Fi and
  * every other event): must not block. Network and broker changes go to
- * system_supervisor_notify(), which only records the latest state under a
- * spinlock and wakes the supervisor task (no logging, no waiting, works before
- * the supervisor is started). The supervisor logs the changes and does the
- * blocking start/stop calls (ADR 0010). Modbus link changes are log-only.
+ * system_supervisor_notify(), which only wakes the supervisor task (no
+ * logging, no waiting, harmless before the supervisor is started). The
+ * supervisor reads the link state from the wifi / mqtt getters itself, so a
+ * lost event costs at most one supervisor tick (ISS-040); it logs the changes
+ * and does the blocking start/stop calls (ADR 0010). Modbus link changes are
+ * log-only.
  */
 static void app_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data){
   switch(id){

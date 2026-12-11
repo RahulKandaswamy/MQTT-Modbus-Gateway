@@ -6,20 +6,21 @@
  * @brief Host-testable decisions of the service supervisor (ISS-006, ADR 0010).
  *
  * No Arduino / FreeRTOS dependencies. include/system_supervisor.h is the
- * FreeRTOS adapter: it records the facts from app_event_handler and runs
- * system_supervisor_reconcile() on its own task, with the real start/stop
- * functions injected through supervisor_io_t.
+ * FreeRTOS adapter: it runs system_supervisor_reconcile() on its own task,
+ * with the link getters and the real start/stop functions injected through
+ * supervisor_io_t.
  *
- * Level-triggered: the event handler never queues events. It only updates the
- * facts below (latest network / broker state plus a generation counter per
- * "up" event) and wakes the supervisor. Every pass compares the facts with the
- * services' real state and does what is missing, so a lost wake-up, a burst of
- * events or a stop that timed out cannot leave a service in the wrong state;
- * the next pass (wake-up or periodic tick) corrects it.
- * Not covered: an EVENT lost before it reaches the handler (event_post failed
- * because the default loop queue stayed full). The facts then stay wrong until
- * the next event of that kind; deriving the facts from the mqtt / network
- * getters instead is tracked as a separate issue.
+ * Level-triggered (ISS-040): the facts below (network up, broker connected,
+ * plus a generation counter per "up") are read from the network and mqtt
+ * modules' getters (wifi_get_link, mqtt_get_link) once at the start of every
+ * pass, through io->read_facts. Events carry no state: app_event_handler only
+ * wakes the supervisor. Every pass compares the facts with the services' real
+ * state and does what is missing, so a lost wake-up, a lost event (event_post
+ * gave up on a full default loop queue), a burst of events or a stop that
+ * timed out cannot leave a service in the wrong state: the next pass corrects
+ * it, at the latest the periodic tick (SUPERVISOR_TICK_MS). A DOWN + UP or
+ * DISCONNECTED + CONNECTED pair that was missed entirely still shows as a
+ * changed generation.
  *
  * Desired state (one pass, from one snapshot of the facts):
  *   mqtt        runs while the network is up. If the network went down and up
@@ -80,26 +81,18 @@ extern "C" {
 
 /* ------------------------------------------------------------------ facts */
 
-typedef enum {
-  SUPERVISOR_EVENT_NETWORK_UP = 0,
-  SUPERVISOR_EVENT_NETWORK_DOWN,
-  SUPERVISOR_EVENT_MQTT_CONNECTED,
-  SUPERVISOR_EVENT_MQTT_DISCONNECTED
-} supervisor_event_t;
-
+/* Each (level, generation) pair comes from one getter call, so it is
+ * consistent; the two pairs are read one after the other (see
+ * io->read_facts). */
 typedef struct {
-  bool networkUp;      /* last network event was UP */
-  bool mqttConnected;  /* last broker event was CONNECTED */
-  uint32_t networkGen; /* +1 on every NETWORK_UP (wraps; only compared for equality) */
-  uint32_t mqttGen;    /* +1 on every MQTT_CONNECTED */
+  bool networkUp;      /* wifi_get_link up: NETWORK_UP announced, no DOWN since */
+  bool mqttConnected;  /* mqtt_get_link connected: CONNECTED announced, no DISCONNECTED since */
+  uint32_t networkGen; /* wifi gotIpCount: +1 per NETWORK_UP (wraps; only compared for equality) */
+  uint32_t mqttGen;    /* mqtt connectCount: +1 per MQTT_CONNECTED */
 } supervisor_facts_t;
 
 /* All false / zero. */
 void system_supervisor_facts_reset(supervisor_facts_t* f);
-
-/* Record one event. Returns true if the facts changed (a duplicate DOWN or
- * DISCONNECTED changes nothing). f NULL or an unknown event: false. */
-bool system_supervisor_facts_apply(supervisor_facts_t* f, supervisor_event_t ev);
 
 bool system_supervisor_facts_equal(const supervisor_facts_t* a, const supervisor_facts_t* b);
 
@@ -261,18 +254,23 @@ typedef struct {
 } supervisor_report_t;
 
 typedef struct {
+  /* Fill *out with the current link facts (out is reset to all false / zero
+   * before the call). Called once per pass, first. Must not block. */
+  void (*read_facts)(supervisor_facts_t* out, void* ctx);
   supervisor_mod_state_t (*get_state)(supervisor_service_id_t id, void* ctx);
   sys_status_t (*call)(supervisor_service_id_t id, supervisor_op_t op, void* ctx); /* start/stop */
   void (*report)(const supervisor_report_t* r, void* ctx);                         /* may be NULL */
   void* ctx;
 } supervisor_io_t;
 
-/* One reconcile pass: sync every service from io->get_state, report changed
- * facts, time the broker wait, expire backoffs, plan, report newly unavailable services, execute the plan in order
- * (skipping per system_supervisor_skip) and apply each result. f is the
- * snapshot for the whole pass. Returns the number of failed calls. */
-uint8_t system_supervisor_reconcile(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs,
-                                    const supervisor_io_t* io);
+/* One reconcile pass: read the facts once (io->read_facts; that snapshot is
+ * used for the whole pass, later changes wait for the next pass), sync every
+ * service from io->get_state, report changed facts, time the broker wait,
+ * expire backoffs, plan, report newly unavailable services, execute the plan
+ * in order (skipping per system_supervisor_skip) and apply each result.
+ * Returns the number of failed calls. s or io NULL, or read_facts, get_state
+ * or call NULL: does nothing, 0. */
+uint8_t system_supervisor_reconcile(supervisor_t* s, uint32_t nowMs, const supervisor_io_t* io);
 
 const char* system_supervisor_service_name(supervisor_service_id_t id);
 const char* system_supervisor_reason_name(supervisor_reason_t r);
