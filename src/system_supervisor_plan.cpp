@@ -16,30 +16,6 @@ void system_supervisor_facts_reset(supervisor_facts_t* f) {
   f->mqttGen = 0;
 }
 
-bool system_supervisor_facts_apply(supervisor_facts_t* f, supervisor_event_t ev) {
-  if (f == NULL) return false;
-  bool changed;
-  switch (ev) {
-    case SUPERVISOR_EVENT_NETWORK_UP:
-      f->networkUp = true;
-      f->networkGen++;
-      return true;
-    case SUPERVISOR_EVENT_NETWORK_DOWN:
-      changed = f->networkUp;
-      f->networkUp = false;
-      return changed;
-    case SUPERVISOR_EVENT_MQTT_CONNECTED:
-      f->mqttConnected = true;
-      f->mqttGen++;
-      return true;
-    case SUPERVISOR_EVENT_MQTT_DISCONNECTED:
-      changed = f->mqttConnected;
-      f->mqttConnected = false;
-      return changed;
-  }
-  return false;
-}
-
 bool system_supervisor_facts_equal(const supervisor_facts_t* a, const supervisor_facts_t* b) {
   if (a == NULL || b == NULL) return a == b;
   return a->networkUp == b->networkUp && a->mqttConnected == b->mqttConnected &&
@@ -287,9 +263,16 @@ static void report_init(supervisor_report_t* r, supervisor_report_kind_t kind, c
   r->facts = f;
 }
 
-uint8_t system_supervisor_reconcile(supervisor_t* s, const supervisor_facts_t* f, uint32_t nowMs,
-                                    const supervisor_io_t* io) {
-  if (s == NULL || f == NULL || io == NULL || io->get_state == NULL || io->call == NULL) return 0;
+uint8_t system_supervisor_reconcile(supervisor_t* s, uint32_t nowMs, const supervisor_io_t* io) {
+  if (s == NULL || io == NULL || io->read_facts == NULL || io->get_state == NULL || io->call == NULL) return 0;
+
+  /* The one snapshot of the facts for this pass (ISS-040): no event is needed
+   * to see a change, and nothing that happens during the pass (a start that
+   * connects at once) changes the decisions already taken. */
+  supervisor_facts_t snap;
+  system_supervisor_facts_reset(&snap);
+  io->read_facts(&snap, io->ctx);
+  const supervisor_facts_t* f = &snap;
 
   for (unsigned i = 0; i < SUPERVISOR_SVC_COUNT; i++) {
     supervisor_service_id_t id = (supervisor_service_id_t)i;

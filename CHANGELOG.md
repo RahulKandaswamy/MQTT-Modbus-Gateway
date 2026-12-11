@@ -101,8 +101,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   login: at boot both fall back to the recovery login `admin` / `admin` and the fault
   "portal.… empty, defaults used" is reported in `/api/system`; the web server also refuses
   to set up the login with an empty credential (ISS-030).
+- A lost network or broker event (event queue full) no longer leaves the gateway connected
+  but silent: a lost `MQTT_CONNECTED` used to keep the publisher and subscriber stopped for
+  the whole session, a lost `NETWORK_UP` kept MQTT down until the next Wi-Fi flap. The
+  supervisor now reads the Wi-Fi and MQTT link state every second and corrects it within
+  about 1 s; a failed post logs "post failed, supervisor polls the link" (ISS-040, ADR 0018).
 
 ### Added
+- Fault build only: `fault drop-event <network-up|network-down|mqtt-connected|
+  mqtt-disconnected|all-link|none>` drops the next post of that event, to test ISS-040 on
+  hardware.
 - `/api/system` `wifiStationDisabled`; the dashboard shows "Station off (no SSID set)" (ISS-044).
 - `GET /api/system` reports why the previous run ended and the boot history (`health`:
   reset reason, boot/crash/brownout counters, crash streak, last crash with the task name,

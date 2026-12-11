@@ -1,5 +1,6 @@
 #include <PsychicMqttClient.h>
 #include "mqtt_service.h"
+#include "mqtt_link.h"
 #include "subscriber.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -132,10 +133,13 @@ static_assert(MQTT_WATCH_BUDGET_MS >= SYSTEM_WATCH_MIN_BUDGET_MS &&
 static QueueHandle_t gTxQueue = NULL;
 static system_task_t gTask;
 
-/* true after onConnect posted APP_EVENT_MQTT_CONNECTED and until someone posted
- * the matching APP_EVENT_MQTT_DISCONNECTED (onDisconnect or the task cleanup).
- * Written from the esp-mqtt task and from mqttTask: only under gAnnounceMux. */
-static bool gConnectedAnnounced = false;
+/* Broker link as announced to the system (ISS-040): connected from onConnect
+ * (accepted, not during a stop) until onDisconnect or the task cleanup, plus a
+ * connect counter. Updated before the matching APP_EVENT_MQTT_* is posted, so
+ * mqtt_get_link() corrects a lost event. Written from the esp-mqtt task and
+ * from mqttTask, read from any task: only under gAnnounceMux. Statically
+ * initialised: valid before mqtt_init(). */
+static mqtt_link_t gLink = MQTT_LINK_INIT;
 static portMUX_TYPE gAnnounceMux = portMUX_INITIALIZER_UNLOCKED;
 
 static mqtt_config_t gConfig;
@@ -194,23 +198,40 @@ static bool mqtt_accepting(void){
   return system_task_should_run(&gTask);
 }
 
-// Post APP_EVENT_MQTT_CONNECTED once per connection (esp-mqtt task).
-static void announce_connected(void){
+void mqtt_get_link(bool *connected, uint32_t *connectCount){
   portENTER_CRITICAL(&gAnnounceMux);
-  bool already = gConnectedAnnounced;
-  gConnectedAnnounced = true;
+  mqtt_link_t copy = gLink;
   portEXIT_CRITICAL(&gAnnounceMux);
-  if(!already) event_post(APP_EVENTS, APP_EVENT_MQTT_CONNECTED, NULL, 0);
+  if(connected != NULL) *connected = copy.connected;
+  if(connectCount != NULL) *connectCount = copy.connectCount;
 }
 
-// Post APP_EVENT_MQTT_DISCONNECTED if a CONNECTED was announced and not yet
-// matched, so the two always come in pairs (esp-mqtt task or mqttTask).
+// Set the link level and counter, then post APP_EVENT_MQTT_CONNECTED once per
+// connection (esp-mqtt task). The post only wakes the supervisor: if it fails,
+// the supervisor still sees the link through mqtt_get_link() (ISS-040).
+static void announce_connected(void){
+  portENTER_CRITICAL(&gAnnounceMux);
+  bool fresh = mqtt_link_on_connected(&gLink);
+  portEXIT_CRITICAL(&gAnnounceMux);
+  if(!fresh) return;
+  sys_status_t st = event_post(APP_EVENTS, APP_EVENT_MQTT_CONNECTED, NULL, 0);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "MQTT_CONNECTED post failed (%d), supervisor polls the link (ISS-040)", (int)st);
+  }
+}
+
+// Clear the link level, then post APP_EVENT_MQTT_DISCONNECTED if a CONNECTED was
+// announced and not yet matched, so the two always come in pairs (esp-mqtt task
+// or mqttTask).
 static void announce_disconnected(void){
   portENTER_CRITICAL(&gAnnounceMux);
-  bool announced = gConnectedAnnounced;
-  gConnectedAnnounced = false;
+  bool announced = mqtt_link_on_disconnected(&gLink);
   portEXIT_CRITICAL(&gAnnounceMux);
-  if(announced) event_post(APP_EVENTS, APP_EVENT_MQTT_DISCONNECTED, NULL, 0);
+  if(!announced) return;
+  sys_status_t st = event_post(APP_EVENTS, APP_EVENT_MQTT_DISCONNECTED, NULL, 0);
+  if(st != SYS_OK){
+    LOG_WARN(MODULE, "MQTT_DISCONNECTED post failed (%d), supervisor polls the link (ISS-040)", (int)st);
+  }
 }
 
 static sys_status_t mqtt_enqueue(const mqtt_msg_t *msg, TickType_t wait){

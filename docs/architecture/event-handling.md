@@ -5,7 +5,7 @@ services (MQTT client, publisher, subscriber). This document explains how that w
 stages, and compares each stage with how it worked before ISS-006 / ISS-005.
 
 Decisions behind it: ADR 0010 (task lifecycle and supervisor), ADR 0011 (facts instead of an
-event queue), ADR 0012 (watchdogs).
+event queue), ADR 0012 (watchdogs), ADR 0018 (facts read from the modules, ISS-040).
 
 ## The whole path in one picture
 
@@ -15,8 +15,10 @@ event queue), ADR 0012 (watchdogs).
 
  Wi-Fi task ─┐                                                                                  monitor
              ├──► event loop ──► app_event_handler ──► supervisor ──► mqtt / publisher /    watches the
- MQTT client ┘    (IDF task)     "write it down,        "what should     subscriber          supervisor and
-                                   wake supervisor"      run now?"       start / stop        every service
+ MQTT client ┘    (IDF task)     "wake the              "read the link   subscriber          supervisor and
+      │                            supervisor"           getters, what    start / stop        every service
+      │                                                  should run?"
+      └── link state + counter (wifi_get_link / mqtt_get_link) ──────▲  read on every pass
 ```
 
 ---
@@ -54,49 +56,56 @@ one IDF task (`sys_evt`) hands it to our handler.
 | | Before | Now |
 |---|---|---|
 | Delivery | same: `event_post()`, waits up to 500 ms if the queue is full, then gives up | unchanged |
+| A lost event | nobody noticed: a lost `MQTT_CONNECTED` kept the publisher stopped for the whole session, a lost `NETWORK_UP` kept MQTT down until the next Wi-Fi flap | harmless: the module already holds the new state (Stage 3), the supervisor reads it on its next 1 s pass; the poster logs "post failed, supervisor polls the link (ISS-040)" |
 
-**Weak spot (still open, ISS-040):** if the queue stays full for 500 ms the event is dropped and
-nobody notices. A lost `MQTT_CONNECTED` would keep the publisher stopped for the whole session.
-The planned fix is in "Next steps" below.
+**Why:** the event loop can still drop an event, so the event no longer carries the truth.
+Each module publishes its link state and a counter *before* it posts the event; the event
+only says "look now". The fault build can drop an event on purpose (`fault drop-event`,
+`hardware-test` test 31).
 
 ---
 
-## Stage 3: The handler: write it down, wake the supervisor
+## Stage 3: The handler only wakes the supervisor
 
 `app_event_handler()` (`src/main.cpp`) runs on the shared IDF event task. Wi-Fi and every other
 system event use the same task, so the handler must finish in microseconds.
 
 ```
- event arrives
+ Wi-Fi task / MQTT client                       (before posting, under the module's spinlock)
+ ┌──────────────────────────────────┐   ┌──────────────────────────────────────┐
+ │ wifi_get_link()                  │   │ mqtt_get_link()                      │
+ │  up          true/false          │   │  connected     true/false            │
+ │  gotIpCount  +1 per NETWORK_UP   │   │  connectCount  +1 per MQTT_CONNECTED │
+ └──────────────────────────────────┘   └──────────────────────────────────────┘
+      │ then event_post()                        ▲ read by the supervisor on every pass
+      ▼
+ app_event_handler() → system_supervisor_notify()
       │
       ▼
- app_event_handler()
-      │  calls system_supervisor_notify()
-      ▼
- ┌───────────────────────────────┐        ┌──────────────┐
- │ facts (under a spinlock)      │        │ wake-up flag │──► supervisor task
- │  networkUp      true/false    │        │ (semaphore,  │
- │  networkGen     +1 per UP     │        │  never waits)│
- │  mqttConnected  true/false    │        └──────────────┘
- │  mqttGen        +1 per CONNECT│
- └───────────────────────────────┘
+ ┌──────────────┐
+ │ wake-up flag │──► supervisor task
+ │ (semaphore,  │
+ │  never waits)│
+ └──────────────┘
 ```
 
 | | Before | Now |
 |---|---|---|
-| What the handler did | started and stopped the services itself (`mqtt_start()`, `publisher_stop()`, ...) | only records the facts and wakes the supervisor |
+| What the handler did | started and stopped the services itself (`mqtt_start()`, `publisher_stop()`, ...) | only wakes the supervisor (until ISS-040 it also recorded the facts; now the modules hold them) |
 | Time spent | a stop could wait for a task: the event loop, and with it all Wi-Fi events, stalled | microseconds, never waits |
 
-**Why the counters (`networkGen`, `mqttGen`):** if the network goes down and up again before the
-supervisor looks, `networkUp` is `true` both times and nothing seems to have changed. The counter
-went up, so the supervisor still knows the link was renewed and MQTT must reconnect.
+**Why the counters (`gotIpCount`, `connectCount`, called `networkGen`, `mqttGen` in the
+supervisor):** if the network goes down and up again before the supervisor looks, `up` is `true`
+both times and nothing seems to have changed. The counter went up, so the supervisor still knows
+the link was renewed and MQTT must reconnect. This also works when both events of the flap were
+lost.
 
 ---
 
 ## Stage 4: The decision: what should run right now?
 
 The supervisor task (`src/system_supervisor.cpp`) wakes up on every notify, and at least once a
-second. It copies the facts and decides with fixed rules (pure code in
+second. It reads the facts once from `wifi_get_link()` and `mqtt_get_link()` and decides with fixed rules (pure code in
 `src/system_supervisor_plan.cpp`, 56 host tests):
 
 | Service | Should run when |
@@ -179,16 +188,14 @@ fast drop-and-return could leave two publishers running and duplicate every tele
 | Stage | Before | Now |
 |---|---|---|
 | 1 Source | events could come unpaired | always paired |
-| 2 Delivery | event loop, may drop when full | same (ISS-040 open) |
-| 3 Handler | did the start/stop work itself, blocked the event loop | writes down facts, wakes the supervisor |
+| 2 Delivery | event loop, may drop when full; a lost event was never corrected | may still drop; harmless, corrected on the next 1 s pass |
+| 3 Handler | did the start/stop work itself, blocked the event loop | only wakes the supervisor; the modules hold the facts |
 | 4 Decision | react to each event in order | one supervisor decides from the current situation |
 | 5 Action | stop did not wait; duplicate tasks | stop waits, start refuses while a task lives |
 | 6 Safety net | none | per-task watchdogs, hardware watchdog, safe mode |
 
 ## Next steps (open issues)
 
-1. **ISS-040**: make a lost event harmless. The MQTT and Wi-Fi modules expose their current
-   state and counters; the supervisor reads them on every pass, and events only wake it up.
-2. **ISS-044 / ISS-041**: Wi-Fi state machine holes (a failed `WiFi.begin()` never retries; an
-   IP gained while waiting to retry is dropped).
+1. ~~ISS-040~~: done (ADR 0018); hardware test 31 pending.
+2. ~~ISS-044~~: done (ADR 0017); ISS-041 has the remaining leftovers.
 3. **ISS-046**: Modbus events are posted from inside a library callback, which may block it.

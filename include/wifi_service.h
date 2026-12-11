@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include "system_err.h"
 #include "wifi_fsm.h"  // connection_state_t (WIFI_CONNECTION_STATE_*, 150..154)
+#include "wifi_link.h"  // published state + level + GOT_IP counter (ISS-040)
 
 // Module lifecycle state. 160..163: the network range (connection states are
 // 150..154); was 200..203, which clashed with the protocol dispatcher (ISS-022).
@@ -35,9 +36,31 @@ sys_status_t wifi_start(void);
  * SYS_ERR_TIMEOUT: the task is still running; state stays RUNNING, call again.
  * Not from the Wi-Fi event handler or other callbacks (blocks). */
 sys_status_t wifi_stop(void);
-bool wifi_is_connected(void);
-/* Station state machine state (include/wifi_fsm.h); any task. */
+/* Station state machine state (include/wifi_fsm.h); any task. IDLE before
+ * wifi_init(). */
 connection_state_t wifi_get_connection_state(void);
+
+/**
+ * Station link as announced to the system (ISS-040), one consistent snapshot.
+ *
+ * up: APP_EVENT_NETWORK_UP was announced (the station entered GOT_IP) and not
+ *   yet matched by APP_EVENT_NETWORK_DOWN (LOST_IP, DISCONNECTED, a loss found
+ *   by the link check, a recovery, or the task's STOP step after wifi_stop()).
+ *   Equal to wifi_get_connection_state() == WIFI_CONNECTION_STATE_GOT_IP
+ *   (include/wifi_link.h).
+ * gotIpCount: +1 per announced NETWORK_UP, never reset during a boot (not by
+ *   wifi_stop()/wifi_start() either); wraps after 2^32 links, so compare with
+ *   !=. A changed count means a renewed link (e.g. restart MQTT), even if a
+ *   NETWORK_DOWN/NETWORK_UP pair was missed in between.
+ *
+ * Both are updated BEFORE the matching APP_EVENT_NETWORK_UP / _DOWN is
+ * posted. The events only wake readers: a reader that polls this getter
+ * corrects an event lost on a full event loop queue.
+ *
+ * Safe from any task (short critical section, never blocks); valid before
+ * wifi_init() (false / 0). Either pointer may be NULL to skip that value.
+ */
+void wifi_get_link(bool *up, uint32_t *gotIpCount);
 /* true when wifi_init() found an empty SSID: the station is never started in
  * this boot (no WiFi.begin()), only the hotspot runs. Any task, after init. */
 bool wifi_station_disabled(void);

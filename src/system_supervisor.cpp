@@ -10,12 +10,14 @@
 #include "system_events.h"
 #include "system_supervisor_plan.h"
 #include "system_task.h"
+#include "wifi_service.h"
 
 #define MODULE "SUPERVISOR"
 
 /* FreeRTOS adapter for the supervisor decisions in system_supervisor_plan.h:
- * keeps the facts written by app_event_handler, runs the reconcile pass on its
- * own task and binds the pass to the real start/stop functions and the logger. */
+ * runs the reconcile pass on its own task (woken by app_event_handler or the
+ * tick) and binds the pass to the link getters, the real start/stop functions
+ * and the logger. */
 
 #define SUPERVISOR_STACK_BYTES 4096u
 #define SUPERVISOR_PRIORITY 5
@@ -33,12 +35,6 @@
 static system_task_t gTask;
 static bool gStarted = false; /* boot step only (setup() context) */
 
-/* Facts: written by system_supervisor_notify() (event loop task), read by the
- * supervisor task; both only under gFactsMux. Statically initialised, so events
- * before system_supervisor_start() are kept. */
-static supervisor_facts_t gFacts = {false, false, 0u, 0u};
-static portMUX_TYPE gFactsMux = portMUX_INITIALIZER_UNLOCKED;
-
 /* Wake-up for the supervisor task. NULL until system_supervisor_start() created
  * it; published with a release store, read with an acquire load. */
 static SemaphoreHandle_t gWake = NULL;
@@ -48,26 +44,38 @@ static StaticSemaphore_t gWakeBuf;
 static supervisor_t gSup;
 
 void system_supervisor_notify(int32_t eventId){
-  supervisor_event_t ev;
   switch(eventId){
-    case APP_EVENT_NETWORK_UP:        ev = SUPERVISOR_EVENT_NETWORK_UP; break;
-    case APP_EVENT_NETWORK_DOWN:      ev = SUPERVISOR_EVENT_NETWORK_DOWN; break;
-    case APP_EVENT_MQTT_CONNECTED:    ev = SUPERVISOR_EVENT_MQTT_CONNECTED; break;
-    case APP_EVENT_MQTT_DISCONNECTED: ev = SUPERVISOR_EVENT_MQTT_DISCONNECTED; break;
-    default: return;
+    case APP_EVENT_NETWORK_UP:
+    case APP_EVENT_NETWORK_DOWN:
+    case APP_EVENT_MQTT_CONNECTED:
+    case APP_EVENT_MQTT_DISCONNECTED:
+      break;
+    default:
+      return;
   }
 
-  portENTER_CRITICAL(&gFactsMux);
-  system_supervisor_facts_apply(&gFacts, ev);
-  portEXIT_CRITICAL(&gFactsMux);
-
-  // Binary semaphore, block time 0: never waits. Several gives before the task
-  // runs collapse into one pass, which reads the latest facts.
+  // The event carries no state (ISS-040): the pass reads the getters. Binary
+  // semaphore, block time 0: never waits. Several gives before the task runs
+  // collapse into one pass. Before system_supervisor_start() there is nothing
+  // to wake; the first pass reads the getters anyway.
   SemaphoreHandle_t wake = __atomic_load_n(&gWake, __ATOMIC_ACQUIRE);
   if(wake != NULL) xSemaphoreGive(wake);
 }
 
 /* ------------------------------------------------------------ io binding */
+
+/* The facts of one pass, straight from the modules (non-blocking getters, any
+ * task). Each getter returns its (level, counter) pair consistently; the two
+ * calls are not atomic together, so a change between them gives a mix of an
+ * older network pair and a newer mqtt pair. That is harmless: it looks like
+ * the two modules' events arriving in another order, which they never
+ * guaranteed anyway (separate tasks); every action of the planner is a start
+ * or stop the next pass re-checks, and the change that tore the read also
+ * wakes the supervisor (or the tick does), so the next pass corrects it. */
+static void io_read_facts(supervisor_facts_t* out, void*){
+  wifi_get_link(&out->networkUp, &out->networkGen);
+  mqtt_get_link(&out->mqttConnected, &out->mqttGen);
+}
 
 static supervisor_mod_state_t io_get_state(supervisor_service_id_t id, void*){
   switch(id){
@@ -152,7 +160,7 @@ static void io_report(const supervisor_report_t* r, void*){
   }
 }
 
-static const supervisor_io_t kIo = {io_get_state, io_call, io_report, NULL};
+static const supervisor_io_t kIo = {io_read_facts, io_get_state, io_call, io_report, NULL};
 
 /* ------------------------------------------------------------------ task */
 
@@ -161,12 +169,8 @@ static void supervisorTask(void*){
   bool stackWarned = false;
 
   while(system_task_should_run(&gTask)){
-    supervisor_facts_t snap;
-    portENTER_CRITICAL(&gFactsMux);
-    snap = gFacts;
-    portEXIT_CRITICAL(&gFactsMux);
-
-    system_supervisor_reconcile(&gSup, &snap, (uint32_t)millis(), &kIo);
+    // Reads the facts once (io_read_facts), then reconciles on that snapshot.
+    system_supervisor_reconcile(&gSup, (uint32_t)millis(), &kIo);
 
     UBaseType_t freeBytes = uxTaskGetStackHighWaterMark(NULL); // bytes on ESP-IDF
     if(!stackWarned && freeBytes < SUPERVISOR_STACK_WARN_BYTES){
@@ -175,7 +179,8 @@ static void supervisorTask(void*){
     }
 
     // Wake-up from notify() or the periodic tick. A give during the pass is
-    // kept by the binary semaphore, so the next pass runs at once.
+    // kept by the binary semaphore, so the next pass runs at once. A lost
+    // event costs at most this tick: the next pass reads the getters anyway.
     xSemaphoreTake(gWake, pdMS_TO_TICKS(SUPERVISOR_TICK_MS));
   }
   LOG_INFO(MODULE, "Task stopped");

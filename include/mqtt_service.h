@@ -1,6 +1,9 @@
 #ifndef MQTT_SERVICE_H
 #define MQTT_SERVICE_H
 
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include "system_err.h"
 
 #define MQTT_MAX_TOPIC_LENGTH  128
@@ -61,5 +64,27 @@ sys_status_t mqtt_subscribe(const char *topic, uint8_t qos);
 // QueueHandle_t mqtt_get_tx_queue(void);
 mqtt_state_t mqtt_get_state(void);
 mqtt_connection_state_t mqtt_get_connection_state(void);
+
+/**
+ * Broker link as announced to the system (ISS-040), one consistent snapshot.
+ *
+ * connected: APP_EVENT_MQTT_CONNECTED was announced by the current mqtt task
+ *   (onConnect accepted, i.e. not during a stop) and not yet matched by
+ *   APP_EVENT_MQTT_DISCONNECTED (broker disconnect, or the task cleanup after
+ *   a stop). Not the same as mqtt_get_connection_state(), which also shows
+ *   CONNECTING and changes before the announcement.
+ * connectCount: +1 per announced connection (false -> true), never reset
+ *   during a boot; wraps after 2^32 connections, so compare with !=. A changed
+ *   count means a new broker session (e.g. resubscribe), even if a
+ *   DISCONNECTED/CONNECTED pair was missed in between.
+ *
+ * Both are updated BEFORE the matching APP_EVENT_MQTT_CONNECTED /
+ * _DISCONNECTED is posted. The events only wake readers: a reader that polls
+ * this getter corrects an event lost on a full event loop queue.
+ *
+ * Safe from any task (short critical section, never blocks); valid before
+ * mqtt_init() (false / 0). Either pointer may be NULL to skip that value.
+ */
+void mqtt_get_link(bool *connected, uint32_t *connectCount);
 
 #endif

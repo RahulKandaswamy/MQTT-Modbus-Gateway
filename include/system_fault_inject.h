@@ -21,6 +21,10 @@
  *   fault spin <0|1>        busy-loop at priority 6 pinned to that core
  *   fault panic             abort()
  *   fault restart           planned restart through system_restart()
+ *   fault drop-event <e>    drop the next post of link event e once, as a full
+ *                           event queue would (ISS-040 test); e = network-up,
+ *                           network-down, mqtt-connected, mqtt-disconnected,
+ *                           all-link, or none to disarm (system_fault_drop.h)
  * Every command prints one "FAULT: ..." line straight to Serial before it acts.
  * Lines longer than the buffer are ignored.
  */

@@ -68,7 +68,6 @@ use the same rules (`modbus_is_read_fc`, `modbus_write_fc_fits` in `src/modbus_c
 the tag is reported as a config fault instead.
 A 64-character `wifi.password` is taken by the driver as a hex key but non-hex is accepted.
 
-
 ### ISS-004 · config · low · open
 `tag_find_by_id(uint16_t)` while `tagId` is `uint32_t` (`include/tag_registry.h`): IDs above
 65535 never match.
@@ -175,7 +174,6 @@ Left: a pass can still take 500 ms per tag if the dispatcher itself is stuck (it
 restarts the gateway); with more than about 100 read tags the extra reads are refused each
 scan; a dropped reply blocks that tag's re-read until its max age. **Not verified on
 hardware** (`hardware-test` tests 5 and 6).
-
 
 ### ISS-011 · modbus · medium · open
 RS485 DE/RE (RTS) pin hardcoded to 21 (`src/modbus_service.cpp:15`); not configurable.
@@ -379,7 +377,7 @@ slow header) is never noticed. A periodic self-check by the monitor (e.g. the we
 records the time of its last served request and an idle-safe probe) is needed. The Arduino
 event task (Wi-Fi events) has no liveness check either.
 
-### ISS-040 · mqtt, network, system · medium · open
+### ISS-040 · mqtt, network, system · medium · fixed (`fix/iss-040-link-state-getters`)
 **A lost connection event is never corrected.** The supervisor (ADR 0011) learns "network
 up" and "broker connected" only from events. `event_post` gives up after 500 ms when the
 default loop queue is full (`src/event_service.cpp`); the mqtt module flips its "announced"
@@ -389,6 +387,16 @@ session; a lost NETWORK_UP leaves MQTT down until the next Wi-Fi flap. Not a reg
 Done when: mqtt and network expose level + generation getters (connect counter set with
 CONNECTED; GOT_IP counter, state set before posting, GOT_IP always left on DISCONNECTED), and
 the supervisor builds its facts from them each pass (events only wake it); host-tested.
+Fixed (ADR 0018): `mqtt_get_link()` and `wifi_get_link()` publish (level, generation) under
+the module's spinlock before the event is posted; the supervisor reads both once per pass
+(`supervisor_io_t.read_facts`), `system_supervisor_notify()` only wakes it, so a lost event
+costs at most one tick (1 s). A failed post logs a WARN. Verified: host tests
+(`test_mqtt_link`, `test_wifi_link` incl. an exhaustive UP/DOWN-vs-GOT_IP check,
+`test_system_supervisor` lost-event, missed-pair and torn-snapshot cases,
+`test_system_fault_drop`), both firmware builds, a review. **Not verified on hardware**:
+`hardware-test` test 31 (fault build `fault drop-event ...`), and that normal flaps still
+behave (tests 3, 4, 30); while there, check `fault status` "console stack min free" (the new
+command adds an 80 B buffer on the 3 KB console task).
 
 ### ISS-041 · network, modbus, mqtt, acquisition · low · open
 Leftovers from ISS-006.
@@ -406,12 +414,12 @@ Leftovers from ISS-006.
   `tag_get_at()` not NULL-checked in the subscriber; the 23 s stop budget does not cover a slow
   TCP connect plus a full CONNACK wait, nor DNS beyond 5 s or a connect that succeeds during
   the stop (~27 s; retryable timeout); `PUBLISHER_STOP_TIMEOUT_MS` (2 s) is just below the
-  publisher's worst gap plus its exit line (`src/publisher.cpp`).
+  publisher's worst gap plus its exit line (`src/publisher.cpp`). Since ISS-040 the mqtt task cleanup's
+  DISCONNECTED post (up to 500 ms on a full queue) plus its WARN line also eat into the 2 s
+  margin of `MQTT_STOP_TIMEOUT_MS` (not a hang: the stop is retried).
 - Acquisition: the stop-bound comment overstates the margin (two 500 ms waits can add up);
   first scan waits a full interval after boot; `scanIntervalMs` < 500 ms is not honoured.
-- `wifi_is_connected()` (`src/wifi_service.cpp`) has no callers since ISS-044 but still returns
-  Arduino's `WiFi.isConnected()`, which can stay true after a disconnect: remove it or base it
-  on the station state machine.
+- ~~`wifi_is_connected()` has no callers and can lie~~: removed with ISS-040.
 
 ### ISS-042 · system, config, web, network · high · open
 **Safe mode cannot stop a crash loop inside a recovery step.** Safe mode (ADR 0012) skips only
@@ -471,7 +479,6 @@ once and the upload marks the reboot pending.
 Also: `navigate()` (`portal/src/utils/router.js`) refills a page from the loaded configuration on
 every visit, so unsaved edits are lost when the user switches pages and comes back.
 
-
 ### ISS-046 · system, modbus, acquisition · low · open
 Hot-path logging and leftovers found during ISS-005.
 - Log floods: `system_service_read_request` (`src/system_service.cpp`) WARNs "Unknown system
@@ -524,6 +531,12 @@ host-tested.
 Fixed (ADR 0016): failure kind in `protocol_response_t` (`src/modbus_health.cpp`, 19 tests),
 hold rule in acquisition (`src/acquisition_result.cpp`, 15 tests). **Not verified on
 hardware** (`hardware-test` test 25).
+
+### ISS-049 · system · low · open
+`event_post()` (`src/event_service.cpp`) logs `ERROR "Failed to post event (<esp_err>)"`
+without the event base or id, and since ISS-040 every link poster logs its own WARN too, so
+one lost event gives two lines and the ERROR alone does not say which event. Done when: the
+ERROR names the event (base + id), or is dropped for posters that log themselves.
 
 ---
 
