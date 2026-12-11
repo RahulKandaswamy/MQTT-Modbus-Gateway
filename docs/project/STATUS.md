@@ -13,37 +13,41 @@ remote exists there are no PRs and no CI: integrate finished branches into the l
 
 ## Next up (in order)
 
-1. ISS-029 hardware tests (`hardware-test` checklist tests 11-13; owner's board).
-2. ISS-030 empty portal credentials at boot disable authentication (config, web).
-3. ISS-034 PsychicHttp receive loops can block the web server (web).
-4. ISS-006 task stop/start race (mqtt first, then acquisition, network, system).
-5. ISS-005 watchdog, reset reason, boot-loop safe mode (system).
-6. ISS-007 / ISS-008 Modbus decoding correctness (modbus).
-7. ISS-013 / ISS-012 MQTT command safety (mqtt).
+1. Owner hardware tests (`hardware-test` checklist): Modbus 5, 6, 21, 22, 25 (needs a slave or
+   simulator); Wi-Fi 26-30 and MQTT 23, 24 (needs the AP and a broker); ISS-005 test 14 for the
+   MQTT tasks and 20 (24 h soak); ISS-006 tests 3, 4; ISS-029 11-13; ISS-030; ISS-034;
+   `pio test -e esp32-s3-relay-1ch -f test_system_task_target`.
+2. ISS-040 lost MQTT/network events (mqtt, network, system): same idea as the Wi-Fi link check.
+3. ISS-045 portal listeners and lost edits (web).
+4. Q-012 (owner) → ISS-042 crash loop in a recovery step.
+5. ISS-003 remaining config validation, ISS-046 leftovers, ISS-041 leftovers.
 
-Verified on hardware: ISS-001, ISS-002 (owner, 2026-12-01). Fixed, hardware pending: ISS-029.
+Blocked on owner: Q-012 before ISS-042; Q-003 (topics, acks) before ISS-009; Q-001 before
+ISS-013; Q-002 before ISS-012 / FEAT-002; Q-007 before ISS-017; Q-011 before any push or CI.
 
-Blocked on owner: Q-001 (retained commands) before ISS-013; Q-002 (tag schema) before
-FEAT-002 block reads; Q-011 (remote) before any push, PR, CI run or release.
+Verified on hardware: ISS-001, ISS-002 (owner, 2026-12-01); ISS-005 tests 14-19 for
+Acquisition, supervisor, wifi, protocol_dispatcher, and ISS-047 (2026-12-05).
+Fixed, hardware pending: ISS-006, 007, 008, 010, 029, 030, 034, 043, 044, 048.
 
 ## Open branches (not on `develop` yet)
 
-None. All work branches are merged into local `develop` and kept unpushed for PR history
-once Q-011 is answered (otherwise delete them with `git branch -d`). `x-iot-main` is the old
-company history: never push it.
+None. All work branches are merged into local `develop` (ahead of `origin/develop`, not
+pushed) and kept for PR history once Q-011 is answered (otherwise `git branch -d` them).
+`x-iot-main` is the old company history: never push it.
 
-## Last session (2026-11-29 … 12-02)
+## Last session (2026-12-02 … 12-11)
 
-- Set up: Claude Code tooling (skills, `/module`, module agents, scope guard), versioning
-  policy, project tracking (STATUS/ISSUES/QUESTIONS/ADRs). Decided: no push until the
-  remote is chosen (Q-011); work flow = one `fix/` branch per issue, module agents per step,
-  review after each step, docs, local `--no-ff` merge.
-- Fixed ISS-001 (fail-safe boot, ADR 0007), ISS-002 (atomic validated saves with `.bak`,
-  ADR 0008), ISS-029 (no silent format, portal built into firmware, ADR 0006). Native tests:
-  425 passed, 2 skipped (BADC/DCBA, ISS-007); firmware and portal builds reproducible.
-- Reviews found and recorded ISS-029 … ISS-037; ISS-003, ISS-017, ISS-019, ISS-030, ISS-033
-  partly addressed (see ISSUES.md).
-- Owner's test edits (broken `data/tag_config.json`) are in `git stash` `stash@{0}`; drop it
-  when no longer needed. PlatformIO rewrites `.vscode/extensions.json` on builds: restore it
-  with `git checkout -- .vscode/extensions.json`, never commit it.
-- Next: ISS-029 hardware tests 11-13, then `/module config ISS-030`.
+- Fixed and merged: ISS-030, 034, 006 (supervisor, ADR 0010/0011), 005 (watchdogs, reset
+  record, safe mode, ADR 0012), 047 (restart ROM failure, ADR 0013), 007/008 (Modbus decoder),
+  043 (value max age, Modbus liveness, MQTT reconnect, ADR 0014), 010 (per-slave health, ADR
+  0015), 048 (hold value on temporary failures, ADR 0016), 044 (Wi-Fi state machine, ADR 0017).
+  Each: module agents per step, a review, fixes, docs. 1156 native tests pass; both firmware
+  envs build (`esp32-s3-relay-1ch`, `-faultinject` for watchdog tests).
+- Owner decisions: auto-reconnect off = no reconnect (MQTT and Wi-Fi), but an associated
+  station without IP waits for DHCP; MQTT restarts with unchanged settings after 5 min without
+  broker (auto-reconnect on only); bad Modbus replies and NaN mark tags invalid.
+- `docs/architecture/event-handling.md` explains the event path in six stages (before/now).
+- The owner's board runs the normal firmware from `develop` (as of 12-05); its
+  `tag_config.json` is the broken test file (0 tags). `stash@{0}` holds that test edit; drop it
+  when no longer needed. PlatformIO rewrites `.vscode/extensions.json`: restore with
+  `git checkout -- .vscode/extensions.json`, never commit it.
