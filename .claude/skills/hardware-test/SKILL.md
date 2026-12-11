@@ -93,6 +93,7 @@ format is `[LEVEL] [MODULE] message`. Look first for `ERROR`, `Initialization fa
 | 28 | Router with DHCP disabled | true: "no IP" after 30 s, disconnect, retry; false: stays associated ("Acquiring IP..."), gets the IP as soon as DHCP is back |
 | 29 | `"ssid": ""` in `system_config.json` | Station off, fault "wifi.ssid empty: Wi-Fi station off, hotspot only", dashboard "Station off", hotspot and portal work |
 | 30 | Online, then force a deauth or switch the AP off for 10 s | NETWORK_DOWN once, reconnect (on), NETWORK_UP once, MQTT back; no duplicate events in the log |
+| 31 | Fault build, online: (a) `fault drop-event mqtt-connected`, then restart the broker; (b) `fault drop-event network-up`, then switch the AP off for 10 s | "fault: dropped ...", then "... post failed, supervisor polls the link (ISS-040)"; within ~1 s the supervisor logs the new facts and starts (a) publisher and subscriber, (b) mqtt; telemetry resumes, commands work |
 
 Report each test with pass/fail, the evidence (log lines, MQTT capture) and the firmware
 version from `/api/system`.
