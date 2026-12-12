@@ -508,9 +508,10 @@ static void acquisition_task(void* pvParameters){
       tag_runtime_t* runtime_tag = NULL;
       uint16_t index = 0;
       if(tag_runtime_index_of(response.tagId, &index)){
-        // Any response for the tag (value or failure, read or write: tokens
-        // are tag IDs, ISS-009) ends its pending read, even if it is dropped
-        // below on a lock timeout: the next scan may read it again.
+        // Any response for the tag (value or failure) ends its pending read,
+        // even if it is dropped below on a lock timeout: the next scan may read
+        // it again. Only reads reach here: a write's eModbus token carries
+        // MODBUS_TOKEN_WRITE_BIT and modbus_service only logs its result (ISS-009).
         acquisition_pending_clear(sched_at(index));
         runtime_tag = tag_runtime_get_at(index);
       }

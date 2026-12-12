@@ -162,7 +162,8 @@ static void subscriberTask(void *pv){
       LOG_ERROR(MODULE, "Command for %s not dispatched (%d)", tag->name, (int)status);
       continue;
     }
-    LOG_INFO(MODULE, "Command dispatched directly: %s", tag->name);
+    // One INFO per write comes from modbus_service ("Write to <tag> confirmed/failed").
+    LOG_DEBUG(MODULE, "Command for %s dispatched", tag->name);
   }
 
   LOG_INFO(MODULE, "Task stopped");
