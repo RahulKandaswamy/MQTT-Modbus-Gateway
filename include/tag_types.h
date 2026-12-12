@@ -13,6 +13,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Largest valid tagId (0 is valid too). The top bit of the 32-bit eModbus
+ * request token is reserved to mark write requests (token = tagId |
+ * 0x80000000, ISS-009), so a tagId must fit in 31 bits. config_parse_tags
+ * skips tags above this value. */
+#define TAG_ID_MAX 0x7FFFFFFFUL
+
 typedef enum {
   WORD_ABCD = 10,
   WORD_CDAB = 11,

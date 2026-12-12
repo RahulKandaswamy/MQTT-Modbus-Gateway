@@ -1066,11 +1066,43 @@ void test_tags_skip_tag_id_bool(void) {
                       "tag[1]: invalid tagId");
 }
 
-void test_tags_tag_id_max_uint32_accepted(void) {
-  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":4294967295,\"topic\":\"x\","
+// TAG_ID_MAX: the top token bit is reserved for Modbus writes (ISS-009).
+void test_tags_tag_id_max_accepted(void) {
+  TEST_ASSERT_EQUAL_UINT32(2147483647UL, TAG_ID_MAX);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":2147483647,\"topic\":\"x\","
                                        "\"dataType\":\"TAG_BOOL\",\"modbus\":{}}]"));
   TEST_ASSERT_EQUAL_UINT16(1, list.count);
-  TEST_ASSERT_EQUAL_UINT32(4294967295UL, list.tags[0].tagId);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT32(2147483647UL, list.tags[0].tagId);
+}
+
+void test_tags_skip_tag_id_max_plus_one(void) {
+  assert_skipped_with(
+      "{\"tagId\":2147483648,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+      "tag[1]: tagId above 2147483647, skipped");
+}
+
+void test_tags_skip_tag_id_max_uint32(void) {
+  assert_skipped_with(
+      "{\"tagId\":4294967295,\"topic\":\"x\",\"dataType\":\"TAG_BOOL\",\"modbus\":{}}",
+      "tag[1]: tagId above 2147483647, skipped");
+}
+
+void test_tags_tag_id_too_large_fault_exact_text(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":2147483648,\"topic\":\"x\","
+                                       "\"dataType\":\"TAG_BOOL\",\"modbus\":{}}]"));
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag[0]: tagId above 2147483647, skipped", st.faults[0]);
+}
+
+// Unchanged: 0 is a valid tagId.
+void test_tags_tag_id_zero_accepted(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":0,\"topic\":\"x\","
+                                       "\"dataType\":\"TAG_BOOL\",\"modbus\":{}}]"));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT32(0, list.tags[0].tagId);
 }
 
 void test_tags_skip_explicit_quantity_mismatch_still_skipped(void) {
@@ -1548,7 +1580,11 @@ int main(int, char**) {
   RUN_TEST(test_tags_skip_tag_id_fractional);
   RUN_TEST(test_tags_skip_tag_id_above_uint32);
   RUN_TEST(test_tags_skip_tag_id_bool);
-  RUN_TEST(test_tags_tag_id_max_uint32_accepted);
+  RUN_TEST(test_tags_tag_id_max_accepted);
+  RUN_TEST(test_tags_skip_tag_id_max_plus_one);
+  RUN_TEST(test_tags_skip_tag_id_max_uint32);
+  RUN_TEST(test_tags_tag_id_too_large_fault_exact_text);
+  RUN_TEST(test_tags_tag_id_zero_accepted);
   RUN_TEST(test_tags_skip_explicit_quantity_mismatch_still_skipped);
   RUN_TEST(test_tags_skip_address_out_of_range);
   RUN_TEST(test_tags_quantity_rules_per_type);

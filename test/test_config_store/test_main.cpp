@@ -1408,6 +1408,12 @@ void test_reject_text_tag_accept_retained_not_boolean(void) {
       "\"access\":\"READ_WRITE\",\"modbus\":{},\"acceptRetained\":\"true\"}]",
       "tag 1: acceptRetained not a boolean");
 }
+// TAG_ID_MAX (ISS-009 write-token bit): strict save rejects, no outcome suffix.
+void test_reject_text_tag_id_above_max(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":2147483648,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]",
+      "tag[0]: tagId above 2147483647");
+}
 void test_reject_text_tags_bad_json(void) {
   assert_tags_rejected_exact("[{", "tag_config.json: bad JSON (IncompleteInput)");
 }
@@ -2018,6 +2024,7 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_tag_unknown_access);
   RUN_TEST(test_reject_text_tag_unknown_word_order);
   RUN_TEST(test_reject_text_tag_accept_retained_not_boolean);
+  RUN_TEST(test_reject_text_tag_id_above_max);
   RUN_TEST(test_reject_text_tags_bad_json);
   RUN_TEST(test_reject_text_tags_root_not_array);
   RUN_TEST(test_reject_text_tags_empty);

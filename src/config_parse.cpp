@@ -737,6 +737,11 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
   char label[24];
   JsonVariantConst idV = v["tagId"];
   bool idValid = !idV.is<bool>() && idV.is<uint32_t>();
+  // Top bit reserved for the Modbus write token (TAG_ID_MAX, ISS-009). The
+  // id is not usable, so the tag is labelled by its index like other
+  // invalid ids.
+  bool idTooLarge = idValid && idV.as<uint32_t>() > TAG_ID_MAX;
+  if (idTooLarge) idValid = false;
   if (idValid) {
     tag->tagId = idV.as<uint32_t>();
     snprintf(label, sizeof(label), "tag %lu", (unsigned long)tag->tagId);
@@ -752,6 +757,7 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
 
   if (!v.is<JsonObjectConst>()) SKIP("not an object");
   if (idV.isNull()) SKIP("missing tagId");
+  if (idTooLarge) SKIP("tagId above 2147483647");
   if (!idValid) SKIP("invalid tagId");
 
   JsonVariantConst dtV = v["dataType"];

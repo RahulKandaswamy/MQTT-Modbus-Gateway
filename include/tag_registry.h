@@ -13,7 +13,9 @@ sys_status_t tag_registry_init(uint16_t capacity);
  * tag->name/unit/topic (malloc'd) and frees them later; on error the caller
  * still owns them. */
 sys_status_t tag_registry_add(const tag_config_t* tag);
-const tag_config_t* tag_find_by_id(uint16_t tagId);
+/* Full 32-bit compare (tag IDs go up to TAG_ID_MAX; a uint16_t parameter
+ * truncated them and IDs above 65535 were never found). */
+const tag_config_t* tag_find_by_id(uint32_t tagId);
 const tag_config_t* tag_find_by_name(const char* name);
 const tag_config_t* tag_find_by_topic(const char* topic);
 const tag_config_t* tag_get_at(uint16_t index);
