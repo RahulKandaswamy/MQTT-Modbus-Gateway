@@ -42,6 +42,9 @@ typedef struct{
     const char* clientId;
     bool secure;
     const char* caCert;
+    /* Ignored for the connection, which always uses a clean session (ISS-013,
+     * ADR 0019: no commands queued by the broker while offline). false only
+     * logs a WARN in mqtt_init(). */
     bool cleanSession;
     bool autoReconnect;
     uint16_t keepAlive;
@@ -52,6 +55,9 @@ typedef struct{
     char payload[MQTT_MAX_PAYLOAD_LENGTH];
     uint8_t qos;
     bool retain;
+    /* Publish: payload length. Received (subscriber): received length capped
+     * at MQTT_MAX_PAYLOAD_LENGTH; that value means the payload did not fit and
+     * `payload` holds only its start (rejected, never parsed). */
     size_t len;
 } mqtt_msg_t;
 

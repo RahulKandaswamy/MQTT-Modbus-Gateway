@@ -1,5 +1,5 @@
-#include <ArduinoJson.h>
 #include "subscriber.h"
+#include "subscriber_command.h"
 #include "logger.h"
 #include "protocol_dispatcher.h"
 
@@ -7,6 +7,16 @@
 #include "system_watch.h"
 
 #define MODULE "SUBSCRIBER"
+
+/* mqtt_service's onMessage stores the received length in mqtt_msg_t.len, capped
+ * at MQTT_MAX_PAYLOAD_LENGTH when the payload did not fit; the decoder rejects
+ * every len above SUBSCRIBER_CMD_MAX_PAYLOAD_LEN, so a cut payload is never
+ * parsed. */
+static_assert(SUBSCRIBER_CMD_MAX_PAYLOAD_LEN == MQTT_MAX_PAYLOAD_LENGTH - 1,
+              "decoder limit must be exactly what fits in mqtt_msg_t.payload");
+
+/* Rejected value as JSON text in the log line (truncated). */
+#define SUBSCRIBER_DETAIL_LEN 32
 
 /* Command queue receive timeout of the task loop: how long a stop request can go
  * unnoticed while no command arrives (stop() cannot wake a queue receive). */
@@ -79,6 +89,31 @@ sys_status_t subscriber_post(const mqtt_msg_t *msg){
   return SYS_OK;
 }
 
+// One WARN per ignored/rejected command (ISS-013): tag, reason, value, topic.
+static void log_rejected(const tag_config_t *tag, const char *topic, subscriber_cmd_result_t res,
+                         const char *detail){
+  const char *name = tag->name != NULL ? tag->name : "?";
+  const char *reason = subscriber_cmd_result_str(res);
+  switch(res){
+    case SUBSCRIBER_CMD_IGNORED_RETAINED:
+      LOG_WARN(MODULE, "Command for %s ignored: %s, topic %s", name, reason, topic);
+      break;
+    case SUBSCRIBER_CMD_WRONG_TYPE:
+    case SUBSCRIBER_CMD_NOT_INTEGER:
+    case SUBSCRIBER_CMD_OUT_OF_RANGE:
+      LOG_WARN(MODULE, "Command for %s rejected: %s %s for %s, topic %s", name, detail, reason,
+               subscriber_cmd_type_name(tag->dataType), topic);
+      break;
+    case SUBSCRIBER_CMD_TOO_LONG:
+      LOG_WARN(MODULE, "Command for %s rejected: %s (over %u bytes), topic %s", name, reason,
+               (unsigned)SUBSCRIBER_CMD_MAX_PAYLOAD_LEN, topic);
+      break;
+    default:
+      LOG_WARN(MODULE, "Command for %s rejected: %s, topic %s", name, reason, topic);
+      break;
+  }
+}
+
 // Runs under system_task (ISS-006): tests the task's run flag, never gState,
 // which a quick stop->start sets back to RUNNING.
 static void subscriberTask(void *pv){
@@ -104,65 +139,27 @@ static void subscriberTask(void *pv){
     }
 
     const tag_config_t *tag = tag_find_by_topic(msg.topic);
+    if(tag == NULL){
+      LOG_WARN(MODULE, "Command on unknown topic %s ignored", msg.topic);
+      continue;
+    }
+
+    // All checks (command tag, retained per ADR 0019, payload, type and range)
+    // are in subscriber_command_decode(); nothing reaches the bus otherwise.
     protocol_request_t request = {};
     request.operation = OP_WRITE;
-
-    if(tag == NULL){
-      LOG_WARN(MODULE, "Unknown topic");
-      continue;
-    }
-
-    if(tag->topicType != TAG_TOPIC_TYPE_SUBSCRIBE){
-      LOG_WARN(MODULE, "Topic is not subscribable");
-      continue;
-    }
-
-    if(tag->access != TAG_ACCESS_WRITE_ONLY){ 
-      LOG_WARN(MODULE,"Tag is read only");
-      continue;
-    }
-
-    StaticJsonDocument<128> doc;
-    DeserializationError err = deserializeJson(doc, msg.payload);
-    if(err){
-      LOG_ERROR(MODULE, "Invalid JSON");
-      continue;
-    }
-
-    if(!doc.containsKey("value")){
-      LOG_ERROR(MODULE, "Missing key, value");
-      continue;
-    }
-
-    // (If you add other random write tags in the future, they will fall through here)
     request.tag = tag;
-    switch(tag->dataType){ // Note: changed from valueDataType to dataType
-      case TAG_BOOL:
-        request.value.bv = doc["value"];
-        break;
-      case TAG_UINT16:
-        request.value.u16v = doc["value"];
-        break;
-      case TAG_INT16:
-        request.value.i16v = doc["value"];
-        break;
-      case TAG_UINT32:
-        request.value.u32v = doc["value"];
-        break;
-      case TAG_INT32:
-        request.value.i32v = doc["value"];
-        break;
-      case TAG_FLOAT32:
-        request.value.f32v = doc["value"];
-        break;
-      default: 
-        LOG_ERROR(MODULE, "Unsupported datatype");
-        continue;
+    char detail[SUBSCRIBER_DETAIL_LEN];
+    subscriber_cmd_result_t res = subscriber_command_decode(tag, msg.retain, msg.payload, msg.len,
+                                                            &request.value, detail, sizeof(detail));
+    if(res != SUBSCRIBER_CMD_OK){
+      log_rejected(tag, msg.topic, res, detail);
+      continue;
     }
 
     sys_status_t status = protocol_dispatcher_post(&request);
     if(status != SYS_OK){
-      LOG_ERROR(MODULE, "Dispatch failed");
+      LOG_ERROR(MODULE, "Command for %s not dispatched (%d)", tag->name, (int)status);
       continue;
     }
     LOG_INFO(MODULE, "Command dispatched directly: %s", tag->name);
