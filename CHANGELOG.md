@@ -30,7 +30,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   part, ADR 0021).
 - A tag with a `tagId` above 65535 never received its Modbus replies (16-bit lookup).
 - Two tags on the same topic: only the first command tag was ever written, or a command tag
-  received telemetry. Duplicate topics are now rejected (part of ISS-003).
+  received telemetry. Duplicate topics are now rejected, and so are topics over 127 bytes or
+  with MQTT wildcards `+`/`#`, which loaded but never received a command (part of ISS-003).
 - A filesystem that cannot be mounted is no longer formatted silently: the gateway retries
   once, formats only an unreadable (corrupt) or blank partition, never on other errors, and
   reports it (`config.fsFormatted`, fault "LittleFS unreadable, formatted (config lost)" or

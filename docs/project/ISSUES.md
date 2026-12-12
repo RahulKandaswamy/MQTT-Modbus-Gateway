@@ -57,8 +57,8 @@ disconnects mid multipart upload or stalls (ISS-034).
 duplicate `tagId`, unknown `dataType`, `quantity` mismatch, missing `modbus` block, slaveId
 outside 1..247, invalid address/functionCode, empty topic, out-of-range numbers, over-long
 strings. Duplicate `topic`: done in `fix/iss-013-command-safety` (later duplicate skipped at boot, save
-rejected). Still open: topics with MQTT wildcards (`+`, `#`) are accepted (invalid for
-PUBLISH; a SUBSCRIBE tag never matches); a tag topic equal to the gateway status topic
+rejected); topics over 127 bytes or with `+`/`#` are skipped / rejected too. Still open: a
+NUL inside a JSON topic string cuts the topic instead of rejecting it; a tag topic equal to the gateway status topic
 `<clientId>/MQTT-YT-300` is not detected; function code vs `access` (e.g. a write FC on a
 READ_ONLY tag); missing system fields are filled with defaults without a fault, so a
 truncated file or `{}` reports `config.ok=true` (record at least wifi.ssid, mqtt.broker and
@@ -567,12 +567,21 @@ ERROR names the event (base + id), or is dropped for posters that log themselves
 needing it and `src/tag_registry.cpp` logs through `logger.h`. Done when: the registry builds
 in `[env:native]` and `tag_find_by_id` / `tag_find_by_topic` have tests.
 
-### ISS-051 · modbus, mqtt · low · open
-Leftovers from ISS-013: `modbus_write_request` logs "Write error: %02X - %s" (addRequest
+### ISS-051 · mqtt, modbus · medium · open
+Leftovers from ISS-013. **Medium because of the first point:** PsychicMqttClient 0.2.1
+multipart reassembly (`PsychicMqttClient.cpp` ~532-541) does not check `malloc(total+1)`: a
+message of several MB on any subscribed topic copies into NULL and crashes; if it is retained,
+the gateway crashes after every reboot until safe mode. Mitigation for the delivery: limit the
+message size on each site's broker (README). Fix: patch or fork the library (check the size
+against MQTT_MAX_PAYLOAD_LENGTH before allocating). Also: `modbus_write_request` logs "Write error: %02X - %s" (addRequest
 refused) without the tag name, and an unsupported data type returns SYS_ERR_FAIL with no
 line; PsychicMqttClient 0.2.1 multipart reassembly does not check `malloc` and leaks its
 buffers on a disconnect mid-message (library, `PsychicMqttClient.cpp` ~532-541); single-part
-payloads are copied onto the esp-mqtt task stack (~1 KB VLA, library).
+payloads are copied onto the esp-mqtt task stack (~1 KB VLA, library); the written value in
+the Modbus write log comes from a FIFO that assumes eModbus calls back once per request in
+order (true for ModbusClientRTU 1.7.6; a mismatch shows "?", logging only); measure the
+subscriber task stack high-water mark after the first command on hardware (decoder adds two
+JsonDocuments); "Subscriber not running" WARN is per message during a stop.
 ---
 
 ## Planned features

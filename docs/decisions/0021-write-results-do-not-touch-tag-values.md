@@ -18,10 +18,12 @@ gap until ISS-009.
 - Write requests carry `MODBUS_TOKEN_WRITE_BIT` (0x80000000) in the eModbus token; reads use
   the tag ID. Tag IDs are capped at `TAG_ID_MAX` (2147483647) so the bit is free.
 - A reply or error for a write token posts **nothing** to acquisition: the tag keeps its read
-  value, valid flag, timestamp and pending read. The result is logged: INFO "Write to <tag>
-  confirmed by slave N" for the echo, WARN "Write to <tag> failed: ..." for an exception, a
-  timeout or an unexpected reply; at most one line per tag per second each, on limiters
-  separate from the read errors, so a failure is never hidden by confirmations or reads.
+  value, valid flag, timestamp and pending read. The result is logged with the written value:
+  INFO "Write <value> to <tag> confirmed by slave N" for the echo, WARN "Write <value> to <tag>
+  failed: ..." for an exception, a timeout or an unexpected reply. Up to 5 lines per tag per
+  second, separate from the read errors; results beyond that are counted and reported on the
+  tag's next line, and a hidden failure with no later line is written as a summary from the
+  dispatcher's health pass, so a failure is never the silent last event.
 - Slave health (ADR 0015) is unchanged: a write timeout or exception still counts for or
   against the slave exactly like a read.
 - Acknowledgements over MQTT are not part of this decision (Q-003, ISS-009).

@@ -113,7 +113,7 @@ Supported values: `topicType` PUBLISH | SUBSCRIBE; `access` READ_ONLY | WRITE_ON
 
 A tag is loaded only if it is valid; otherwise it is skipped and the reason is reported
 (see below). Required: `tagId` (unique integer, 0..2147483647; the top bit is reserved), `dataType`, a non-empty
-`topic` (unique among tags, case-sensitive; a later tag with the same topic is skipped), and for `source` MODBUS a `modbus` object with `slaveId` 1..247 (default 1),
+`topic` (unique among tags, case-sensitive, at most 127 bytes, no `+` or `#`; a later tag with the same topic is skipped), and for `source` MODBUS a `modbus` object with `slaveId` 1..247 (default 1),
 `address` 0..65535 and `functionCode` 0..255. `quantity` defaults from the data type
 (1 for BOOL/UINT16/INT16/STRING, 2 for UINT32/INT32/FLOAT32); an explicit value must match
 the type. Unknown `topicType`, `access`, `source` or `wordOrder` values fall back to the
@@ -134,10 +134,17 @@ connection is always a clean session; `mqtt.cleanSession` is ignored), and the v
 match the tag type: BOOL `true`/`false` or `0`/`1`; integer types an integer in range (`5.0`
 is accepted as 5, `5.5` and `70000` for UINT16 are rejected); FLOAT32 a finite number in float
 range. Strings, `null`, duplicate `"value"` keys and payloads over 511 bytes are rejected.
-Every ignored or rejected command logs one WARN with the tag, the reason and the topic; the
-result of a write logs "Write to <tag> confirmed by slave N" or "Write to <tag> failed: ...".
-A failed write does not change the tag's read value. There is no acknowledgement over MQTT
-yet (Q-003).
+Every ignored or rejected command logs one WARN with the tag, the reason and the topic (at
+most 3 per tag per 10 s; the rest is counted and reported on the next line or as a summary).
+The result of a write logs "Write <value> to <tag> confirmed by slave N" or "Write <value> to
+<tag> failed: ..." (at most 5 per tag per second; a failure is never the silent last line). A
+failed write does not change the tag's read value. There is no acknowledgement over MQTT yet
+(Q-003).
+
+**Broker setting for every site:** limit the MQTT message size on the broker (Mosquitto:
+`message_size_limit 4096` in `mosquitto.conf`). The MQTT library in the firmware does not check
+its memory allocation for very large messages (ISS-051): a message of several MB on a command
+topic can crash the gateway, and a retained one would crash it after every reboot.
 
 ### When configuration is missing or invalid
 
