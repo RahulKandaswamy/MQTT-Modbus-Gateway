@@ -186,64 +186,6 @@ void test_route_write_echo_frame_confirms(void) {
                                                                      TAG_FLOAT32, WORD_CDAB, &v)));
 }
 
-/* ------------------------------------------------------------ write log limit */
-
-void test_write_log_first_line_logged(void) {
-  modbus_write_log_t s = {};
-  uint32_t sup = 99;
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 1000u, &sup));
-  TEST_ASSERT_EQUAL_UINT32(0u, sup);
-}
-
-void test_write_log_same_tag_limited_per_interval(void) {
-  modbus_write_log_t s = {};
-  uint32_t sup = 0;
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 1000u, &sup));
-  TEST_ASSERT_FALSE(modbus_write_log_take(&s, 1u, 1100u, &sup));
-  TEST_ASSERT_FALSE(modbus_write_log_take(&s, 1u, 1999u, &sup));
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 2000u, &sup));
-  TEST_ASSERT_EQUAL_UINT32(2u, sup);
-}
-
-void test_write_log_other_tags_not_hidden(void) {
-  modbus_write_log_t s = {};
-  uint32_t sup = 0;
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 1000u, &sup));
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 2u, 1001u, &sup));
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 3u, 1002u, &sup));
-  TEST_ASSERT_FALSE(modbus_write_log_take(&s, 2u, 1003u, &sup));
-}
-
-void test_write_log_full_table_evicts_oldest(void) {
-  modbus_write_log_t s = {};
-  uint32_t sup = 0;
-  for (uint32_t i = 0; i < MODBUS_WRITE_LOG_SLOTS; i++) {
-    TEST_ASSERT_TRUE(modbus_write_log_take(&s, 100u + i, 1000u + i, &sup));
-  }
-  // A new tag is logged at once and takes the slot of tag 100 (oldest).
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 500u, 1010u, &sup));
-  TEST_ASSERT_EQUAL_UINT32(0u, sup);
-  // Tag 101 is still limited; tag 100 lost its slot, so it is logged again.
-  TEST_ASSERT_FALSE(modbus_write_log_take(&s, 101u, 1011u, &sup));
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 100u, 1012u, &sup));
-}
-
-void test_write_log_millis_wrap(void) {
-  modbus_write_log_t s = {};
-  uint32_t sup = 0;
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 0xFFFFFF00u, &sup));
-  TEST_ASSERT_FALSE(modbus_write_log_take(&s, 1u, 0x00000010u, &sup));
-  TEST_ASSERT_TRUE(modbus_write_log_take(&s, 1u, 0x00000400u, &sup));
-  TEST_ASSERT_EQUAL_UINT32(1u, sup);
-}
-
-void test_write_log_null_state_always_logs(void) {
-  uint32_t sup = 5;
-  TEST_ASSERT_TRUE(modbus_write_log_take(NULL, 1u, 0u, &sup));
-  TEST_ASSERT_EQUAL_UINT32(0u, sup);
-  TEST_ASSERT_TRUE(modbus_write_log_take(NULL, 1u, 0u, NULL));
-}
-
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_token_read_is_tag_id);
@@ -265,11 +207,5 @@ int main(int, char**) {
   RUN_TEST(test_route_write_exception_frame);
   RUN_TEST(test_route_write_garbage_reply_posts_nothing);
   RUN_TEST(test_route_write_echo_frame_confirms);
-  RUN_TEST(test_write_log_first_line_logged);
-  RUN_TEST(test_write_log_same_tag_limited_per_interval);
-  RUN_TEST(test_write_log_other_tags_not_hidden);
-  RUN_TEST(test_write_log_full_table_evicts_oldest);
-  RUN_TEST(test_write_log_millis_wrap);
-  RUN_TEST(test_write_log_null_state_always_logs);
   return UNITY_END();
 }

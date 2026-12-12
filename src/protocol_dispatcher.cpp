@@ -39,7 +39,7 @@
 
 /* modbus_report_health() once per loop pass (ISS-010): microseconds, or on
  * the rare pass that posts a bus-level event or writes a deferred slave line
- * at most MODBUS_BUS_EVENT_MAX_MS (0.9 s); the receive wait of that pass is
+ * or a write summary line (ISS-009; one line either way) at most MODBUS_BUS_EVENT_MAX_MS (0.9 s); the receive wait of that pass is
  * shortened by as much, so both together never exceed DISPATCHER_RX_TIMEOUT_MS. */
 #define DISPATCHER_RX_AFTER_BUS_EVENT_MS (DISPATCHER_RX_TIMEOUT_MS - MODBUS_BUS_EVENT_MAX_MS)
 
@@ -240,8 +240,9 @@ static void protocolDispatcherTask(void *pv){
     // silence. Runs at least once per DISPATCHER_LONGEST_GAP_MS.
     modbus_check_liveness();
 
-    // Bus-level Modbus event (ISS-010: all slaves down / one back) or one
-    // deferred slave line, here rather than on the eModbus worker. If it
+    // Bus-level Modbus event (ISS-010: all slaves down / one back), one
+    // deferred slave line, or one write summary line (failed writes left out
+    // by the burst limit, ISS-009), here rather than on the eModbus worker. If it
     // posted or logged, it may have blocked: the receive below waits that
     // much less (DISPATCHER_RX_AFTER_BUS_EVENT_MS), so the gap does not grow.
     const uint32_t rxWaitMs = modbus_report_health() ? DISPATCHER_RX_AFTER_BUS_EVENT_MS

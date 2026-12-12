@@ -9,6 +9,7 @@
 #include "modbus_liveness.h"   // "worker hung" rule (host-tested, ISS-043)
 #include "modbus_health.h"     // per-slave health (host-tested, ISS-010)
 #include "modbus_token.h"      // read / write tokens, reply routing (host-tested, ISS-009)
+#include "modbus_write_log.h"  // write result lines: values, limit (host-tested, ISS-009)
 #include "system_events.h"
 #include "event_service.h"
 #include "system_health.h"     // system_restart()
@@ -65,13 +66,16 @@ static portMUX_TYPE gHealthMux = portMUX_INITIALIZER_UNLOCKED;
 static tag_runtime_limit_t gErrorLogLimit;
 static portMUX_TYPE gErrorLogMux = portMUX_INITIALIZER_UNLOCKED;
 
-/* Rate limit of the write result lines (ISS-009, modbus_token.h): one line
- * per tag per MODBUS_WRITE_LOG_INTERVAL_MS, separate from the read limiters
- * above so a failed command is always visible; one table for confirmations,
- * one for failures (a confirmation never hides a failure). eModbus worker
- * only, under gWriteLogMux (O(MODBUS_WRITE_LOG_SLOTS) compares). */
-static modbus_write_log_t gWriteOkLog;
-static modbus_write_log_t gWriteFailLog;
+/* Write result lines (ISS-009, modbus_write_log.h): the values of the writes
+ * still waiting for their reply (in queue order), and the per-tag line limit
+ * (burst of MODBUS_WRITE_LOG_BURST per MODBUS_WRITE_LOG_INTERVAL_MS, separate
+ * from the read limiters above; a failure left out is reported by the tag's
+ * next line or by modbus_report_health, so it is never the silent last event).
+ * Written by the dispatcher task (modbus_write_request: values; the flush in
+ * modbus_report_health) and the eModbus worker (results): always under
+ * gWriteLogMux, for one modbus_write_* call (O(slots)); logging outside it. */
+static modbus_write_values_t gWriteValues;
+static modbus_write_log_t gWriteLog;
 static portMUX_TYPE gWriteLogMux = portMUX_INITIALIZER_UNLOCKED;
 
 /* Bus event state (modbus_health.h), dispatcher task only (modbus_report_health). */
@@ -237,22 +241,40 @@ static unsigned tag_slave_for_log(const tag_config_t* tag){
                                                            : 0u;
 }
 
-/* Records one write result line of tagId on `table`; true if it should be
- * logged now (modbus_write_log_take, one line per tag per second). */
-static bool write_log_take(modbus_write_log_t* table, uint32_t tagId, uint32_t* suppressed){
+/* eModbus worker: ends the oldest outstanding write (its value goes to
+ * *value; called for every write reply, also of an unknown tag, so the value
+ * order stays aligned) and decides whether its line is logged
+ * (modbus_write_log.h). failCode: eModbus error, or a modbus_decode_result_t
+ * if failIsDecode. One spinlock. */
+static modbus_write_line_t write_result(uint32_t tagId, bool failed, uint8_t failCode,
+                                        bool failIsDecode, modbus_write_value_t* value){
   const uint32_t now = millis();
   portENTER_CRITICAL(&gWriteLogMux);
-  const bool report = modbus_write_log_take(table, tagId, now, suppressed);
+  *value = modbus_write_values_result(&gWriteValues, tagId);
+  const modbus_write_line_t line =
+      modbus_write_log_result(&gWriteLog, tagId, failed, value, failCode, failIsDecode, now);
   portEXIT_CRITICAL(&gWriteLogMux);
-  return report;
+  return line;
+}
+
+/* Text of an eModbus error code or decode result for a write line. */
+static void write_fail_text(uint8_t failCode, bool failIsDecode, char* buf, size_t len){
+  if(failIsDecode){
+    snprintf(buf, len, "unexpected reply (%s)",
+             modbus_decode_result_name((modbus_decode_result_t)failCode));
+  }
+  else {
+    snprintf(buf, len, "Modbus error %02X - %s", (unsigned)failCode,
+             (const char*)ModbusError((Error)failCode));
+  }
 }
 
 /* eModbus worker task (a callback: no blocking beyond the bounded logger).
  * The token says read or write (ISS-009, modbus_token.h): a read reply goes
  * to acquisition (value or failure); a write reply is only logged (one INFO
- * line for the echo, one WARN line for anything else) and posts nothing, so
- * the tag keeps its read value and its pending read. Both count for the
- * slave's health. */
+ * line for the echo, one WARN line for anything else, with the written value;
+ * limit in modbus_write_log.h) and posts nothing, so the tag keeps its read
+ * value and its pending read. Both count for the slave's health. */
 void on_modbus_data(ModbusMessage response, uint32_t token){
   note_progress(millis());  // any reply, even for an unknown token, is progress
 
@@ -260,6 +282,12 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
   const uint32_t tagId = modbus_token_tag_id(token);
   const tag_config_t* tag = tag_find_by_id(tagId);
   if(tag == NULL){
+    if(isWrite){
+      // Still ends the oldest outstanding write (keeps the value order).
+      portENTER_CRITICAL(&gWriteLogMux);
+      (void)modbus_write_values_result(&gWriteValues, tagId);
+      portEXIT_CRITICAL(&gWriteLogMux);
+    }
     LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu (%s)", (unsigned long)tagId,
               isWrite ? "write" : "read");
     return;
@@ -283,21 +311,26 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
   if(route == MODBUS_REPLY_WRITE_CONFIRMED || route == MODBUS_REPLY_WRITE_FAILED){
     // A write result is not a read value: nothing goes to acquisition.
     // Reporting it over MQTT waits for Q-003.
-    uint32_t suppressed = 0;
-    if(route == MODBUS_REPLY_WRITE_CONFIRMED){
-      if(write_log_take(&gWriteOkLog, tagId, &suppressed)){
-        LOG_INFO(MODULE, "Write to %s confirmed by slave %u (%lu more for this tag in the last s)",
-                 tag->name, tag_slave_for_log(tag), (unsigned long)suppressed);
-      }
+    const bool failed = (route == MODBUS_REPLY_WRITE_FAILED);
+    modbus_write_value_t written;
+    const modbus_write_line_t line = write_result(tagId, failed, (uint8_t)res, true, &written);
+    if(!line.log) return;  // counted: the next line or the flush reports it
+    char valueText[MODBUS_WRITE_VALUE_TEXT_MAX];
+    char notLogged[MODBUS_WRITE_NOT_LOGGED_TEXT_MAX];
+    (void)modbus_write_value_text(&written, valueText, sizeof(valueText));
+    (void)modbus_write_not_logged_text(line.notLoggedFail, line.notLoggedOk,
+                                       line.lastNotLoggedFailed, notLogged, sizeof(notLogged));
+    if(!failed){
+      LOG_INFO(MODULE, "Write %s to %s confirmed by slave %u%s", valueText, tag->name,
+               tag_slave_for_log(tag), notLogged);
     }
-    else if(write_log_take(&gWriteFailLog, tagId, &suppressed)){
+    else {
       // E.g. a reply with another function code or a read-shaped reply: the
       // write is not confirmed, and no value is taken from it.
-      LOG_WARN(MODULE, "Write to %s failed: unexpected reply from slave %u (%s, %u bytes, fc %02X) "
-               "(%lu more for this tag in the last s)",
-               tag->name, tag_slave_for_log(tag), modbus_decode_result_name(res),
+      LOG_WARN(MODULE, "Write %s to %s failed: unexpected reply from slave %u (%s, %u bytes, fc %02X)%s",
+               valueText, tag->name, tag_slave_for_log(tag), modbus_decode_result_name(res),
                (unsigned)response.size(), (unsigned)(response.size() >= 2 ? response[1] : 0),
-               (unsigned long)suppressed);
+               notLogged);
     }
     return;
   }
@@ -344,9 +377,10 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
  * exception is final and invalidates the tag) and logs one ERROR line per
  * MODBUS_ERROR_LOG_INTERVAL_MS for all tags (ISS-046). A write (ISS-009):
  * posts nothing (the tag keeps its read value, valid flag, timestamp and
- * pending read) and logs one WARN line, limited per tag only
- * (MODBUS_WRITE_LOG_INTERVAL_MS), so a failed command is always visible.
- * Posts no events. */
+ * pending read) and logs one WARN line with the written value, limited per
+ * tag only (burst, modbus_write_log.h): a line left out is reported by the
+ * tag's next line or by modbus_report_health, so a failed command is always
+ * visible. Posts no events. */
 void on_modbus_error(Error error, uint32_t token) {
   note_progress(millis());  // a timeout or exception still ends a request
 
@@ -360,12 +394,17 @@ void on_modbus_error(Error error, uint32_t token) {
   uint32_t suppressed = 0;
 
   if(modbus_reply_route_error(isWrite) == MODBUS_REPLY_WRITE_FAILED){
-    if(write_log_take(&gWriteFailLog, tagId, &suppressed)){
-      LOG_WARN(MODULE, "Write to %s (tag ID %lu, slave %u) failed: Modbus error %02X - %s "
-               "(%lu more for this tag in the last s)",
-               name, (unsigned long)tagId, tag_slave_for_log(tag), (unsigned)code,
-               (const char*)ModbusError(error), (unsigned long)suppressed);
-    }
+    modbus_write_value_t written;
+    const modbus_write_line_t line = write_result(tagId, true, code, false, &written);
+    if(!line.log) return;  // counted: the next line or the flush reports it
+    char valueText[MODBUS_WRITE_VALUE_TEXT_MAX];
+    char notLogged[MODBUS_WRITE_NOT_LOGGED_TEXT_MAX];
+    (void)modbus_write_value_text(&written, valueText, sizeof(valueText));
+    (void)modbus_write_not_logged_text(line.notLoggedFail, line.notLoggedOk,
+                                       line.lastNotLoggedFailed, notLogged, sizeof(notLogged));
+    LOG_WARN(MODULE, "Write %s to %s (tag ID %lu, slave %u) failed: Modbus error %02X - %s%s",
+             valueText, name, (unsigned long)tagId, tag_slave_for_log(tag), (unsigned)code,
+             (const char*)ModbusError(error), notLogged);
     return;
   }
 
@@ -563,6 +602,30 @@ uint32_t modbus_slave_generation(void){
   return gen;
 }
 
+/* Dispatcher task (modbus_report_health): at most one summary line for a tag
+ * whose failed writes were left out by the burst limit and no line followed
+ * (modbus_write_log_take_flush), so a failure is never the silent last
+ * event. True if a line was written. */
+static bool report_write_flush(uint32_t now){
+  modbus_write_flush_t f;
+  portENTER_CRITICAL(&gWriteLogMux);
+  const bool got = modbus_write_log_take_flush(&gWriteLog, now, &f);
+  portEXIT_CRITICAL(&gWriteLogMux);
+  if(!got) return false;
+
+  const tag_config_t* tag = tag_find_by_id(f.tagId);  // registry: read-only after boot
+  char valueText[MODBUS_WRITE_VALUE_TEXT_MAX];
+  char failText[80];
+  (void)modbus_write_value_text(&f.failValue, valueText, sizeof(valueText));
+  write_fail_text(f.failCode, f.failIsDecode, failText, sizeof(failText));
+  LOG_WARN(MODULE, "Write to %s (tag ID %lu, slave %u): %lu failed and %lu confirmed writes not "
+           "logged since the last line for this tag, the last one %s; last failure: write %s, %s",
+           (tag != NULL && tag->name != NULL) ? tag->name : "?", (unsigned long)f.tagId,
+           tag_slave_for_log(tag), (unsigned long)f.notLoggedFail, (unsigned long)f.notLoggedOk,
+           f.lastNotLoggedFailed ? "failed" : "confirmed", valueText, failText);
+  return true;
+}
+
 bool modbus_report_health(void){
   if(!gInitialized) return false;
 
@@ -601,7 +664,7 @@ bool modbus_report_health(void){
   portENTER_CRITICAL(&gHealthMux);
   const bool got = modbus_health_take_deferred_log(&gHealth, now, &l);
   portEXIT_CRITICAL(&gHealthMux);
-  if(!got) return false;
+  if(!got) return report_write_flush(now);
   if(l.down){
     LOG_WARN(MODULE, "Slave %u is DOWN (last failure: %s, %s; %u changes not logged)",
              (unsigned)l.slaveId, fail_kind_text(l.failKind), modbus_health_error_name(l.failCode),
@@ -775,24 +838,33 @@ sys_status_t modbus_write_request(const protocol_request_t* request){
     return SYS_ERR_INVALID_PARAM;
   }
 
+  const uint8_t fc = cfg->functionCode;
   Error err;
-  if(cfg->functionCode == 0x06){
+  if(fc == 0x05 || fc == 0x06 || fc == 0x10){
     sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
     if(lockSt != SYS_OK) return lockSt;
-    err = modbus.addRequest(token, cfg->slaveId, 0x06, cfg->address, regs[0]);
-    if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
-  }
-  else if(cfg->functionCode == 0x10){
-    sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
-    if(lockSt != SYS_OK) return lockSt;
-    err = modbus.addRequest(token, cfg->slaveId, 0x10, cfg->address, cfg->quantity, cfg->quantity * 2, regs);
-    if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
-  }
-  else if(cfg->functionCode == 0x05){
-    sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
-    if(lockSt != SYS_OK) return lockSt;
-    uint16_t coilValue = request->value.bv ? 0xFF00 : 0x0000;
-    err = modbus.addRequest(token, cfg->slaveId, 0x05, cfg->address, coilValue);
+    // The value for the result line (modbus_write_log.h), recorded under the
+    // Modbus mutex so the record order is the queue order; taken back if
+    // eModbus refuses the request (no reply will come for it).
+    portENTER_CRITICAL(&gWriteLogMux);
+    modbus_write_values_sent(&gWriteValues, request->tag->tagId, request->tag->dataType,
+                             &request->value);
+    portEXIT_CRITICAL(&gWriteLogMux);
+    if(fc == 0x06){
+      err = modbus.addRequest(token, cfg->slaveId, 0x06, cfg->address, regs[0]);
+    }
+    else if(fc == 0x10){
+      err = modbus.addRequest(token, cfg->slaveId, 0x10, cfg->address, cfg->quantity, cfg->quantity * 2, regs);
+    }
+    else {
+      uint16_t coilValue = request->value.bv ? 0xFF00 : 0x0000;
+      err = modbus.addRequest(token, cfg->slaveId, 0x05, cfg->address, coilValue);
+    }
+    if(err != SUCCESS){
+      portENTER_CRITICAL(&gWriteLogMux);
+      modbus_write_values_unsent(&gWriteValues);
+      portEXIT_CRITICAL(&gWriteLogMux);
+    }
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else{

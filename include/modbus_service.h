@@ -128,7 +128,10 @@ uint32_t modbus_slave_generation(void);
  *    MODBUS_BUS_EVENT_RETRY_MS, nothing is posted at boot while the bus is up;
  *  - otherwise at most one deferred slave line: a slave whose UP/DOWN changes
  *    were left out by the per-slave log limit, with its current state and the
- *    number left out.
+ *    number left out;
+ *  - otherwise at most one write summary line (ISS-009, modbus_write_log.h):
+ *    a tag whose failed writes were left out by the burst limit and no later
+ *    line of that tag reported them.
  * Returns true if it posted or logged (it may then have blocked up to
  * MODBUS_BUS_EVENT_MAX_MS), false otherwise (microseconds).
  * Call from the protocol dispatcher task only (its bus event state is not
