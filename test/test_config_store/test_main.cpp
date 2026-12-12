@@ -1414,6 +1414,27 @@ void test_reject_text_tag_id_above_max(void) {
       "[{\"tagId\":2147483648,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]",
       "tag[0]: tagId above 2147483647");
 }
+// ISS-003: a duplicate topic rejects the save (strict), text without outcome.
+void test_reject_text_tag_duplicate_topic(void) {
+  assert_tags_rejected_exact("[" TAG(1, "plant/cmd", "TAG_UINT16") "," TAG(2, "plant/cmd",
+                                                                          "TAG_UINT16") "]",
+                             "tag 2: duplicate topic");
+  TEST_ASSERT_EQUAL_UINT16(1, result.faultTotal);
+  TEST_ASSERT_EQUAL_UINT16(1, result.tagsSkipped);
+}
+void test_reject_text_tag_duplicate_topic_publish_and_subscribe(void) {
+  assert_tags_rejected_exact(
+      "[" TAG(1, "plant/t", "TAG_UINT16") ","
+      "{\"tagId\":2,\"topic\":\"plant/t\",\"topicType\":\"SUBSCRIBE\",\"access\":\"READ_WRITE\","
+      "\"dataType\":\"TAG_UINT16\",\"modbus\":{\"functionCode\":6}}]",
+      "tag 2: duplicate topic");
+}
+void test_commit_tags_topics_differing_in_case_accepted(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  const char* upload = "[" TAG(1, "Plant/T", "TAG_UINT16") "," TAG(2, "plant/t", "TAG_UINT16") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(upload));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+}
 void test_reject_text_tags_bad_json(void) {
   assert_tags_rejected_exact("[{", "tag_config.json: bad JSON (IncompleteInput)");
 }
@@ -2025,6 +2046,9 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_tag_unknown_word_order);
   RUN_TEST(test_reject_text_tag_accept_retained_not_boolean);
   RUN_TEST(test_reject_text_tag_id_above_max);
+  RUN_TEST(test_reject_text_tag_duplicate_topic);
+  RUN_TEST(test_reject_text_tag_duplicate_topic_publish_and_subscribe);
+  RUN_TEST(test_commit_tags_topics_differing_in_case_accepted);
   RUN_TEST(test_reject_text_tags_bad_json);
   RUN_TEST(test_reject_text_tags_root_not_array);
   RUN_TEST(test_reject_text_tags_empty);

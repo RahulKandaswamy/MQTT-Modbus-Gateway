@@ -152,6 +152,10 @@ typedef struct {
   char password[CONFIG_MQTT_PASS_LEN];
   char clientId[CONFIG_MQTT_CLIENT_ID_LEN];
   bool secure;
+  /* Parsed, saved and returned by GET /api/config for compatibility, but
+   * ignored for the connection: the gateway always connects with a clean
+   * session, so commands queued while it was offline are never delivered
+   * (ADR 0019). Default true; false only makes mqtt_init log a warning. */
   bool cleanSession;
   bool autoReconnect;
   uint16_t keepAlive;           /* 0..65535 */
@@ -246,7 +250,11 @@ typedef struct {
  * and the reason); unknown topicType/access/source/wordOrder keep the
  * default with a fault. A missing modbus.quantity is derived from dataType
  * (BOOL/UINT16/INT16 1, UINT32/INT32/FLOAT32 2, STRING 1). A missing or
- * null acceptRetained is false; a non-boolean one skips the tag. Zero valid tags
+ * null acceptRetained is false; a non-boolean one skips the tag.
+ * tagId and topic are unique among the kept tags: the first tag wins, a later
+ * one with the same tagId is skipped with "tag <id>: duplicate tagId,
+ * skipped", one with the same topic (exact, case-sensitive) with "tag <id>:
+ * duplicate topic, skipped" (tagId reported if both repeat). Zero valid tags
  * is a valid result. Sets status->tagsLoaded = out->count.
  * Strings in out->tags[i] are owned by the list until moved out (set the
  * pointers to NULL after handing them over, e.g. to tag_registry_add()).

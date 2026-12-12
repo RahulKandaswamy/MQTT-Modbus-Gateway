@@ -60,7 +60,7 @@ static void assert_system_defaults(void) {
   TEST_ASSERT_EQUAL_STRING("1234", sys.mqtt.password);
   TEST_ASSERT_EQUAL_STRING("abcd", sys.mqtt.clientId);
   TEST_ASSERT_FALSE(sys.mqtt.secure);
-  TEST_ASSERT_FALSE(sys.mqtt.cleanSession);
+  TEST_ASSERT_TRUE(sys.mqtt.cleanSession);  // ignored, always clean (ADR 0019)
   TEST_ASSERT_TRUE(sys.mqtt.autoReconnect);
   TEST_ASSERT_EQUAL_UINT16(120, sys.mqtt.keepAlive);
 
@@ -238,6 +238,23 @@ void test_system_shipped_file_parses_without_faults(void) {
   TEST_ASSERT_EQUAL_STRING("your_ssid", sys.wifi.ssid);
   TEST_ASSERT_EQUAL_UINT16(1883, sys.mqtt.port);
   TEST_ASSERT_EQUAL(CONFIG_SERIAL_8N1, sys.modbus.serialConfig);
+  // ADR 0019: the connection is always clean; the shipped file must not make
+  // every default boot log the "cleanSession false ignored" warning.
+  TEST_ASSERT_TRUE(sys.mqtt.cleanSession);
+}
+
+// mqtt.cleanSession: default true (ADR 0019), but an explicit false from an
+// existing file or the portal is still parsed without a fault.
+void test_system_clean_session_default_true(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"mqtt\":{\"broker\":\"b\"}}"));
+  TEST_ASSERT_TRUE(sys.mqtt.cleanSession);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_system_clean_session_false_still_parsed(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_sys("{\"mqtt\":{\"cleanSession\":false}}"));
+  TEST_ASSERT_FALSE(sys.mqtt.cleanSession);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
 }
 
 // ------------------------------------------------------------ system: content
@@ -1031,6 +1048,111 @@ void test_tags_skip_duplicate_tag_id_keeps_first(void) {
   TEST_ASSERT_EQUAL_STRING("a", list.tags[0].topic);  // first one kept
 }
 
+// ---------------------------------------------- tags: duplicate topic (ISS-003)
+// The subscriber finds a command tag by topic (first match), so topics must be
+// unique: first tag wins, later duplicates are skipped.
+
+#define TAG_SUB(id, topic)                                                   \
+  "{\"tagId\":" #id ",\"name\":\"S" #id "\",\"topic\":\"" topic "\","        \
+  "\"topicType\":\"SUBSCRIBE\",\"source\":\"MODBUS\",\"access\":\"READ_WRITE\"," \
+  "\"dataType\":\"TAG_UINT16\",\"modbus\":{\"slaveId\":2,\"address\":" #id "," \
+  "\"functionCode\":6}}"
+
+static void assert_two_tags_second_skipped(const char* first, const char* second,
+                                           const char* exactFault) {
+  char json[1024];
+  snprintf(json, sizeof(json), "[%s,%s]", first, second);
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT32(1, list.tags[0].tagId);  // first one kept
+  TEST_ASSERT_EQUAL_UINT16(1, st.tagsLoaded);
+  TEST_ASSERT_EQUAL_UINT16(1, st.tagsSkipped);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING(exactFault, st.faults[0]);
+}
+
+void test_tags_skip_duplicate_topic_two_publish(void) {
+  assert_skipped_with(TAG_OK(2, "a"), "tag 2: duplicate topic");
+  TEST_ASSERT_EQUAL_STRING("tag 2: duplicate topic, skipped", st.faults[0]);
+}
+
+void test_tags_skip_duplicate_topic_publish_then_subscribe(void) {
+  assert_two_tags_second_skipped(TAG_OK(1, "plant/t1"), TAG_SUB(2, "plant/t1"),
+                                 "tag 2: duplicate topic, skipped");
+  TEST_ASSERT_EQUAL(TAG_TOPIC_TYPE_PUBLISH, list.tags[0].topicType);
+}
+
+void test_tags_skip_duplicate_topic_subscribe_then_publish(void) {
+  assert_two_tags_second_skipped(TAG_SUB(1, "plant/cmd"), TAG_OK(2, "plant/cmd"),
+                                 "tag 2: duplicate topic, skipped");
+  TEST_ASSERT_EQUAL(TAG_TOPIC_TYPE_SUBSCRIBE, list.tags[0].topicType);
+}
+
+void test_tags_skip_duplicate_topic_two_subscribe(void) {
+  assert_two_tags_second_skipped(TAG_SUB(1, "plant/cmd"), TAG_SUB(2, "plant/cmd"),
+                                 "tag 2: duplicate topic, skipped");
+  TEST_ASSERT_EQUAL_STRING("plant/cmd", list.tags[0].topic);
+}
+
+// MQTT topics are case-sensitive; prefixes and a trailing '/' are other topics.
+void test_tags_topics_differing_in_case_or_suffix_are_kept(void) {
+  const char* json = "[" TAG_OK(1, "Plant/T") "," TAG_OK(2, "plant/t") "," TAG_OK(3, "plant/t/")
+                     "," TAG_OK(4, "plant") "," TAG_SUB(5, "PLANT/T") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(5, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+// Both repeated: reported as duplicate tagId (checked first), one fault.
+void test_tags_duplicate_tag_id_and_topic_reports_tag_id(void) {
+  assert_two_tags_second_skipped(TAG_OK(1, "a"), TAG_SUB(1, "a"),
+                                 "tag 1: duplicate tagId, skipped");
+}
+
+// Only kept tags reserve a topic: a skipped tag does not block a later one.
+void test_tags_skipped_tag_does_not_reserve_topic(void) {
+  const char* json =
+      "[{\"tagId\":1,\"topic\":\"x\",\"modbus\":{}}," TAG_OK(2, "x") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT32(2, list.tags[0].tagId);
+  TEST_ASSERT_EQUAL_STRING("tag 1: missing dataType, skipped", st.faults[0]);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+}
+
+// "t/122789" and "t/339192" have the same 32-bit FNV-1a hash (the pre-filter
+// of the check): different topics must still both be kept.
+void test_tags_topic_hash_collision_is_not_a_duplicate(void) {
+  const char* json = "[" TAG_OK(1, "t/122789") "," TAG_OK(2, "t/339192") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(2, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+// Many tags: every distinct topic kept, every repeat (anywhere) skipped.
+void test_tags_duplicate_topics_among_many_tags(void) {
+  enum { N = 600 };
+  static char json[N * 240 + 64];
+  size_t pos = 0;
+  json[pos++] = '[';
+  for (int i = 0; i < N; i++) {
+    // Tags 400..599 repeat the topics of tags 0..199.
+    int topicNo = i < 400 ? i : i - 400;
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+                            "%s{\"tagId\":%d,\"topic\":\"site/gw/tag/%d\",\"source\":\"CAN\","
+                            "\"dataType\":\"TAG_UINT16\"}",
+                            i == 0 ? "" : ",", i, topicNo);
+  }
+  json[pos++] = ']';
+  json[pos] = '\0';
+  TEST_ASSERT_EQUAL(SYS_OK, config_parse_tags(json, pos, &list, &st));
+  TEST_ASSERT_EQUAL_UINT16(400, list.count);
+  TEST_ASSERT_EQUAL_UINT16(200, st.tagsSkipped);
+  TEST_ASSERT_EQUAL_UINT16(200, st.faultTotal);
+  TEST_ASSERT_EQUAL_UINT32(399, list.tags[399].tagId);
+  TEST_ASSERT_EQUAL_STRING("tag 400: duplicate topic, skipped", st.faults[0]);
+}
+
 void test_tags_skip_non_object_entry_by_index(void) {
   assert_skipped_with("42", "tag[1]: not an object");
 }
@@ -1496,6 +1618,8 @@ int main(int, char**) {
   RUN_TEST(test_system_generous_memory_limit_still_parses);
   RUN_TEST(test_system_fallback_one_fault_with_reason);
   RUN_TEST(test_system_shipped_file_parses_without_faults);
+  RUN_TEST(test_system_clean_session_default_true);
+  RUN_TEST(test_system_clean_session_false_still_parsed);
   RUN_TEST(test_system_valid_full_file);
   RUN_TEST(test_system_empty_object_uses_defaults_without_faults);
   RUN_TEST(test_system_portal_empty_password_resets_credentials);
@@ -1573,6 +1697,15 @@ int main(int, char**) {
   RUN_TEST(test_tags_skip_missing_topic);
   RUN_TEST(test_tags_skip_empty_topic);
   RUN_TEST(test_tags_skip_duplicate_tag_id_keeps_first);
+  RUN_TEST(test_tags_skip_duplicate_topic_two_publish);
+  RUN_TEST(test_tags_skip_duplicate_topic_publish_then_subscribe);
+  RUN_TEST(test_tags_skip_duplicate_topic_subscribe_then_publish);
+  RUN_TEST(test_tags_skip_duplicate_topic_two_subscribe);
+  RUN_TEST(test_tags_topics_differing_in_case_or_suffix_are_kept);
+  RUN_TEST(test_tags_duplicate_tag_id_and_topic_reports_tag_id);
+  RUN_TEST(test_tags_skipped_tag_does_not_reserve_topic);
+  RUN_TEST(test_tags_topic_hash_collision_is_not_a_duplicate);
+  RUN_TEST(test_tags_duplicate_topics_among_many_tags);
   RUN_TEST(test_tags_skip_non_object_entry_by_index);
   RUN_TEST(test_tags_skip_missing_tag_id);
   RUN_TEST(test_tags_skip_tag_id_string);
