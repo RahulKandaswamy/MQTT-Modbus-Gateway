@@ -245,7 +245,8 @@ typedef struct {
  * An invalid tag is skipped (status->tagsSkipped++, one fault naming the tag
  * and the reason); unknown topicType/access/source/wordOrder keep the
  * default with a fault. A missing modbus.quantity is derived from dataType
- * (BOOL/UINT16/INT16 1, UINT32/INT32/FLOAT32 2, STRING 1). Zero valid tags
+ * (BOOL/UINT16/INT16 1, UINT32/INT32/FLOAT32 2, STRING 1). A missing or
+ * null acceptRetained is false; a non-boolean one skips the tag. Zero valid tags
  * is a valid result. Sets status->tagsLoaded = out->count.
  * Strings in out->tags[i] are owned by the list until moved out (set the
  * pointers to NULL after handing them over, e.g. to tag_registry_add()).

@@ -93,6 +93,12 @@ typedef struct {
   tag_access_t access;
   tag_type_t dataType;
   tag_source_config_t sourceConfig;
+  /* JSON "acceptRetained" (optional, default false). When true, a command for
+   * this tag delivered with the MQTT retain flag is accepted; false = retained
+   * commands are ignored (ADR 0019). Only meaningful for command tags
+   * (topicType SUBSCRIBE with write access); kept but without effect on
+   * other tags. */
+  bool acceptRetained;
 } tag_config_t;
 
 #endif

@@ -782,6 +782,14 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
     tag->sourceConfig.modbus.wordOrder = parse_word_order(mb["wordOrder"], &unknownWordOrder);
   }
 
+  // Safety-relevant (ADR 0019): a wrong type is not guessed, the tag is
+  // skipped like other wrong-typed tag fields. null = absent. Accepted on
+  // tags that cannot receive commands (no effect there, no fault), like the
+  // modbus fields of a non-MODBUS tag.
+  JsonVariantConst arV = v["acceptRetained"];
+  if (!arV.isNull() && !arV.is<bool>()) SKIP("acceptRetained not a boolean");
+  tag->acceptRetained = arV.isNull() ? false : arV.as<bool>();
+
   const char* topic = str_or_null(v["topic"]);
   if (topic == NULL || topic[0] == '\0') SKIP("missing or empty topic");
 

@@ -1400,6 +1400,14 @@ void test_reject_text_tag_unknown_word_order(void) {
       "\"modbus\":{\"wordOrder\":\"X\"}}]",
       "tag 1: unknown wordOrder");
 }
+// ADR 0019: a non-boolean acceptRetained rejects the save (strict), text
+// without the "skipped" outcome.
+void test_reject_text_tag_accept_retained_not_boolean(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"topicType\":\"SUBSCRIBE\","
+      "\"access\":\"READ_WRITE\",\"modbus\":{},\"acceptRetained\":\"true\"}]",
+      "tag 1: acceptRetained not a boolean");
+}
 void test_reject_text_tags_bad_json(void) {
   assert_tags_rejected_exact("[{", "tag_config.json: bad JSON (IncompleteInput)");
 }
@@ -2009,6 +2017,7 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_tag_unknown_topic_type);
   RUN_TEST(test_reject_text_tag_unknown_access);
   RUN_TEST(test_reject_text_tag_unknown_word_order);
+  RUN_TEST(test_reject_text_tag_accept_retained_not_boolean);
   RUN_TEST(test_reject_text_tags_bad_json);
   RUN_TEST(test_reject_text_tags_root_not_array);
   RUN_TEST(test_reject_text_tags_empty);

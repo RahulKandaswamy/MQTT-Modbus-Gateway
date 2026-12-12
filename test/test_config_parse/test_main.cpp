@@ -1132,6 +1132,76 @@ void test_tags_unknown_enums_keep_default_with_fault(void) {
   TEST_ASSERT_TRUE(fault_contains("tag 5: unknown wordOrder"));
 }
 
+/* ------------------------------------------- acceptRetained (ADR 0019) */
+
+#define CMD_TAG(id, extra)                                                     \
+  "{\"tagId\":" #id ",\"topic\":\"cmd/" #id "\",\"topicType\":\"SUBSCRIBE\","  \
+  "\"access\":\"READ_WRITE\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}" extra "}"
+
+void test_tags_accept_retained_absent_is_false(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[" CMD_TAG(1, "") "]"));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_FALSE(list.tags[0].acceptRetained);
+}
+
+void test_tags_accept_retained_null_is_false(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[" CMD_TAG(1, ",\"acceptRetained\":null") "]"));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_FALSE(list.tags[0].acceptRetained);
+}
+
+void test_tags_accept_retained_true_and_false_parsed(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[" CMD_TAG(1, ",\"acceptRetained\":true") ","
+                                       CMD_TAG(2, ",\"acceptRetained\":false") "]"));
+  TEST_ASSERT_EQUAL_UINT16(2, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_TRUE(list.tags[0].acceptRetained);
+  TEST_ASSERT_FALSE(list.tags[1].acceptRetained);
+}
+
+// No effect on a tag that cannot receive commands: kept, no fault.
+void test_tags_accept_retained_on_publish_tag_kept_without_fault(void) {
+  TEST_ASSERT_EQUAL(SYS_OK,
+                    parse_tags("[{\"tagId\":1,\"topic\":\"t\",\"topicType\":\"PUBLISH\","
+                               "\"access\":\"READ_ONLY\",\"dataType\":\"TAG_UINT16\","
+                               "\"modbus\":{},\"acceptRetained\":true}]"));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+  TEST_ASSERT_TRUE(list.tags[0].acceptRetained);
+}
+
+void test_tags_skip_accept_retained_string(void) {
+  assert_skipped_with(CMD_TAG(9, ",\"acceptRetained\":\"true\""),
+                      "tag 9: acceptRetained not a boolean, skipped");
+}
+
+void test_tags_skip_accept_retained_number(void) {
+  assert_skipped_with(CMD_TAG(9, ",\"acceptRetained\":1"),
+                      "tag 9: acceptRetained not a boolean, skipped");
+}
+
+void test_tags_skip_accept_retained_zero(void) {
+  assert_skipped_with(CMD_TAG(9, ",\"acceptRetained\":0"), "acceptRetained not a boolean");
+}
+
+void test_tags_skip_accept_retained_object(void) {
+  assert_skipped_with(CMD_TAG(9, ",\"acceptRetained\":{}"), "acceptRetained not a boolean");
+}
+
+void test_tags_skip_accept_retained_array(void) {
+  assert_skipped_with(CMD_TAG(9, ",\"acceptRetained\":[true]"), "acceptRetained not a boolean");
+}
+
+// Exact text, the whole fault (pins the outcome suffix strip_outcome removes).
+void test_tags_accept_retained_fault_exact_text(void) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[" CMD_TAG(7, ",\"acceptRetained\":\"yes\"") "]"));
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag 7: acceptRetained not a boolean, skipped", st.faults[0]);
+}
+
 void test_tags_all_invalid_gives_zero_tags(void) {
   TEST_ASSERT_EQUAL(SYS_OK, parse_tags("[{\"tagId\":1},{\"tagId\":2}]"));
   TEST_ASSERT_EQUAL_UINT16(0, list.count);
@@ -1484,6 +1554,16 @@ int main(int, char**) {
   RUN_TEST(test_tags_quantity_rules_per_type);
   RUN_TEST(test_tags_non_modbus_source_needs_no_modbus_object);
   RUN_TEST(test_tags_unknown_enums_keep_default_with_fault);
+  RUN_TEST(test_tags_accept_retained_absent_is_false);
+  RUN_TEST(test_tags_accept_retained_null_is_false);
+  RUN_TEST(test_tags_accept_retained_true_and_false_parsed);
+  RUN_TEST(test_tags_accept_retained_on_publish_tag_kept_without_fault);
+  RUN_TEST(test_tags_skip_accept_retained_string);
+  RUN_TEST(test_tags_skip_accept_retained_number);
+  RUN_TEST(test_tags_skip_accept_retained_zero);
+  RUN_TEST(test_tags_skip_accept_retained_object);
+  RUN_TEST(test_tags_skip_accept_retained_array);
+  RUN_TEST(test_tags_accept_retained_fault_exact_text);
   RUN_TEST(test_tags_all_invalid_gives_zero_tags);
   RUN_TEST(test_tags_strings_are_owned_copies);
   RUN_TEST(test_tags_null_args_rejected);
