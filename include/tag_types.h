@@ -19,6 +19,13 @@
  * skips tags above this value. */
 #define TAG_ID_MAX 0x7FFFFFFFUL
 
+/* Longest tag topic in bytes, without the terminating NUL. The MQTT client
+ * copies a received topic into char[MQTT_MAX_TOPIC_LENGTH] and drops longer
+ * ones (mqtt_rx_copy), so a longer SUBSCRIBE topic would never receive a
+ * command. Must stay equal to MQTT_MAX_TOPIC_LENGTH - 1 (include/mqtt_service.h).
+ * config_parse_tags skips tags with a longer topic. */
+#define TAG_TOPIC_MAX_LEN 127
+
 typedef enum {
   WORD_ABCD = 10,
   WORD_CDAB = 11,

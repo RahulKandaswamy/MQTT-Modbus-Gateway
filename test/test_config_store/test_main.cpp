@@ -1422,6 +1422,22 @@ void test_reject_text_tag_duplicate_topic(void) {
   TEST_ASSERT_EQUAL_UINT16(1, result.faultTotal);
   TEST_ASSERT_EQUAL_UINT16(1, result.tagsSkipped);
 }
+// ISS-003: topic over 127 bytes or with '+'/'#' rejects the save (strict).
+void test_reject_text_tag_topic_too_long(void) {
+  char upload[512];
+  char topic[129];
+  memset(topic, 't', 128);
+  topic[128] = '\0';
+  snprintf(upload, sizeof(upload),
+           "[{\"tagId\":1,\"topic\":\"%s\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]", topic);
+  assert_tags_rejected_exact(upload, "tag 1: topic longer than 127 chars");
+}
+void test_reject_text_tag_topic_wildcard(void) {
+  assert_tags_rejected_exact("[" TAG(1, "plant/+/t", "TAG_UINT16") "]",
+                             "tag 1: topic contains MQTT wildcard (+ or #)");
+  assert_tags_rejected_exact("[" TAG(1, "plant/#", "TAG_UINT16") "]",
+                             "tag 1: topic contains MQTT wildcard (+ or #)");
+}
 void test_reject_text_tag_duplicate_topic_publish_and_subscribe(void) {
   assert_tags_rejected_exact(
       "[" TAG(1, "plant/t", "TAG_UINT16") ","
@@ -2048,6 +2064,8 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_tag_id_above_max);
   RUN_TEST(test_reject_text_tag_duplicate_topic);
   RUN_TEST(test_reject_text_tag_duplicate_topic_publish_and_subscribe);
+  RUN_TEST(test_reject_text_tag_topic_too_long);
+  RUN_TEST(test_reject_text_tag_topic_wildcard);
   RUN_TEST(test_commit_tags_topics_differing_in_case_accepted);
   RUN_TEST(test_reject_text_tags_bad_json);
   RUN_TEST(test_reject_text_tags_root_not_array);

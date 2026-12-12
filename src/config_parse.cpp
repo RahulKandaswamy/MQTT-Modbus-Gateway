@@ -815,6 +815,16 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
 
   const char* topic = str_or_null(v["topic"]);
   if (topic == NULL || topic[0] == '\0') SKIP("missing or empty topic");
+  // Checked before uniqueness, so an invalid topic never reserves a topic.
+  // Longer topics are dropped by the MQTT client on receive (TAG_TOPIC_MAX_LEN).
+  // Counted in bytes, as the client does.
+  static_assert(TAG_TOPIC_MAX_LEN == 127, "update the fault text below");
+  if (strlen(topic) > TAG_TOPIC_MAX_LEN) SKIP("topic longer than 127 chars");
+  // '+' and '#' are filter wildcards: invalid in a PUBLISH topic; a SUBSCRIBE
+  // tag would never match tag_find_by_topic (exact compare), and overlapping
+  // subscriptions can make a broker deliver one command twice. A topic
+  // starting with '$' is allowed (e.g. AWS IoT "$aws/things/..." topics).
+  if (strpbrk(topic, "+#") != NULL) SKIP("topic contains MQTT wildcard (+ or #)");
 
   // Uniqueness against the tags accepted so far: the first one wins, a later
   // duplicate is skipped. Topics (ISS-003, ISS-013): the subscriber resolves

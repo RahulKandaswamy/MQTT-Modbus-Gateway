@@ -1153,6 +1153,125 @@ void test_tags_duplicate_topics_among_many_tags(void) {
   TEST_ASSERT_EQUAL_STRING("tag 400: duplicate topic, skipped", st.faults[0]);
 }
 
+// ------------------------------- tags: topic length and wildcards (ISS-003)
+// The MQTT client drops received topics over TAG_TOPIC_MAX_LEN (127) bytes;
+// '+' and '#' are filter wildcards, never part of a tag topic.
+
+// Parses [TAG_OK(1,"a"), <tag 2 with `topic` and topicType>, TAG_OK(3,"c")].
+static sys_status_t parse_with_topic(const char* topic, const char* topicType) {
+  static char json[2048];
+  snprintf(json, sizeof(json),
+           "[" TAG_OK(1, "a") ",{\"tagId\":2,\"topic\":\"%s\",\"topicType\":\"%s\","
+           "\"access\":\"READ_WRITE\",\"dataType\":\"TAG_UINT16\","
+           "\"modbus\":{\"functionCode\":6}}," TAG_OK(3, "c") "]",
+           topic, topicType);
+  // Several parses per test: start each from the setUp() state.
+  config_tag_list_free(&list);
+  config_status_reset(&st);
+  return parse_tags(json);
+}
+
+static void assert_topic_kept(const char* topic, const char* topicType) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_with_topic(topic, topicType));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(3, list.count, topic);
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(0, st.faultTotal, st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING(topic, list.tags[1].topic);
+}
+
+static void assert_topic_skipped(const char* topic, const char* topicType,
+                                 const char* exactFault) {
+  TEST_ASSERT_EQUAL(SYS_OK, parse_with_topic(topic, topicType));
+  TEST_ASSERT_EQUAL_UINT16_MESSAGE(2, list.count, topic);
+  TEST_ASSERT_EQUAL_UINT32(1, list.tags[0].tagId);
+  TEST_ASSERT_EQUAL_UINT32(3, list.tags[1].tagId);
+  TEST_ASSERT_EQUAL_UINT16(1, st.tagsSkipped);
+  TEST_ASSERT_EQUAL_UINT16(1, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING_MESSAGE(exactFault, st.faults[0], topic);
+}
+
+// "plant/" followed by 'x' up to `len` bytes in total.
+static const char* topic_of_len(size_t len) {
+  static char buf[256];
+  memset(buf, 'x', sizeof(buf));
+  memcpy(buf, "plant/", 6);
+  buf[len] = '\0';
+  return buf;
+}
+
+static const char* const kTooLong = "tag 2: topic longer than 127 chars, skipped";
+static const char* const kWildcard = "tag 2: topic contains MQTT wildcard (+ or #), skipped";
+
+void test_tags_topic_127_bytes_kept(void) {
+  TEST_ASSERT_EQUAL(127, TAG_TOPIC_MAX_LEN);
+  assert_topic_kept(topic_of_len(127), "PUBLISH");
+  TEST_ASSERT_EQUAL_size_t(127, strlen(list.tags[1].topic));
+  assert_topic_kept(topic_of_len(127), "SUBSCRIBE");
+}
+
+void test_tags_skip_topic_128_bytes(void) {
+  assert_topic_skipped(topic_of_len(128), "PUBLISH", kTooLong);
+  assert_topic_skipped(topic_of_len(128), "SUBSCRIBE", kTooLong);
+  assert_topic_skipped(topic_of_len(200), "SUBSCRIBE", kTooLong);
+}
+
+// Counted in bytes as the MQTT client does: 64 x "\xC3\xA9" (e acute) is 64
+// characters but 128 bytes.
+void test_tags_topic_length_counted_in_bytes(void) {
+  char topic[160] = "";
+  for (int i = 0; i < 64; i++) strcat(topic, "\xC3\xA9");
+  assert_topic_skipped(topic, "PUBLISH", kTooLong);
+  topic[126] = '\0';  // 63 x e acute = 126 bytes
+  assert_topic_kept(topic, "PUBLISH");
+}
+
+void test_tags_skip_topic_with_wildcard_anywhere(void) {
+  const char* bad[] = {"+",       "#",         "+/plant", "#/plant", "plant/+/t1",
+                       "plant/#", "plant/+",   "plant/t1#", "pl+ant", "site/+/#"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    assert_topic_skipped(bad[i], "PUBLISH", kWildcard);
+    assert_topic_skipped(bad[i], "SUBSCRIBE", kWildcard);
+  }
+}
+
+void test_tags_normal_topics_kept(void) {
+  const char* good[] = {"plant/line1/t1", "/plant", "plant/", "a//b", "p",
+                        "site gw/temp 1", "$aws/things/gw/shadow/update"};
+  for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+    assert_topic_kept(good[i], "PUBLISH");
+    assert_topic_kept(good[i], "SUBSCRIBE");
+  }
+}
+
+// Too long and a wildcard: one fault, the length one (checked first).
+void test_tags_topic_too_long_with_wildcard_reports_length(void) {
+  char topic[200];
+  strcpy(topic, topic_of_len(150));
+  topic[10] = '+';
+  assert_topic_skipped(topic, "PUBLISH", kTooLong);
+}
+
+// An invalid topic is rejected before the uniqueness check: it reserves no
+// topic, so a repeat reports the same reason, never "duplicate topic".
+void test_tags_invalid_topic_does_not_reserve_topic(void) {
+  const char* json = "[" TAG_OK(1, "plant/#") "," TAG_OK(2, "plant/#") "," TAG_OK(3, "c") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(1, list.count);
+  TEST_ASSERT_EQUAL_UINT32(3, list.tags[0].tagId);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("tag 1: topic contains MQTT wildcard (+ or #), skipped",
+                           st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING(kWildcard, st.faults[1]);
+}
+
+// The longest label fits the fault buffer (CONFIG_FAULT_MSG_LEN) uncut.
+void test_tags_wildcard_fault_text_fits_with_max_tag_id(void) {
+  const char* json = "[" TAG_OK(2147483647, "a/+") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, parse_tags(json));
+  TEST_ASSERT_EQUAL_UINT16(0, list.count);
+  TEST_ASSERT_EQUAL_STRING("tag 2147483647: topic contains MQTT wildcard (+ or #), skipped",
+                           st.faults[0]);
+}
+
 void test_tags_skip_non_object_entry_by_index(void) {
   assert_skipped_with("42", "tag[1]: not an object");
 }
@@ -1706,6 +1825,14 @@ int main(int, char**) {
   RUN_TEST(test_tags_skipped_tag_does_not_reserve_topic);
   RUN_TEST(test_tags_topic_hash_collision_is_not_a_duplicate);
   RUN_TEST(test_tags_duplicate_topics_among_many_tags);
+  RUN_TEST(test_tags_topic_127_bytes_kept);
+  RUN_TEST(test_tags_skip_topic_128_bytes);
+  RUN_TEST(test_tags_topic_length_counted_in_bytes);
+  RUN_TEST(test_tags_skip_topic_with_wildcard_anywhere);
+  RUN_TEST(test_tags_normal_topics_kept);
+  RUN_TEST(test_tags_topic_too_long_with_wildcard_reports_length);
+  RUN_TEST(test_tags_invalid_topic_does_not_reserve_topic);
+  RUN_TEST(test_tags_wildcard_fault_text_fits_with_max_tag_id);
   RUN_TEST(test_tags_skip_non_object_entry_by_index);
   RUN_TEST(test_tags_skip_missing_tag_id);
   RUN_TEST(test_tags_skip_tag_id_string);
