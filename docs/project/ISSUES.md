@@ -56,7 +56,10 @@ disconnects mid multipart upload or stalls (ISS-034).
 **Incomplete validation of tag and system config content.** Done by ISS-001: invalid/missing/
 duplicate `tagId`, unknown `dataType`, `quantity` mismatch, missing `modbus` block, slaveId
 outside 1..247, invalid address/functionCode, empty topic, out-of-range numbers, over-long
-strings. Still open: duplicate `topic`; function code vs `access` (e.g. a write FC on a
+strings. Duplicate `topic`: done in `fix/iss-013-command-safety` (later duplicate skipped at boot, save
+rejected). Still open: topics with MQTT wildcards (`+`, `#`) are accepted (invalid for
+PUBLISH; a SUBSCRIBE tag never matches); a tag topic equal to the gateway status topic
+`<clientId>/MQTT-YT-300` is not detected; function code vs `access` (e.g. a write FC on a
 READ_ONLY tag); missing system fields are filled with defaults without a fault, so a
 truncated file or `{}` reports `config.ok=true` (record at least wifi.ssid, mqtt.broker and
 portal credentials as faults). (Empty portal username/password: fixed by ISS-030.)
@@ -151,12 +154,12 @@ are decoded as values (wrong value, marked valid). Write success/failure is neve
 Read and write requests use the same token (`tagId`), so replies can't be told apart.
 Done when: tokens encode operation + sequence, write results are routed separately and
 reported (see Q-003 for the ack topic).
-Partly fixed with ISS-008: write echoes are recognised and no longer decoded as values. Still
-open: a write refused with an exception (`on_modbus_error`, same token) marks the tag invalid (a
-write timeout keeps the read value since ISS-048); results are not
-reported; READ_WRITE tags can never be written (the subscriber accepts only WRITE_ONLY tags and
-a tag has one `functionCode`, see Q-002). Since ISS-043 a failed write also logs "Tag X: read
-failed" in acquisition, because the shared token makes it look like a read failure.
+Partly fixed with ISS-008: write echoes are recognised and no longer decoded as values. Since `fix/iss-013-command-safety` (ADR 0021):
+write requests carry a token bit, a write echo, exception, timeout or unexpected reply only
+logs ("Write to <tag> confirmed / failed") and never touches the tag's read value or pending
+read. Still open: no sequence number in the token (a late read reply after a re-poll can
+overwrite a newer value); results are not reported over MQTT (Q-003); READ_WRITE tags can never be written (the subscriber accepts only WRITE_ONLY tags and
+a tag has one `functionCode`, see Q-002).
 
 ### ISS-010 · modbus, acquisition · high · fixed (`fix/iss-010-slave-health`)
 **One dead slave marks the whole bus down; no backpressure.** Any single error posts
@@ -183,7 +186,7 @@ RS485 DE/RE (RTS) pin hardcoded to 21 (`src/modbus_service.cpp:15`); not configu
 Related design gap: a tag has one `topic` and one `topicType`, so a READ_WRITE tag cannot
 both publish and accept commands (see Q-002).
 
-### ISS-013 · mqtt · high · open
+### ISS-013 · mqtt · high · fixed (`fix/iss-013-command-safety`)
 **Commands are not safe.** Retained or queued messages are re-applied on every reconnect
 (`cleanSession:false`, QoS 1): actuators get re-written. Command values are not type- or
 range-checked (70000 into UINT16 wraps). Decided (Q-001 → ADR 0019): retained commands are
@@ -191,11 +194,21 @@ ignored unless the tag sets `acceptRetained: true`; broker-queued commands are n
 whatever `cleanSession` says. Needs ISS-014 first.
 Done when: retained and queued commands follow ADR 0019, values are validated against the
 tag type, rejected commands are logged and (after Q-003) acknowledged.
+Fixed (ADR 0019): always a clean session (`mqtt.cleanSession` ignored, default true, portal
+toggle removed); retained commands ignored unless `acceptRetained`; `subscriber_command_decode()`
+checks tag, payload, type and range (61 host tests); one WARN per rejection; topics over 127
+chars dropped. Related fixes on the branch: 32-bit tag lookup (`tagId` capped at 2147483647),
+duplicate topics rejected (ISS-003 part), failed writes keep the tag value (ISS-009 part, ADR
+0021). The acknowledgement moves to ISS-009 (Q-003). **Not verified on hardware**: a retained
+command (ignored, WARN), an out-of-range command (rejected), a command sent while the gateway
+was offline (not applied after reconnect), a write refused by the slave (tag stays valid,
+"Write to ... failed").
 
-### ISS-014 · mqtt · medium · open
+### ISS-014 · mqtt · medium · fixed (`fix/iss-013-command-safety`)
 `onMessage` lambda declares `(topic, payload, int qos, bool retain, bool dup)`; the library
 signature is `(topic, payload, int retain, int qos, bool dup)` (`src/mqtt_service.cpp:198`).
 qos and retain are swapped. Latent today, needed by ISS-013.
+Fixed: library order in the lambda, copy in the pure `mqtt_rx_copy()` (`test_mqtt_rx`).
 
 ### ISS-015 · mqtt · medium · open
 TLS cannot work: `caCert` is never loaded from config. Broker URI buffer is 64 chars and
@@ -548,6 +561,18 @@ without the event base or id, and since ISS-040 every link poster logs its own W
 one lost event gives two lines and the ERROR alone does not say which event. Done when: the
 ERROR names the event (base + id), or is dropped for posters that log themselves.
 
+
+### ISS-050 · config · low · open
+`tag_registry` cannot be host-tested: `include/tag_registry.h` includes `<Arduino.h>` without
+needing it and `src/tag_registry.cpp` logs through `logger.h`. Done when: the registry builds
+in `[env:native]` and `tag_find_by_id` / `tag_find_by_topic` have tests.
+
+### ISS-051 · modbus, mqtt · low · open
+Leftovers from ISS-013: `modbus_write_request` logs "Write error: %02X - %s" (addRequest
+refused) without the tag name, and an unsupported data type returns SYS_ERR_FAIL with no
+line; PsychicMqttClient 0.2.1 multipart reassembly does not check `malloc` and leaks its
+buffers on a disconnect mid-message (library, `PsychicMqttClient.cpp` ~532-541); single-part
+payloads are copied onto the esp-mqtt task stack (~1 KB VLA, library).
 ---
 
 ## Planned features
