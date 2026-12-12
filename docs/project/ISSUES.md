@@ -186,8 +186,10 @@ both publish and accept commands (see Q-002).
 ### ISS-013 · mqtt · high · open
 **Commands are not safe.** Retained or queued messages are re-applied on every reconnect
 (`cleanSession:false`, QoS 1): actuators get re-written. Command values are not type- or
-range-checked (70000 into UINT16 wraps). Blocked on Q-001.
-Done when: retained commands follow the Q-001 decision, values are validated against the
+range-checked (70000 into UINT16 wraps). Decided (Q-001 → ADR 0019): retained commands are
+ignored unless the tag sets `acceptRetained: true`; broker-queued commands are not acted on,
+whatever `cleanSession` says. Needs ISS-014 first.
+Done when: retained and queued commands follow ADR 0019, values are validated against the
 tag type, rejected commands are logged and (after Q-003) acknowledged.
 
 ### ISS-014 · mqtt · medium · open
@@ -227,13 +229,21 @@ Unknown paths redirect to `http://192.168.4.1/` also for clients on the STA netw
 (The reboot half is fixed by ISS-002: reboots are scheduled with an esp_timer, no
 `vTaskDelay`/`esp_restart` in handlers.)
 
-### ISS-020 · network · medium · open
+### ISS-020 · network · high · open
 Setup hotspot SSID `Xpredict_Gateway` and password are the same for every unit
-(`src/wifi_service.cpp:26`). See Q-009.
+(`src/wifi_service.cpp:130`), and the hotspot stays on in normal operation: one leaked
+password opens the gateway at every customer site. Decided (Q-009 → ADR 0020): SSID with the
+last 4 MAC hex digits, password derived from the factory MAC and a build-time secret key (not
+in git; a release build without it fails), printed in the boot log, `scripts/` tool to
+recompute it. Done when: two units flashed with the same image show different SSIDs and
+passwords, the derivation is host-tested with a fixed test key, and the build fails without
+the key.
 
 ### ISS-021 · network · medium · open
 While STA keeps retrying a missing AP, the soft-AP follows the scan across channels and
-portal clients drop.
+portal clients drop. When the hotspot is on (always today; only without Wi-Fi config, for N
+minutes after boot, or on a button) is still open (left over from Q-009, ADR 0020); switching
+it off in normal operation would also avoid this.
 
 ### ISS-022 · network · low · fixed (`fix/iss-006-task-lifecycle`)
 Wi-Fi state enum (200..203) overlaps the dispatcher state enum (200..203): ambiguous logs.

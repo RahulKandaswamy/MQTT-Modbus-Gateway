@@ -25,3 +25,5 @@ changed decision gets a new ADR that says `Supersedes NNNN`, and the old one bec
 | [0016](0016-hold-last-value-on-temporary-failures.md) | A temporary read failure keeps the last good value | Accepted |
 | [0017](0017-wifi-station-state-machine.md) | Wi-Fi station as a tested state machine | Accepted |
 | [0018](0018-link-facts-from-module-getters.md) | The supervisor reads link facts from the modules; events only wake it | Accepted |
+| [0019](0019-old-commands-ignored-after-reconnect.md) | Retained and broker-queued commands are ignored unless a tag opts in | Accepted |
+| [0020](0020-per-unit-hotspot-credentials.md) | Per-unit setup hotspot name and password, derived from the chip ID | Accepted |
