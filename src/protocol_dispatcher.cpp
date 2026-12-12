@@ -184,19 +184,19 @@ static sys_status_t dispatch_request(const protocol_request_t *request){
         // timeouts). A second unthrottled line per tag per scan would undo that.
         protocol_fail_t fail = PROTOCOL_FAIL_FINAL;
         if(modbus_read_request(request, &fail) != SYS_OK){
-          // Only reads: the dispatcher posts nothing for a failed write (a
-          // command, ISS-009). Note: a write that fails on the bus still
-          // reaches acquisition as a read failure, because on_modbus_error
-          // posts SYS_ERR_FAIL under the same token (tagId) for reads and
-          // writes (an exception invalidates the tag, a timeout keeps its
-          // value, ISS-048); that stays until tokens encode the operation
-          // (ISS-009).
+          // Only reads: nothing reaches acquisition for a write (a command).
+          // Neither here nor from the bus: a write's eModbus token carries
+          // MODBUS_TOKEN_WRITE_BIT, so its echo, exception or timeout is only
+          // logged by modbus_service and the tag keeps its read value and
+          // pending read (ISS-009, modbus_token.h).
           post_read_failure(request->tag, fail);
           return SYS_ERR_FAIL;
         }
       }
       else if (request->operation == OP_WRITE) {
-        LOG_INFO(MODULE, "Dispatching MODBUS write : %s", request->tag->name);
+        // DEBUG: the result line (confirmed / failed, modbus_service, ISS-009)
+        // is the one INFO / WARN line per write of this module.
+        LOG_DEBUG(MODULE, "Dispatching MODBUS write : %s", request->tag->name);
         if(modbus_write_request(request) != SYS_OK){
           LOG_ERROR(MODULE, "Modbus write failed for %s", request->tag->name);
           return SYS_ERR_FAIL;

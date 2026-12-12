@@ -24,8 +24,11 @@ typedef struct{
 #define MODBUS_LOCK_LOG_INTERVAL_MS 10000u
 
 sys_status_t modbus_init(const modbus_config_t* cfg);
-/* Queue a read / write on the bus (asynchronous; the result arrives through
- * acquisition_post_response(), failures with their kind, ISS-048).
+/* Queue a read / write on the bus (asynchronous). A read's result arrives
+ * through acquisition_post_response() (failures with their kind, ISS-048).
+ * A write's result (echo, exception, timeout) is only logged by
+ * modbus_service and never posted to acquisition: its eModbus token carries
+ * MODBUS_TOKEN_WRITE_BIT (ISS-009, modbus_token.h).
  * Blocks at most MODBUS_LOCK_TIMEOUT_MS.
  * SYS_ERR_TIMEOUT: lock not free (logged, rate-limited), nothing queued.
  * modbus_read_request: on any failure *fail (if not NULL) gets the kind of

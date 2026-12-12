@@ -8,6 +8,7 @@
 #include "modbus_codec.h"
 #include "modbus_liveness.h"   // "worker hung" rule (host-tested, ISS-043)
 #include "modbus_health.h"     // per-slave health (host-tested, ISS-010)
+#include "modbus_token.h"      // read / write tokens, reply routing (host-tested, ISS-009)
 #include "system_events.h"
 #include "event_service.h"
 #include "system_health.h"     // system_restart()
@@ -63,6 +64,15 @@ static portMUX_TYPE gHealthMux = portMUX_INITIALIZER_UNLOCKED;
 #define MODBUS_ERROR_LOG_INTERVAL_MS 10000u
 static tag_runtime_limit_t gErrorLogLimit;
 static portMUX_TYPE gErrorLogMux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Rate limit of the write result lines (ISS-009, modbus_token.h): one line
+ * per tag per MODBUS_WRITE_LOG_INTERVAL_MS, separate from the read limiters
+ * above so a failed command is always visible; one table for confirmations,
+ * one for failures (a confirmation never hides a failure). eModbus worker
+ * only, under gWriteLogMux (O(MODBUS_WRITE_LOG_SLOTS) compares). */
+static modbus_write_log_t gWriteOkLog;
+static modbus_write_log_t gWriteFailLog;
+static portMUX_TYPE gWriteLogMux = portMUX_INITIALIZER_UNLOCKED;
 
 /* Bus event state (modbus_health.h), dispatcher task only (modbus_report_health). */
 static modbus_bus_event_state_t gBusEvent;
@@ -191,12 +201,14 @@ static void probe_give_back(const tag_config_t* tag){
  * (ISS-010) and logs a slave UP/DOWN change, limited per slave (at most one
  * line per MODBUS_HEALTH_LOG_INTERVAL_MS; changes left out are reported with
  * the slave's state by modbus_report_health). No event posts here (they could
- * wait 500 ms on the worker). LOCAL and NEUTRAL outcomes are not recorded;
- * a LOCAL one gives the tag's probe back. */
-static void health_record(const tag_config_t* tag, modbus_outcome_t outcome, uint8_t failCode){
+ * wait 500 ms on the worker). Reads and writes count the same (ISS-009).
+ * LOCAL and NEUTRAL outcomes are not recorded; a LOCAL one of a read gives
+ * the tag's probe back (a write never carries a probe). */
+static void health_record(const tag_config_t* tag, modbus_outcome_t outcome, uint8_t failCode,
+                          bool isWrite){
   if(tag == NULL || tag->source != TAG_SOURCE_MODBUS) return;
   if(outcome == MODBUS_OUTCOME_LOCAL){
-    probe_give_back(tag);
+    if(!isWrite) probe_give_back(tag);
     return;
   }
   const uint32_t now = millis();
@@ -219,18 +231,44 @@ static void health_record(const tag_config_t* tag, modbus_outcome_t outcome, uin
   }
 }
 
-/* eModbus worker task (a callback: no blocking beyond the bounded logger). */
+/* Slave ID of a tag for log lines (0 if unknown or not Modbus). */
+static unsigned tag_slave_for_log(const tag_config_t* tag){
+  return (tag != NULL && tag->source == TAG_SOURCE_MODBUS) ? (unsigned)tag->sourceConfig.modbus.slaveId
+                                                           : 0u;
+}
+
+/* Records one write result line of tagId on `table`; true if it should be
+ * logged now (modbus_write_log_take, one line per tag per second). */
+static bool write_log_take(modbus_write_log_t* table, uint32_t tagId, uint32_t* suppressed){
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&gWriteLogMux);
+  const bool report = modbus_write_log_take(table, tagId, now, suppressed);
+  portEXIT_CRITICAL(&gWriteLogMux);
+  return report;
+}
+
+/* eModbus worker task (a callback: no blocking beyond the bounded logger).
+ * The token says read or write (ISS-009, modbus_token.h): a read reply goes
+ * to acquisition (value or failure); a write reply is only logged (one INFO
+ * line for the echo, one WARN line for anything else) and posts nothing, so
+ * the tag keeps its read value and its pending read. Both count for the
+ * slave's health. */
 void on_modbus_data(ModbusMessage response, uint32_t token){
   note_progress(millis());  // any reply, even for an unknown token, is progress
 
-  const tag_config_t* tag = tag_find_by_id(token);
+  const bool isWrite = modbus_token_is_write(token);
+  const uint32_t tagId = modbus_token_tag_id(token);
+  const tag_config_t* tag = tag_find_by_id(tagId);
   if(tag == NULL){
-    LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu", (unsigned long)token);
+    LOG_ERROR(MODULE, "Received data for unknown tag ID: %lu (%s)", (unsigned long)tagId,
+              isWrite ? "write" : "read");
     return;
   }
 
   // The message is a std::vector (contiguous, no CRC) that lives for this
   // call; the decoder checks every length against it, so no copy is needed.
+  // A write is decoded with the tag's function code too (the code it was
+  // sent with): only its echo is WRITE_ECHO.
   const tag_modbus_config_t* mb = &tag->sourceConfig.modbus;
   tag_value_t value;
   const modbus_decode_result_t res =
@@ -239,24 +277,41 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
 
   // Any reply that reached here, even one that does not decode, means the
   // slave is alive (eModbus checked its CRC, server ID and function code).
-  health_record(tag, modbus_health_classify_decode(res), 0);
+  health_record(tag, modbus_health_classify_decode(res), 0, isWrite);
 
-  if(res == MODBUS_DECODE_WRITE_ECHO){
-    // The echo of this tag's write (FC05/06/0F/10, same code as the tag's) is
-    // not a read value: post nothing, the tag keeps its value and valid flag.
-    // Write results are still not reported to the requester (ISS-009).
+  const modbus_reply_route_t route = modbus_reply_route_data(isWrite, res);
+  if(route == MODBUS_REPLY_WRITE_CONFIRMED || route == MODBUS_REPLY_WRITE_FAILED){
+    // A write result is not a read value: nothing goes to acquisition.
+    // Reporting it over MQTT waits for Q-003.
+    uint32_t suppressed = 0;
+    if(route == MODBUS_REPLY_WRITE_CONFIRMED){
+      if(write_log_take(&gWriteOkLog, tagId, &suppressed)){
+        LOG_INFO(MODULE, "Write to %s confirmed by slave %u (%lu more for this tag in the last s)",
+                 tag->name, tag_slave_for_log(tag), (unsigned long)suppressed);
+      }
+    }
+    else if(write_log_take(&gWriteFailLog, tagId, &suppressed)){
+      // E.g. a reply with another function code or a read-shaped reply: the
+      // write is not confirmed, and no value is taken from it.
+      LOG_WARN(MODULE, "Write to %s failed: unexpected reply from slave %u (%s, %u bytes, fc %02X) "
+               "(%lu more for this tag in the last s)",
+               tag->name, tag_slave_for_log(tag), modbus_decode_result_name(res),
+               (unsigned)response.size(), (unsigned)(response.size() >= 2 ? response[1] : 0),
+               (unsigned long)suppressed);
+    }
     return;
   }
 
   protocol_response_t p_resp;
   memset(&p_resp, 0, sizeof(p_resp));
-  p_resp.tagId = token;
-  if(res == MODBUS_DECODE_OK){
+  p_resp.tagId = tagId;  // never the write bit (only reads reach here)
+  if(route == MODBUS_REPLY_POST_VALUE){
     p_resp.value = value;
     p_resp.status = SYS_OK;
   }
   else {
-    // The slave answered and the answer is not a value: final, acquisition
+    // The slave answered and the answer is not a value (a write echo for a
+    // read token included: a read never expects one): final, acquisition
     // marks the tag invalid at once (ISS-048).
     p_resp.status = SYS_ERR_FAIL;
     p_resp.fail = fail_for_tag(tag, modbus_fail_is_temporary_decode(res));
@@ -265,7 +320,7 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
   // one reply; the next scan reads the tag again.
   (void)acquisition_post_response(&p_resp);
 
-  if(res != MODBUS_DECODE_OK){
+  if(route != MODBUS_REPLY_POST_VALUE){
     uint32_t now = millis();
     uint32_t suppressed = 0;
     portENTER_CRITICAL(&gDecodeLogMux);
@@ -282,32 +337,48 @@ void on_modbus_data(ModbusMessage response, uint32_t token){
 }
 
 /* eModbus worker task (a callback): a timeout, an exception or a bad reply
- * for one request. Counts for or against the slave (ISS-010; a
- * SERVER_ID_MISMATCH counts neither way but is still logged here), posts the
- * failure to acquisition with its kind (ISS-048: a timeout or broken frame is
- * temporary and keeps the last good value, a refusing exception is final and
- * invalidates the tag), and logs one ERROR line per
- * MODBUS_ERROR_LOG_INTERVAL_MS (ISS-046). Posts no events. */
+ * for one request. Counts for or against the slave, reads and writes alike
+ * (ISS-010; a SERVER_ID_MISMATCH counts neither way but is still logged).
+ * A read: posts the failure to acquisition with its kind (ISS-048: a timeout
+ * or broken frame is temporary and keeps the last good value, a refusing
+ * exception is final and invalidates the tag) and logs one ERROR line per
+ * MODBUS_ERROR_LOG_INTERVAL_MS for all tags (ISS-046). A write (ISS-009):
+ * posts nothing (the tag keeps its read value, valid flag, timestamp and
+ * pending read) and logs one WARN line, limited per tag only
+ * (MODBUS_WRITE_LOG_INTERVAL_MS), so a failed command is always visible.
+ * Posts no events. */
 void on_modbus_error(Error error, uint32_t token) {
   note_progress(millis());  // a timeout or exception still ends a request
 
-  const tag_config_t* tag = tag_find_by_id(token);
+  const bool isWrite = modbus_token_is_write(token);
+  const uint32_t tagId = modbus_token_tag_id(token);
+  const tag_config_t* tag = tag_find_by_id(tagId);
   const uint8_t code = (uint8_t)error;
-  health_record(tag, modbus_health_classify_error(code), code);
+  health_record(tag, modbus_health_classify_error(code), code, isWrite);
 
+  const char* name = (tag != NULL && tag->name != NULL) ? tag->name : "?";
   uint32_t suppressed = 0;
+
+  if(modbus_reply_route_error(isWrite) == MODBUS_REPLY_WRITE_FAILED){
+    if(write_log_take(&gWriteFailLog, tagId, &suppressed)){
+      LOG_WARN(MODULE, "Write to %s (tag ID %lu, slave %u) failed: Modbus error %02X - %s "
+               "(%lu more for this tag in the last s)",
+               name, (unsigned long)tagId, tag_slave_for_log(tag), (unsigned)code,
+               (const char*)ModbusError(error), (unsigned long)suppressed);
+    }
+    return;
+  }
+
   if(limit_take(&gErrorLogLimit, &gErrorLogMux, MODBUS_ERROR_LOG_INTERVAL_MS, &suppressed)){
     LOG_ERROR(MODULE, "Tag %s (slave %u, token %lu): Modbus error %02X - %s "
               "(%lu more errors since last report)",
-              (tag != NULL && tag->name != NULL) ? tag->name : "?",
-              (tag != NULL && tag->source == TAG_SOURCE_MODBUS) ? (unsigned)tag->sourceConfig.modbus.slaveId : 0u,
-              (unsigned long)token, (unsigned)code, (const char*)ModbusError(error),
-              (unsigned long)suppressed);
+              name, tag_slave_for_log(tag), (unsigned long)token, (unsigned)code,
+              (const char*)ModbusError(error), (unsigned long)suppressed);
   }
 
   protocol_response_t p_resp;
   memset(&p_resp, 0, sizeof(p_resp));
-  p_resp.tagId = token;
+  p_resp.tagId = tagId;
   p_resp.status = SYS_ERR_FAIL;
   // Final for an unknown token or a tag of an untracked slave.
   p_resp.fail = fail_for_tag(tag, modbus_fail_is_temporary_error(code));
@@ -570,6 +641,15 @@ sys_status_t modbus_read_request(const protocol_request_t* request, protocol_fai
     return SYS_ERR_INVALID_PARAM;
   }
 
+  // Read token = tag ID (ISS-009, modbus_token.h). config_parse_tags skips
+  // tag IDs above TAG_ID_MAX, so this refusal is a caller bug: final.
+  uint32_t token = 0;
+  if(!modbus_token_encode(request->tag->tagId, false, &token)){
+    LOG_ERROR(MODULE, "Tag ID %lu of tag %s above %lu, read not sent",
+              (unsigned long)request->tag->tagId, request->tag->name, (unsigned long)TAG_ID_MAX);
+    return SYS_ERR_INVALID_PARAM;
+  }
+
   const tag_modbus_config_t* cfg = &request->tag->sourceConfig.modbus;
 
   // A read must use a read code: addRequest(fc 06, address, quantity) would
@@ -603,7 +683,7 @@ sys_status_t modbus_read_request(const protocol_request_t* request, protocol_fai
                                                  : MODBUS_LOCAL_NOT_INITIALISED)));
     return lockSt;
   }
-  err = modbus.addRequest(request->tag->tagId, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
+  err = modbus.addRequest(token, cfg->slaveId, cfg->functionCode, cfg->address, cfg->quantity);
   if(modbus_unlock() != SYS_OK){
     LOG_ERROR(MODULE, "Unlock failed after read of tag %s", request->tag->name);  // not expected
     if(err != SUCCESS) probe_give_back(request->tag);
@@ -686,24 +766,33 @@ sys_status_t modbus_write_request(const protocol_request_t* request){
     return SYS_ERR_INVALID_PARAM;
   }
 
+  // Write token = tag ID | MODBUS_TOKEN_WRITE_BIT (ISS-009): its reply is
+  // only logged by the callbacks, never taken as a read result.
+  uint32_t token = 0;
+  if(!modbus_token_encode(request->tag->tagId, true, &token)){
+    LOG_ERROR(MODULE, "Write refused for tag %s: tag ID %lu above %lu", request->tag->name,
+              (unsigned long)request->tag->tagId, (unsigned long)TAG_ID_MAX);
+    return SYS_ERR_INVALID_PARAM;
+  }
+
   Error err;
   if(cfg->functionCode == 0x06){
     sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
     if(lockSt != SYS_OK) return lockSt;
-    err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x06, cfg->address, regs[0]);
+    err = modbus.addRequest(token, cfg->slaveId, 0x06, cfg->address, regs[0]);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else if(cfg->functionCode == 0x10){
     sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
     if(lockSt != SYS_OK) return lockSt;
-    err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x10, cfg->address, cfg->quantity, cfg->quantity * 2, regs);
+    err = modbus.addRequest(token, cfg->slaveId, 0x10, cfg->address, cfg->quantity, cfg->quantity * 2, regs);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else if(cfg->functionCode == 0x05){
     sys_status_t lockSt = modbus_lock();  // SYS_ERR_TIMEOUT is logged there
     if(lockSt != SYS_OK) return lockSt;
     uint16_t coilValue = request->value.bv ? 0xFF00 : 0x0000;
-    err = modbus.addRequest(request->tag->tagId, cfg->slaveId, 0x05, cfg->address, coilValue);
+    err = modbus.addRequest(token, cfg->slaveId, 0x05, cfg->address, coilValue);
     if(modbus_unlock() != SYS_OK) return SYS_ERR_FAIL;
   }
   else{
