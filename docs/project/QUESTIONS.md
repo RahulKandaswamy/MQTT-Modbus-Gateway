@@ -7,13 +7,6 @@ delete the entry.
 
 ---
 
-### Q-001 · Retained / queued MQTT commands
-A retained command, or one queued by the broker while the gateway was offline, is delivered
-again on every reconnect and re-writes the actuator.
-Options: (a) ignore retained commands always · (b) ignore by default, per-tag opt-in
-(`acceptRetained: true`) · (c) accept, but only if newer than a timestamp in the payload.
-Recommendation: (b). Blocks: ISS-013.
-
 ### Q-002 · Tag configuration schema
 Today: a flat list of tags, each with its own topic and Modbus settings.
 Options: (a) keep the flat list, add fields as needed · (b) restructure into
@@ -58,11 +51,6 @@ Blocks: ISS-017.
 Where to buffer while offline (RAM, PSRAM ring, LittleFS), how much (hours / message
 count), which messages (telemetry only, or alerts too), replay order and rate limit.
 Blocks: FEAT-001.
-
-### Q-009 · Setup hotspot behaviour
-Options: always on (today) · only when no STA config or STA fails for N minutes · on button
-press / for N minutes after boot. Plus SSID/password per device.
-Blocks: ISS-020, ISS-021 (fewer channel problems if the AP is off in normal operation).
 
 ### Q-010 · Issue tracker
 Keep `ISSUES.md` in the repo, or move to GitHub Issues/Projects (needs `gh` installed so

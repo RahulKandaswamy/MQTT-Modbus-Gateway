@@ -11,19 +11,33 @@ Phase 0 (pinned dependencies, CI, native tests, removal of core + Nextion module
 remote exists there are no PRs and no CI: integrate finished branches into the local
 `develop` with `git merge --no-ff <branch>` and run tests and the firmware build locally.
 
-## Next up (in order)
+**Deadline (owner, 2026-12-12): deliver in 2 weeks, at most 3 (by 2027-01-02).** Only fix
+what can give wrong data, unsafe writes, or a unit that needs USB in the field; everything
+else waits. Deployment: one gateway per customer site, own broker each; write commands over
+MQTT are used in production; updates by USB only (no OTA); TLS later.
 
-1. Owner hardware tests (`hardware-test` checklist): Modbus 5, 6, 21, 22, 25 (needs a slave or
-   simulator); Wi-Fi 26-30 and MQTT 23, 24 (needs the AP and a broker); ISS-005 test 14 for the
-   MQTT tasks and 20 (24 h soak); ISS-006 tests 3, 4; ISS-029 11-13; ISS-030; ISS-034;
-   `pio test -e esp32-s3-relay-1ch -f test_system_task_target`.
-2. ISS-040 lost MQTT/network events (mqtt, network, system): same idea as the Wi-Fi link check.
-3. ISS-045 portal listeners and lost edits (web).
-4. Q-012 (owner) → ISS-042 crash loop in a recovery step.
-5. ISS-003 remaining config validation, ISS-046 leftovers, ISS-041 leftovers.
+## Next up (in order): must-fix for the delivery
 
-Blocked on owner: Q-012 before ISS-042; Q-003 (topics, acks) before ISS-009; Q-001 before
-ISS-013; Q-002 before ISS-012 / FEAT-002; Q-007 before ISS-017; Q-011 before any push or CI.
+1. Owner hardware tests this week (`hardware-test` checklist): Modbus 5, 6, 21, 22, 25; Wi-Fi
+   26-30; MQTT 23, 24; 3, 4, 14 (MQTT tasks), 20 (24 h soak); ISS-029 11-13; ISS-030; ISS-034;
+   31 (ISS-040, fault build); `pio test -e esp32-s3-relay-1ch -f test_system_task_target`.
+   Any failure goes first.
+2. ISS-014 + ISS-013 command safety (mqtt, config): ADR 0019, value range checks; plus the
+   ISS-009 part where a write refused by the slave marks the tag invalid.
+3. ISS-020 per-unit hotspot credentials (network): ADR 0020.
+4. ISS-017 minimal (web, config): passwords not returned by `GET /api/config`, "absent = keep"
+   on save (not blocked: only the login part waits for Q-007, and ADR 0020's derivation could
+   serve Q-007 option b).
+5. Q-012 (owner) → ISS-042 crash loop in a recovery step.
+6. Small: ISS-045 portal listeners, ISS-016 status topic after a stop, ISS-018 hide the portal
+   firmware upload, ISS-026 one version number.
+7. Week 3: buffer, final 24 h soak, release candidate.
+
+Can wait (after the delivery): ISS-003 leftovers, 009 acks (Q-003), 011, 012 (Q-002), 015
+TLS, 021, 023/035 and FEAT-008 OTA, 027 CI (Q-011), all `low` issues, all FEAT items.
+
+Blocked on owner: Q-012 before ISS-042; Q-007 before the ISS-017 login part; Q-003 before
+ISS-009 acks; Q-002 before ISS-012 / FEAT-002; Q-011 before any push or CI.
 
 Verified on hardware: ISS-001, ISS-002 (owner, 2026-12-01); ISS-005 tests 14-19 for
 Acquisition, supervisor, wifi, protocol_dispatcher, and ISS-047 (2026-12-05).
