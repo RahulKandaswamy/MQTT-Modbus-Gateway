@@ -184,6 +184,10 @@ subscriber_cmd_result_t convert(tag_type_t type, JsonVariantConst v, tag_value_t
       if (!isfinite(d) || fabs(d) > (double)FLT_MAX) return SUBSCRIBER_CMD_OUT_OF_RANGE;
       float f = (float)d;
       if (d != 0.0 && f == 0.0f) return SUBSCRIBER_CMD_OUT_OF_RANGE;  // underflow
+      // -0.0 (also -1e-400, which the parser already rounds to -0.0) is written
+      // as +0.0: a slave reading the register pair as an integer would
+      // otherwise see 0x80000000.
+      if (f == 0.0f) f = 0.0f;
       out->f32v = f;
       return SUBSCRIBER_CMD_OK;
     }

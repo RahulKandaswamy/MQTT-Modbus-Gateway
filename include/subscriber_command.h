@@ -31,7 +31,9 @@
  *        underflow to 0 (1e39, 1e-50 -> OUT_OF_RANGE; a JSON overflow such as
  *        1e400 parses as infinity -> OUT_OF_RANGE). NaN / Infinity are not
  *        JSON and fail as INVALID_JSON. Rounding to the nearest float is
- *        normal float behaviour (0.1 is stored as 0.1f).
+ *        normal float behaviour (0.1 is stored as 0.1f). A literal below
+ *        the double range (1e-400) is already 0 after parsing and is
+ *        accepted as 0. -0.0 is written as +0.0 (bits 0x00000000).
  *      - STRING and other types -> UNSUPPORTED_TYPE.
  */
 

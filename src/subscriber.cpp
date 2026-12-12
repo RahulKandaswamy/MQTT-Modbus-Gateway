@@ -1,5 +1,6 @@
 #include "subscriber.h"
 #include "subscriber_command.h"
+#include "subscriber_log_limit.h"
 #include "logger.h"
 #include "protocol_dispatcher.h"
 
@@ -30,8 +31,10 @@ static_assert(SUBSCRIBER_CMD_MAX_PAYLOAD_LEN == MQTT_MAX_PAYLOAD_LENGTH - 1,
 #define SUBSCRIBER_STOP_MARGIN_MS 2000u
 
 /* Bound for subscriber_stop(). The task notices a stop within the longer of:
- *  - one command-loop iteration: SUBSCRIBER_RX_TIMEOUT_MS + JSON parse (us) +
- *    SUBSCRIBER_DISPATCH_WAIT_MS = 1.5 s;
+ *  - one command-loop iteration: up to two flush summary lines +
+ *    SUBSCRIBER_RX_TIMEOUT_MS + JSON parse (us) + one WARN line or
+ *    SUBSCRIBER_DISPATCH_WAIT_MS = about 2 s (a log line blocks at most
+ *    2 x LOGGER_LOCK_TIMEOUT_MS);
  *  - one subscribe in the initial loop (the run flag is checked before every
  *    topic): esp_mqtt_client_subscribe() writes synchronously under the esp-mqtt
  *    API lock, up to MQTT_NETWORK_TIMEOUT_MS = 10 s.
@@ -62,6 +65,13 @@ static system_task_t gTask;
 
 static subscriber_state_t gState = SUBSCRIBER_STATE_DEINITIALIZED;
 
+/* WARN line limits (subscriber_log_limit.h). gRejectLog: subscriber task only,
+ * no lock. gDropLog: queue-full drops in subscriber_post (esp-mqtt task) and
+ * the flush (subscriber task): only under gDropMux, never logged inside it. */
+static subscriber_log_limit_t gRejectLog;
+static subscriber_log_slot_t gDropLog;
+static portMUX_TYPE gDropMux = portMUX_INITIALIZER_UNLOCKED;
+
 subscriber_state_t subscriber_get_state(){
   return gState;
 }
@@ -82,35 +92,97 @@ sys_status_t subscriber_post(const mqtt_msg_t *msg){
 
   // Called from the MQTT onMessage callback (esp-mqtt task): never block.
   if(xQueueSend(gQueue, msg, 0) != pdPASS){
-    LOG_WARN(MODULE, "Command queue full, message dropped: %s", msg->topic);
+    // Line limit (subscriber_log_limit.h): decided under a spinlock, logged after.
+    uint32_t notLogged = 0;
+    portENTER_CRITICAL(&gDropMux);
+    bool log = subscriber_log_slot_hit(&gDropLog, millis(), &notLogged);
+    portEXIT_CRITICAL(&gDropMux);
+    if(log){
+      if(notLogged > 0){
+        LOG_WARN(MODULE, "Command queue full, message dropped: %s (%lu more dropped, not logged)",
+                 msg->topic, (unsigned long)notLogged);
+      } else {
+        LOG_WARN(MODULE, "Command queue full, message dropped: %s", msg->topic);
+      }
+    }
     return SYS_ERR_FAIL;
   }
 
   return SYS_OK;
 }
 
-// One WARN per ignored/rejected command (ISS-013): tag, reason, value, topic.
+// One WARN per ignored/rejected command (ISS-013): tag, reason, value, topic,
+// line-limited per tag (gRejectLog). notLogged: rejections of this tag left out
+// since its last line.
 static void log_rejected(const tag_config_t *tag, const char *topic, subscriber_cmd_result_t res,
                          const char *detail){
+  uint32_t notLogged = 0;
+  if(!subscriber_log_limit_hit(&gRejectLog, tag->tagId, res, millis(), &notLogged)) return;
+
+  char more[48] = "";
+  if(notLogged > 0){
+    snprintf(more, sizeof(more), " (%lu more for this tag not logged)", (unsigned long)notLogged);
+  }
   const char *name = tag->name != NULL ? tag->name : "?";
   const char *reason = subscriber_cmd_result_str(res);
   switch(res){
     case SUBSCRIBER_CMD_IGNORED_RETAINED:
-      LOG_WARN(MODULE, "Command for %s ignored: %s, topic %s", name, reason, topic);
+      LOG_WARN(MODULE, "Command for %s ignored: %s, topic %s%s", name, reason, topic, more);
       break;
     case SUBSCRIBER_CMD_WRONG_TYPE:
     case SUBSCRIBER_CMD_NOT_INTEGER:
     case SUBSCRIBER_CMD_OUT_OF_RANGE:
-      LOG_WARN(MODULE, "Command for %s rejected: %s %s for %s, topic %s", name, detail, reason,
-               subscriber_cmd_type_name(tag->dataType), topic);
+      LOG_WARN(MODULE, "Command for %s rejected: %s %s for %s, topic %s%s", name, detail, reason,
+               subscriber_cmd_type_name(tag->dataType), topic, more);
       break;
     case SUBSCRIBER_CMD_TOO_LONG:
-      LOG_WARN(MODULE, "Command for %s rejected: %s (over %u bytes), topic %s", name, reason,
-               (unsigned)SUBSCRIBER_CMD_MAX_PAYLOAD_LEN, topic);
+      LOG_WARN(MODULE, "Command for %s rejected: %s (over %u bytes), topic %s%s", name, reason,
+               (unsigned)SUBSCRIBER_CMD_MAX_PAYLOAD_LEN, topic, more);
       break;
     default:
-      LOG_WARN(MODULE, "Command for %s rejected: %s, topic %s", name, reason, topic);
+      LOG_WARN(MODULE, "Command for %s rejected: %s, topic %s%s", name, reason, topic, more);
       break;
+  }
+}
+
+static void log_unknown_topic(const char *topic){
+  uint32_t notLogged = 0;
+  if(!subscriber_log_limit_hit(&gRejectLog, SUBSCRIBER_LOG_KEY_UNKNOWN_TOPIC, SUBSCRIBER_CMD_OK,
+                               millis(), &notLogged)) return;
+  if(notLogged > 0){
+    LOG_WARN(MODULE, "Command on unknown topic %s ignored (%lu more on unknown topics not logged)",
+             topic, (unsigned long)notLogged);
+  } else {
+    LOG_WARN(MODULE, "Command on unknown topic %s ignored", topic);
+  }
+}
+
+// Summary lines for counts that no later line would show (subscriber task,
+// once per loop turn: at least every SUBSCRIBER_RX_TIMEOUT_MS). At most one
+// line per call each, so a flood of summaries cannot form either.
+static void flush_log_limits(void){
+  uint32_t now = millis();
+  uint32_t key = 0, notLogged = 0;
+  subscriber_cmd_result_t last = SUBSCRIBER_CMD_OK;
+  if(subscriber_log_limit_take_flush(&gRejectLog, now, &key, &notLogged, &last)){
+    if(key == SUBSCRIBER_LOG_KEY_UNKNOWN_TOPIC){
+      LOG_WARN(MODULE, "Commands on unknown topics: %lu more ignored, not logged",
+               (unsigned long)notLogged);
+    } else {
+      const tag_config_t *tag = tag_find_by_id(key);
+      const char *name = (tag != NULL && tag->name != NULL) ? tag->name : "?";
+      LOG_WARN(MODULE, "Commands for %s: %lu more rejected, not logged (last: %s)", name,
+               (unsigned long)notLogged, subscriber_cmd_result_str(last));
+    }
+  }
+
+  bool dropFlush;
+  portENTER_CRITICAL(&gDropMux);
+  dropFlush = subscriber_log_slot_take_flush(&gDropLog, now, &notLogged);
+  portEXIT_CRITICAL(&gDropMux);
+  if(dropFlush){
+    LOG_WARN(MODULE, "Command queue full: %lu more messages dropped, not logged",
+             (unsigned long)notLogged);
   }
 }
 
@@ -133,14 +205,14 @@ static void subscriberTask(void *pv){
   }
 
   while(system_task_should_run(&gTask)){
+    flush_log_limits();
     if(xQueueReceive(gQueue, &msg, pdMS_TO_TICKS(SUBSCRIBER_RX_TIMEOUT_MS)) != pdPASS){
-      // LOG_ERROR(MODULE, "Failed to receive the message");
       continue;
     }
 
     const tag_config_t *tag = tag_find_by_topic(msg.topic);
     if(tag == NULL){
-      LOG_WARN(MODULE, "Command on unknown topic %s ignored", msg.topic);
+      log_unknown_topic(msg.topic);
       continue;
     }
 

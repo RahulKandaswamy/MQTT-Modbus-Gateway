@@ -19,7 +19,9 @@ typedef enum {
 
 /**
  * Arguments in the PsychicMqttClient onMessage order: retain BEFORE qos.
- * topic/payload: NUL-terminated (as PsychicMqttClient delivers them).
+ * topic/payload: NUL-terminated (as PsychicMqttClient delivers them). The
+ * library passes no payload length, so it is taken with strnlen: bytes after
+ * an embedded NUL are invisible.
  * out->len: payload length, capped at MQTT_MAX_PAYLOAD_LENGTH; that value means
  * the payload did not fit and out->payload holds only its first
  * MQTT_MAX_PAYLOAD_LENGTH - 1 bytes (the subscriber rejects it).

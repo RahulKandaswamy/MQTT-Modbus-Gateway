@@ -437,6 +437,22 @@ void test_f32_range(void) {
   TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_OUT_OF_RANGE, decode(TAG_FLOAT32, "{\"value\":1e-50}"));
 }
 
+static uint32_t f32_bits(float f) {
+  uint32_t b;
+  memcpy(&b, &f, sizeof(b));
+  return b;
+}
+
+void test_f32_negative_zero_normalised(void) {
+  // A slave reading the register pair as an integer would see 0x80000000.
+  TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_OK, decode(TAG_FLOAT32, "{\"value\":-0.0}"));
+  TEST_ASSERT_EQUAL_HEX32(0x00000000u, f32_bits(gOut.f32v));
+  TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_OK, decode(TAG_FLOAT32, "{\"value\":-0}"));
+  TEST_ASSERT_EQUAL_HEX32(0x00000000u, f32_bits(gOut.f32v));
+  TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_OK, decode(TAG_FLOAT32, "{\"value\":-1e-400}"));
+  TEST_ASSERT_EQUAL_HEX32(0x00000000u, f32_bits(gOut.f32v));
+}
+
 void test_f32_wrong_types(void) {
   TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_WRONG_TYPE, decode(TAG_FLOAT32, "{\"value\":\"1.5\"}"));
   TEST_ASSERT_EQUAL(SUBSCRIBER_CMD_WRONG_TYPE, decode(TAG_FLOAT32, "{\"value\":true}"));
@@ -532,6 +548,7 @@ int main(int, char**) {
   RUN_TEST(test_i32_wrong_types);
   RUN_TEST(test_f32_values);
   RUN_TEST(test_f32_range);
+  RUN_TEST(test_f32_negative_zero_normalised);
   RUN_TEST(test_f32_wrong_types);
   RUN_TEST(test_detail_empty_on_ok_and_non_value_errors);
   RUN_TEST(test_detail_truncated_and_terminated);
