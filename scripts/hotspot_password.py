@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compute a gateway's setup-hotspot SSID and password from its MAC (ADR 0020).
 
-Must match the firmware (include/hotspot_credentials.h):
+Must match the firmware (include/wifi_hotspot_cred.h):
   SSID     = "Xpredict_Gateway_" + upper-case hex of MAC bytes 5 and 6
   digest   = HMAC-SHA256(key, b"xiot-hotspot-v1" + the 6 MAC bytes)
   password = the first 60 bits of digest (big-endian bit order), 5 bits per
@@ -26,11 +26,11 @@ SSID_PREFIX = "Xpredict_Gateway_"
 CONTEXT = b"xiot-hotspot-v1"
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32: no I, L, O, U
 
-# Shared test vector with test/test_hotspot_credentials (key = bytes 0x00..0x1f).
+# Shared test vector with test/test_wifi_hotspot_cred (key = bytes 0x00..0x1f).
 TEST_KEY = bytes(range(32))
 TEST_MAC = bytes.fromhex("246F28123456")
 TEST_SSID = "Xpredict_Gateway_3456"
-TEST_PASSWORD = None  # filled in from the firmware test, see --self-test
+TEST_PASSWORD = "4AVF-QN8Q-GNV8"
 
 
 def derive(key, mac):
@@ -67,7 +67,7 @@ def main(argv):
     if len(argv) == 2 and argv[1] == "--self-test":
         ssid, pw = derive(TEST_KEY, TEST_MAC)
         print("test vector:", ssid, pw)
-        ok = ssid == TEST_SSID and (TEST_PASSWORD is None or pw == TEST_PASSWORD)
+        ok = ssid == TEST_SSID and pw == TEST_PASSWORD
         sys.exit(0 if ok else "self-test FAILED")
     if len(argv) != 2:
         sys.exit(__doc__)
