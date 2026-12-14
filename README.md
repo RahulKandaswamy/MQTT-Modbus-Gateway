@@ -21,7 +21,7 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 |---|---|
 | MCU board | Waveshare ESP32-S3R8 (16 MB flash, 8 MB octal PSRAM) |
 | Modbus RS485 | `Serial1`, RX/TX pins from config (default RX 18, TX 17), DE/RE on GPIO 21 |
-| Setup hotspot | SSID `Xpredict_Gateway`, portal at http://192.168.4.1 |
+| Setup hotspot | SSID `Xpredict_Gateway_XXXX` (last 4 hex digits of the factory MAC), a password per unit (see "Setup hotspot credentials"), portal at http://192.168.4.1 |
 | Portal login | from `portal` in `system_config.json` (shipped: `admin` / `change-me`). If that file is missing or unreadable, or its portal username or password is empty, the built-in recovery login `admin` / `admin` applies. Change both before deployment. |
 
 ## Repository layout
@@ -39,6 +39,7 @@ modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all r
 - [PlatformIO Core](https://docs.platformio.org/en/latest/core/installation/index.html) (or the VS Code extension)
 - Node.js 20+ (only to change the web portal)
 - A host C/C++ compiler (gcc/g++, or MinGW on Windows) for unit tests
+- The hotspot key in `secrets/hotspot_key.txt` (firmware builds fail without it, see below)
 
 ## Build and flash
 
@@ -54,6 +55,25 @@ board formats its empty filesystem on first boot and starts with default setting
 `uploadfs` is only needed to load a prepared configuration, and it **overwrites the device
 configuration** with the files in `data/`. Firmware older than the built-in portal served
 the page from LittleFS: do not combine an older firmware with a newer `littlefs.bin`.
+
+### Setup hotspot credentials (ADR 0020)
+
+Every unit opens its own setup hotspot: SSID `Xpredict_Gateway_` plus the last 4 hex digits of
+its factory MAC, and a password derived from that MAC and a secret key built into the
+firmware. The same firmware file is flashed to every unit; nothing is set by hand.
+
+- **The key:** `secrets/hotspot_key.txt` (64 hex characters, gitignored, never committed).
+  Create it once with `python scripts/new_hotspot_key.py` and **back it up outside the
+  repository**. Every build PC needs the same file (or `GATEWAY_HOTSPOT_KEY_HEX`); a different
+  key gives different passwords. Without a key the firmware build stops.
+- **At installation:** open the serial monitor after flashing. The unit prints
+  `Setup hotspot SSID 'Xpredict_Gateway_XXXX', factory MAC AA:BB:CC:DD:EE:FF` and
+  `Setup hotspot password: XXXX-XXXX-XXXX` (USB serial only). Put both on a label or the
+  installation sheet.
+- **Lost label:** `python scripts/hotspot_password.py AA:BB:CC:DD:EE:FF` prints the SSID and
+  password again from the MAC (needs the key file).
+- If the factory MAC cannot be read, the unit starts no hotspot at all (no fallback password)
+  and logs an ERROR; the portal stays reachable on the site network if Wi-Fi is configured.
 
 ## Web portal
 
