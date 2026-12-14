@@ -18,8 +18,10 @@
  * counts the boot and classifies the previous reset (system_health.h). After
  * SYSTEM_SAFE_MODE_CRASH_STREAK crashes in a row it decides safe mode, and the
  * field gate below keeps every FIELD step from running: only the RECOVERY
- * steps (hotspot, portal, Wi-Fi station) come up. Every restart this firmware
- * initiates goes through system_restart().
+ * steps (hotspot, portal, Wi-Fi station) come up. From a streak of
+ * SYSTEM_DEFAULTS_BOOT_CRASH_STREAK (ADR 0022) safe mode runs on built-in
+ * defaults: "config init" does not read the files (system_health_defaults_boot()).
+ * Every restart this firmware initiates goes through system_restart().
  *
  * Watchdogs (ISS-005): the "monitor start" step (right after "health record",
  * RECOVERY, also in safe mode) starts the health monitor (system_monitor.h).
@@ -183,6 +185,16 @@ static sys_status_t step_health_record(void){
     boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %s; field services not started; normal boot retry in %lu min",
              h.safeModeReason, (unsigned long)(SYSTEM_SAFE_MODE_RETRY_MS / 60000ULL));
   }
+  if(h.streakLowered){
+    // ADR 0022: one normal attempt with the files after a defaults boot.
+    boot_log(LOG_LEVEL_WARN, "Previous boot ran on built-in defaults: trying the configuration files, crash streak "
+             "lowered to %u (next crash: safe mode, the one after: defaults again)", (unsigned)r->crashStreak);
+  }
+  if(h.configDefaults){
+    // ISS-042 / ADR 0022: config init will not read the files this boot.
+    boot_log(LOG_LEVEL_WARN, "Crash streak %u: safe mode on built-in defaults, configuration files ignored "
+             "(ADR 0022). Save the configuration in the portal to repair it.", (unsigned)r->crashStreak);
+  }
   return SYS_OK;
 }
 
@@ -192,6 +204,8 @@ static sys_status_t step_health_record(void){
  */
 static bool boot_field_enabled(void){ return !system_health_safe_mode(); }
 
+// Runs after "health record" (static_assert in system_boot_table.cpp): config
+// asks system_health_defaults_boot() whether to skip the files (ADR 0022).
 static sys_status_t step_config_init(void){ return config_init(); }
 static sys_status_t step_event_init(void){ return event_init(); }
 
@@ -353,8 +367,8 @@ static void boot_run(void){
 
   const system_boot_status_t* bs = system_get_boot_status();
   if(bs->safeMode){
-    boot_log(LOG_LEVEL_ERROR, "SAFE MODE: %u field steps not run; hotspot, portal and Wi-Fi only",
-             (unsigned)bs->notRunTotal);
+    boot_log(LOG_LEVEL_ERROR, "SAFE MODE%s: %u field steps not run; hotspot, portal and Wi-Fi only",
+             system_health_defaults_boot() ? " ON BUILT-IN DEFAULTS" : "", (unsigned)bs->notRunTotal);
   }
   if(!bs->degraded){
     boot_log(LOG_LEVEL_INFO, "Boot complete%s", bs->safeMode ? " (safe mode)" : "");

@@ -173,6 +173,8 @@ sys_status_t system_health_boot(void){
   s.resetClass = dec.resetClass;
   s.restartRecovered = dec.restartRecovered;
   s.safeMode = dec.safeMode;
+  s.configDefaults = dec.configDefaults;
+  s.streakLowered = dec.streakLowered;
   memcpy(s.safeModeReason, dec.reason, sizeof(s.safeModeReason));
 
   if(store_record(&cur, &err) == STORE_NVS_FAILED){
@@ -184,6 +186,8 @@ sys_status_t system_health_boot(void){
   portENTER_CRITICAL(&gMux);
   memcpy(&gSnap, &s, sizeof(gSnap));
   portEXIT_CRITICAL(&gMux);
+  // ADR 0022: from here on config init can ask system_health_defaults_boot().
+  system_health_mode_publish(s.configDefaults);
   return SYS_OK;
 }
 

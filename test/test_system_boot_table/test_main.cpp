@@ -297,6 +297,13 @@ void test_health_record_before_every_field_step(void) {
   }
 }
 
+// ADR 0022: config init reads system_health_defaults_boot(), published by
+// the health record step.
+void test_health_record_before_config_init(void) {
+  ASSERT_BEFORE("health record", "config init");
+  TEST_ASSERT_EQUAL(BOOT_STEP_CONFIG_INIT, gTable[index_of("config init")].id);
+}
+
 void test_health_record_depends_on_nothing_and_nothing_on_it(void) {
   int h = index_of("health record");
   for (size_t d = 0; d < BOOT_MAX_DEPS; d++) TEST_ASSERT_NULL(gTable[h].dependsOn[d]);
@@ -400,6 +407,7 @@ int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_health_record_right_after_logger);
   RUN_TEST(test_health_record_before_every_field_step);
+  RUN_TEST(test_health_record_before_config_init);
   RUN_TEST(test_health_record_depends_on_nothing_and_nothing_on_it);
   RUN_TEST(test_real_table_safe_mode_runs_every_recovery_step_and_no_field_step);
   RUN_TEST(test_monitor_start_right_after_health_record);

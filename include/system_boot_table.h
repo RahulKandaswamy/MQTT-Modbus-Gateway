@@ -11,7 +11,9 @@
  *
  * Ordering rules (test/test_system_boot_table):
  *  - logger first, then "health record" (ISS-005: counts the boot, classifies
- *    the previous reset and decides safe mode), then config, then the event
+ *    the previous reset and decides safe mode), then config (which asks
+ *    system_health_defaults_boot() whether to skip the configuration files,
+ *    ADR 0022; pinned by a static_assert in the table), then the event
  *    loop and the app handler. "health record" is RECOVERY, depends on
  *    nothing, always succeeds, and comes before every FIELD step: in safe mode
  *    main.cpp's field gate keeps every FIELD step from running
