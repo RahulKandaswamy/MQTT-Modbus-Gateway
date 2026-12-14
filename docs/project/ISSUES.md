@@ -219,7 +219,7 @@ Graceful stop leaves the retained status topic at `{"value":1}` (LWT only fires 
 disconnects). Messages are dropped silently while disconnected: no counter (store-and-forward
 is FEAT-001).
 
-### ISS-017 · web · high · open
+### ISS-017 · web · medium · open (deferred by owner, 2026-12-14)
 **Secrets exposed by the portal.** `GET /api/config` returns Wi-Fi and MQTT passwords in
 clear text; basic auth over plain HTTP; default portal credentials.
 Done when: passwords are write-only through the API (masked on GET, empty on POST =
@@ -232,6 +232,9 @@ masked. Also: on built-in defaults the station now tries to join an open network
 (the old default password "1234" could never connect); consider keeping the station off on
 defaults (Q-007).
 
+Owner decision (2026-12-14): showing the Wi-Fi and MQTT passwords in the portal is accepted for
+the first delivery; not part of the must-fix list. Mitigation: per-unit hotspot credentials
+(ISS-020) and a changed portal login on every unit. Revisit with Q-007.
 ### ISS-018 · web · medium · open
 Portal firmware upload calls `/api/update` (`portal/src/api/ota.js`), which the firmware does
 not implement: the request hits the captive-portal redirect. Depends on the OTA decision
