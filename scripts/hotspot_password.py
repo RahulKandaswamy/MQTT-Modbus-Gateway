@@ -8,6 +8,9 @@ Must match the firmware (include/wifi_hotspot_cred.h):
              character from ALPHABET, 12 characters, grouped XXXX-XXXX-XXXX
 
 The MAC is the factory (eFuse base) MAC that the firmware prints at boot.
+The key fingerprint (first 4 bytes of SHA-256(b"xiot-key-fp" + key), hex) is
+printed by the build, by this script and in the unit's boot log: if they
+differ, the unit was built with another key.
 
 Usage:
   python scripts/hotspot_password.py 24:6F:28:12:34:56
@@ -44,12 +47,16 @@ def derive(key, mac):
     return ssid, pw[0:4] + "-" + pw[4:8] + "-" + pw[8:12]
 
 
+def key_fingerprint(key):
+    return hashlib.sha256(b"xiot-key-fp" + key).hexdigest()[:8].upper()
+
+
 def load_key():
     key = os.environ.get("GATEWAY_HOTSPOT_KEY_HEX", "").strip()
     if not key:
         if not os.path.isfile(KEY_FILE):
             sys.exit("No key: " + KEY_FILE + " missing and GATEWAY_HOTSPOT_KEY_HEX not set")
-        with open(KEY_FILE, encoding="ascii") as f:
+        with open(KEY_FILE, encoding="utf-8-sig", errors="replace") as f:
             key = f.read().strip()
     if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
         sys.exit("The key must be 64 hex characters")
@@ -66,14 +73,16 @@ def parse_mac(text):
 def main(argv):
     if len(argv) == 2 and argv[1] == "--self-test":
         ssid, pw = derive(TEST_KEY, TEST_MAC)
-        print("test vector:", ssid, pw)
+        print("test vector:", ssid, pw, "fingerprint", key_fingerprint(TEST_KEY))
         ok = ssid == TEST_SSID and pw == TEST_PASSWORD
         sys.exit(0 if ok else "self-test FAILED")
     if len(argv) != 2:
         sys.exit(__doc__)
-    ssid, pw = derive(load_key(), parse_mac(argv[1]))
+    key = load_key()
+    ssid, pw = derive(key, parse_mac(argv[1]))
     print("SSID:     " + ssid)
     print("Password: " + pw)
+    print("Key fingerprint: " + key_fingerprint(key))
 
 
 if __name__ == "__main__":
