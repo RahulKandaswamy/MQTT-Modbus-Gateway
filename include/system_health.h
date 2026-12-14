@@ -18,8 +18,8 @@
  *  - Writes: the RTC mirror once at boot (system_health_boot) and once when a
  *    normal boot becomes stable if the crash streak was non-zero. NVS only
  *    when system_health_nvs_write_needed() says so (first record, a change of
- *    the crash streak up to the defaults-boot threshold 5 (ADR 0022), a
- *    change of the record's defaultsBoot flag, the stable clear, or 16
+ *    the crash streak up to the defaults-boot threshold 5 (ADR 0022), the
+ *    stable clear, or 16
  *    boots behind), so a boot loop cannot wear the nvs partition, and never in
  *    a boot whose NVS read failed with an unexpected error (a transient error
  *    must not replace a good record with a fresh one). Nothing else.

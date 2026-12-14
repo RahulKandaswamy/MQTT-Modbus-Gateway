@@ -173,6 +173,7 @@ bool system_health_blob_decode(const void* data, size_t len, system_health_recor
 
   *out = blob.rec;
   out->defaultsBoot = (blob.rec.defaultsBoot == 1u) ? 1u : 0u;
+  out->lastBootSafe = (blob.rec.lastBootSafe == 1u) ? 1u : 0u;
   memset(out->reserved, 0, sizeof(out->reserved));
   system_health_crash_t* c = &out->lastCrash;
   if (c->resetReason >= (uint8_t)SYSTEM_RESET_REASON_COUNT) c->resetReason = SYSTEM_RESET_UNKNOWN;
@@ -213,7 +214,8 @@ bool system_health_nvs_write_needed(system_health_nvs_read_t read,
   if (read != SYSTEM_HEALTH_NVS_READ_OK && read != SYSTEM_HEALTH_NVS_READ_NONE) return false;
   if (inNvs == NULL) return true;
   if (capped_streak(next->crashStreak) != capped_streak(inNvs->crashStreak)) return true;
-  if ((next->defaultsBoot != 0) != (inNvs->defaultsBoot != 0)) return true; /* ADR 0022 */
+  /* ADR 0022: defaultsBoot / lastBootSafe are never a reason of their own
+   * (they ride along with every write; why that suffices: header). */
   if (next->bootCount < inNvs->bootCount) return true; /* NVS ahead: resync */
   return next->bootCount - inNvs->bootCount >= SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS;
 }
@@ -327,6 +329,9 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
   decision->restartRecovered = system_health_restart_recovered(reason, cause);
 
   uint32_t crashedBoot = rec.bootCount;
+  // Mode of the previous (for a crash: the crashed) boot. A defaults boot is
+  // always a safe-mode boot; both flags are checked so either one suffices.
+  uint8_t prevSafe = (rec.lastBootSafe != 0 || rec.defaultsBoot != 0) ? 1u : 0u;
   rec.bootCount = sat_inc_u32(rec.bootCount);
 
   if (cls == SYSTEM_RESET_CLASS_BROWNOUT) {
@@ -347,24 +352,32 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
 
     if (rec.crashStreak >= SYSTEM_SAFE_MODE_CRASH_STREAK) {
       decision->safeMode = true;
-      // ADR 0022: crashes went on in safe mode, so a RECOVERY step (config
-      // load, Wi-Fi, web) may crash on the files: skip them entirely.
-      decision->configDefaults = (rec.crashStreak >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
+      // ADR 0022: only a crash of a boot that already ran in safe mode means a
+      // RECOVERY step (config load, Wi-Fi, web) may crash on the files: skip
+      // them entirely. A crash of a normal boot (a FIELD step, e.g. in the
+      // hourly retry) is handled by safe mode with the files.
+      bool crashedInSafeMode = (prevSafe != 0);
+      decision->configDefaults =
+          crashedInSafeMode && rec.crashStreak >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK;
       char what[SYSTEM_HEALTH_REASON_LEN];
       system_health_describe_crash(c, what, sizeof(what));
       snprintf(decision->reason, sizeof(decision->reason), "%u crashes in a row, last: %s",
                (unsigned)rec.crashStreak, what);
       decision->reason[sizeof(decision->reason) - 1] = '\0'; // NUL-safe on any libc
     }
-  } else if (rec.defaultsBoot != 0 && rec.crashStreak > SYSTEM_SAFE_MODE_CRASH_STREAK) {
+  } else if (cls != SYSTEM_RESET_CLASS_BROWNOUT && rec.defaultsBoot != 0 &&
+             rec.crashStreak > SYSTEM_SAFE_MODE_CRASH_STREAK) {
     // ADR 0022: a planned restart / power cycle after a defaults boot tries
     // the files again; a still-crashing config is back in safe mode with the
     // files after one crash and on defaults after two. Never raises a streak.
+    // Not on BROWNOUT: a supply that browns out on every defaults boot would
+    // otherwise cycle 3-4-5 through the files.
     rec.crashStreak = (uint8_t)SYSTEM_SAFE_MODE_CRASH_STREAK;
     decision->streakLowered = true;
   }
 
   rec.defaultsBoot = decision->configDefaults ? 1u : 0u;
+  rec.lastBootSafe = decision->safeMode ? 1u : 0u;
   memset(rec.reserved, 0, sizeof(rec.reserved));
   *next = rec;
 }

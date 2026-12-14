@@ -140,7 +140,7 @@ static void cmd_help(void){
   out("  fault drop-event <e> drop the next post of link event e (one-shot), e = network-up,");
   out("                       network-down, mqtt-connected, mqtt-disconnected, all-link; none disarms");
   out("  fault crash-config on|off  config panics before reading the files (survives crash resets,");
-  out("                       cleared by off and by a power cycle); defaults boot from streak %u",
+  out("                       cleared by off and by a power cycle); defaults from streak %u (crash in safe mode)",
       (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
 }
 
@@ -336,7 +336,8 @@ static void cmd_spin(const char* arg){
 }
 
 static void cmd_panic(void){
-  out("abort() now: expect reset reason panic, a crash (streak +1; %u in a row = safe mode, %u = defaults)",
+  out("abort() now: expect reset reason panic, a crash (streak +1; %u in a row = safe mode, %u with a crash "
+      "in safe mode = defaults)",
       (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK, (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
   Serial.flush();
   abort();
