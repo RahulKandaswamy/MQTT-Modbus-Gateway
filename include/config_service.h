@@ -43,7 +43,8 @@
  * tags, both sources CONFIG_SOURCE_DEFAULTS, faults "system_config.json: not
  * read after crashes, defaults used" and "tag_config.json: not read after
  * crashes, 0 tags" (config_store_load_defaults_boot). Saves on this boot do
- * not read the current file either (config_store_set_current_unread).
+ * not read the current file either: it is kept unread as <file>.crashed for
+ * USB recovery (config_store_set_current_unread); the log says so.
  * Fault build: on a normal boot, aborts just before the first file read if
  * system_fault_crash_config_armed(). */
 sys_status_t config_init(void);

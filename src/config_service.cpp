@@ -510,9 +510,16 @@ static sys_status_t save_begin(const char* file, config_status_t* result) {
 }
 
 // Logs the outcome once: OK at INFO, rejects/failures with each stored reason.
-static void log_save_result(const char* file, sys_status_t rc, const config_status_t* r) {
+// keptCrashed: a defaults-boot save moved the unread file to <file>.crashed.
+static void log_save_result(const char* file, sys_status_t rc, const config_status_t* r,
+                            bool keptCrashed) {
   if (rc == SYS_OK) {
-    LOG_INFO(MODULE, "Saved %s (previous file kept as .bak)", file);
+    if (keptCrashed) {
+      LOG_WARN(MODULE, "Saved %s; the file that was in use was not read (defaults boot) and "
+                       "was kept as %s.crashed", file, file);
+    } else {
+      LOG_INFO(MODULE, "Saved %s (previous file kept as .bak)", file);
+    }
     return;
   }
   if (rc == SYS_ERR_INVALID_PARAM) {
@@ -529,8 +536,10 @@ sys_status_t config_save_system(const char* text, size_t len, config_status_t* r
   sys_status_t rc = save_begin("system_config.json", result);
   if (rc != SYS_OK) return rc;
   rc = config_store_save_system(&kFsOps, text, len, result);
+  // Read while the lock is held: the flag belongs to this save.
+  bool keptCrashed = rc == SYS_OK && config_store_last_save_kept_crashed();
   lock_release();
-  log_save_result("system_config.json", rc, result);
+  log_save_result("system_config.json", rc, result, keptCrashed);
   return rc;
 }
 
@@ -588,8 +597,9 @@ sys_status_t config_commit_tags_upload(uint32_t uploadId, config_status_t* resul
   } else {
     config_store_discard_tags(&kFsOps);
   }
+  bool keptCrashed = rc == SYS_OK && config_store_last_save_kept_crashed();
   upload_leave(uploadId, true);
-  log_save_result("tag_config.json", rc, result);
+  log_save_result("tag_config.json", rc, result, keptCrashed);
   return rc;
 }
 

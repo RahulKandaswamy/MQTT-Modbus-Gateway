@@ -2057,15 +2057,103 @@ void test_defaults_boot_save_system_never_reads_current_file(void) {
   TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
   TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_PATH ";"), gFakeFs.log);
   TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_BAK_PATH ";"), gFakeFs.log);
-  // The suspect main is replaced, never promoted to the backup.
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_CRASHED_PATH ";"),
+                           gFakeFs.log);
+  // The suspect main is never promoted to the backup: it is renamed aside.
   assert_live_system(kSysNew, kSysOld);
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_TRUE(config_store_last_save_kept_crashed());
   // Tags untouched by a system save.
   TEST_ASSERT_EQUAL_STRING(kCrashTags, fake_fs_get(CONFIG_TAGS_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_TAGS_CRASHED_PATH));
   // Next (normal) boot loads the new file.
   config_store_set_current_unread(false);
   boot_system();
   TEST_ASSERT_TRUE(system_equals(&sys, kSysNew));
   TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));  // kept
+}
+
+// Review scenario: the crash came from tag_config.json; the good system file
+// (broker, credentials, Modbus) must stay recoverable after a system save.
+void test_defaults_boot_save_keeps_good_main_as_crashed(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);     // good, in use before the crash
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOlder);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  fake_fs_reboot();
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_PATH ";"), gFakeFs.log);
+  assert_live_system(kSysNew, kSysOlder);
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+}
+
+void test_defaults_boot_save_replaces_older_crashed(void) {
+  fake_fs_put(CONFIG_SYSTEM_CRASHED_PATH, "older crashed generation");
+  fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_EQUAL_STRING(kSysNew, fake_fs_get(CONFIG_SYSTEM_PATH));
+}
+
+void test_defaults_boot_second_save_keeps_crashed_file(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysOlder));
+  // Second save on the same boot: main is this boot's validated file; it
+  // becomes .bak as on a normal boot, the unread file stays in .crashed.
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_FALSE(config_store_last_save_kept_crashed());
+  assert_live_system(kSysNew, kSysOlder);
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+}
+
+void test_crashed_file_is_never_loaded_at_boot(void) {
+  // Only .crashed exists (e.g. main and .bak lost): defaults, not .crashed.
+  fake_fs_put(CONFIG_SYSTEM_CRASHED_PATH, kSysOld);
+  fake_fs_put(CONFIG_TAGS_CRASHED_PATH, kTagsOld);
+  boot_system();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, ".crashed"), gFakeFs.log);
+  boot_tags();
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_EQUAL_UINT16(0, tags.count);
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, ".crashed"), gFakeFs.log);
+  // Nor does a normal save touch it.
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOlder);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_EQUAL_STRING(kTagsOld, fake_fs_get(CONFIG_TAGS_CRASHED_PATH));
+  TEST_ASSERT_FALSE(config_store_last_save_kept_crashed());
+}
+
+void test_defaults_boot_final_rename_failure_puts_main_back(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  fake_fs_reboot();
+  // Ops: write tmp, read tmp, exists main, remove .crashed, rename aside,
+  // rename tmp -> main (op 5).
+  gFakeFs.failOp = 5;
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "cannot rename temp file"));
+  TEST_ASSERT_FALSE(config_store_last_save_kept_crashed());
+  assert_live_system(kCrashSys, kSysOld);
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_CRASHED_PATH));
+}
+
+void test_defaults_boot_crashed_remove_failure_changes_nothing(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+  fake_fs_put(CONFIG_SYSTEM_CRASHED_PATH, "older");
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  fake_fs_reboot();
+  gFakeFs.failOp = 3;  // remove .crashed
+  TEST_ASSERT_EQUAL(SYS_ERR_FAIL, save_system(kSysNew));
+  TEST_ASSERT_TRUE(has_file_fault(&result, "cannot remove old .crashed"));
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_EQUAL_STRING("older", fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
 }
 
 void test_defaults_boot_save_system_without_current_file(void) {
@@ -2073,6 +2161,8 @@ void test_defaults_boot_save_system_without_current_file(void) {
   config_store_load_defaults_boot(&sys, &tags, &st);
   TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
   assert_live_system(kSysNew, kSysOld);
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_FALSE(config_store_last_save_kept_crashed());
 }
 
 void test_defaults_boot_save_system_still_strict(void) {
@@ -2083,6 +2173,8 @@ void test_defaults_boot_save_system_still_strict(void) {
   TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
   TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_BAK_PATH));
   TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_CRASHED_PATH));
+  TEST_ASSERT_FALSE(config_store_last_save_kept_crashed());
 }
 
 void test_defaults_boot_commit_tags_never_reads_current_file(void) {
@@ -2092,14 +2184,20 @@ void test_defaults_boot_commit_tags_never_reads_current_file(void) {
   TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(kTagsNew));
   TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_TAGS_PATH ";"), gFakeFs.log);
   assert_live_tags(kTagsNew, kTagsOld);
+  TEST_ASSERT_EQUAL_STRING(kCrashTags, fake_fs_get(CONFIG_TAGS_CRASHED_PATH));
+  TEST_ASSERT_TRUE(config_store_last_save_kept_crashed());
   TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_CRASHED_PATH));
 }
 
-void test_defaults_boot_save_power_cut_loads_backup_or_new(void) {
-  // Ops: write tmp, read tmp, exists main, remove main, rename = 5.
-  for (int n = 0; n <= 5; n++) {
+void test_defaults_boot_save_power_cut_loads_main_backup_or_new(void) {
+  // The suspect main is valid here (kSysOlder), so the test can tell it, the
+  // backup (kSysOld) and the new file apart; .crashed is never loaded.
+  // Ops: write tmp, read tmp, exists main, remove .crashed, rename main ->
+  // .crashed, rename tmp -> main = 6.
+  for (int n = 0; n <= 6; n++) {
     setUp();
-    fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+    fake_fs_put(CONFIG_SYSTEM_PATH, kSysOlder);
     fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
     config_store_load_defaults_boot(&sys, &tags, &st);
     config_tag_list_free(&tags);
@@ -2108,13 +2206,47 @@ void test_defaults_boot_save_power_cut_loads_backup_or_new(void) {
     char msg[48];
     snprintf(msg, sizeof(msg), "cut after %d ops", n);
     TEST_ASSERT_EQUAL_STRING_MESSAGE(kSysOld, fake_fs_get(CONFIG_SYSTEM_BAK_PATH), msg);
-    // The next boot is a normal one: new file, or (main cut away) the backup,
-    // or the unchanged suspect main (which goes back to defaults by crashing).
+    // The next boot is a normal one.
     config_store_set_current_unread(false);
     boot_system();
-    bool isNew = system_equals(&sys, kSysNew);
-    TEST_ASSERT_EQUAL_MESSAGE(n >= 5, isNew, msg);
-    if (!isNew) TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysOld), msg);
+    TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, ".crashed"), msg);
+    if (n <= 4) {
+      // Cut before main was moved aside: the unchanged main (if it still
+      // crashes, the streak returns the unit to defaults).
+      TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysOlder), msg);
+      TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_SYSTEM_CRASHED_PATH), msg);
+    } else if (n == 5) {
+      // Between the two renames: no main, the backup is loaded.
+      TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysOld), msg);
+      TEST_ASSERT_TRUE_MESSAGE(st.systemFromBackup, msg);
+      TEST_ASSERT_EQUAL_STRING_MESSAGE(kSysOlder, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH), msg);
+    } else {
+      TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysNew), msg);
+      TEST_ASSERT_EQUAL_STRING_MESSAGE(kSysOlder, fake_fs_get(CONFIG_SYSTEM_CRASHED_PATH), msg);
+    }
+    TEST_ASSERT_FALSE_MESSAGE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH), msg);
+  }
+}
+
+void test_defaults_boot_tags_power_cut_never_loads_crashed(void) {
+  // Ops: write tmp (web step), read tmp, exists main, remove .crashed,
+  // rename aside, rename tmp -> main = 6.
+  for (int n = 0; n <= 6; n++) {
+    setUp();
+    fake_fs_put(CONFIG_TAGS_PATH, kTagsOlder);
+    fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+    config_store_load_defaults_boot(&sys, &tags, &st);
+    config_tag_list_free(&tags);
+    gFakeFs.crashAfter = n;
+    (void)upload_and_commit_tags(kTagsNew);
+    char msg[48];
+    snprintf(msg, sizeof(msg), "cut after %d ops", n);
+    config_store_set_current_unread(false);
+    boot_tags();
+    TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, ".crashed"), msg);
+    const char* expect = n <= 4 ? kTagsOlder : (n == 5 ? kTagsOld : kTagsNew);
+    TEST_ASSERT_TRUE_MESSAGE(tags_equal(&tags, expect), msg);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(kTagsOld, fake_fs_get(CONFIG_TAGS_BAK_PATH), msg);
   }
 }
 
@@ -2137,10 +2269,17 @@ int main(int, char**) {
   RUN_TEST(test_defaults_boot_null_args_ignored);
   RUN_TEST(test_defaults_boot_config_saved_back_needs_only_ssid);
   RUN_TEST(test_defaults_boot_save_system_never_reads_current_file);
+  RUN_TEST(test_defaults_boot_save_keeps_good_main_as_crashed);
+  RUN_TEST(test_defaults_boot_save_replaces_older_crashed);
+  RUN_TEST(test_defaults_boot_second_save_keeps_crashed_file);
+  RUN_TEST(test_crashed_file_is_never_loaded_at_boot);
+  RUN_TEST(test_defaults_boot_final_rename_failure_puts_main_back);
+  RUN_TEST(test_defaults_boot_crashed_remove_failure_changes_nothing);
   RUN_TEST(test_defaults_boot_save_system_without_current_file);
   RUN_TEST(test_defaults_boot_save_system_still_strict);
   RUN_TEST(test_defaults_boot_commit_tags_never_reads_current_file);
-  RUN_TEST(test_defaults_boot_save_power_cut_loads_backup_or_new);
+  RUN_TEST(test_defaults_boot_save_power_cut_loads_main_backup_or_new);
+  RUN_TEST(test_defaults_boot_tags_power_cut_never_loads_crashed);
   RUN_TEST(test_normal_boot_save_still_reads_current_file);
   RUN_TEST(test_legacy_portal_removed_once);
   RUN_TEST(test_legacy_none_when_absent);
