@@ -25,7 +25,12 @@ typedef struct{
 
 /* Brings up the soft-AP (setup hotspot) and prepares the station. With an
  * empty SSID the station is disabled for this boot (wifi_station_disabled());
- * the hotspot and the portal still come up. */
+ * the hotspot and the portal still come up.
+ * Hotspot SSID "Xpredict_Gateway_XXXX" and password are per unit, derived from
+ * the factory MAC and the build's secret key (ISS-020, ADR 0020,
+ * include/wifi_hotspot_cred.h); SSID and MAC are logged, the password is
+ * printed on USB serial only. If the factory MAC cannot be read the hotspot
+ * stays off for this boot (ERROR log, still SYS_OK: the station runs). */
 sys_status_t wifi_init(const app_wifi_config_t* cfg);
 /* From INITIALIZED or STOPPED, with no previous task alive (else SYS_ERR_INVALID_STATE).
  * Drops events queued before the last stop and connects the STA (unless disabled). */

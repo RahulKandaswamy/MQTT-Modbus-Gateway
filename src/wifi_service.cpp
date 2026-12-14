@@ -10,6 +10,20 @@
 
 #include "system_task.h"
 #include "system_watch.h"
+#include "wifi_hotspot_cred.h"
+#include <esp_mac.h>
+
+/* The hotspot secret key (ISS-020, ADR 0020): generated into the build
+ * directory by scripts/hotspot_key_embed.py (pre-script of the firmware envs)
+ * from secrets/hotspot_key.txt or GATEWAY_HOTSPOT_KEY_HEX. Never in git. */
+#if !__has_include("hotspot_key.h")
+#error "hotspot_key.h missing: the firmware env must run scripts/hotspot_key_embed.py (extra_scripts) with a key in secrets/hotspot_key.txt or GATEWAY_HOTSPOT_KEY_HEX (ADR 0020)"
+#endif
+#include "hotspot_key.h"
+#if !defined(GATEWAY_HOTSPOT_KEY_BYTES) || !defined(GATEWAY_HOTSPOT_KEY_LEN)
+#error "hotspot_key.h does not define GATEWAY_HOTSPOT_KEY_BYTES / GATEWAY_HOTSPOT_KEY_LEN: rebuild with scripts/hotspot_key_embed.py (ADR 0020)"
+#endif
+static_assert(GATEWAY_HOTSPOT_KEY_LEN == WIFI_HOTSPOT_KEY_LEN, "hotspot key must be 32 bytes");
 
 #define MODULE "WIFI"
 
@@ -127,9 +141,13 @@ typedef struct {
   uint8_t reason;  // wifi_err_reason_t, DISCONNECTED only
 } wifi_msg_t;
 
-static const char* apSSID = "Xpredict_Gateway";
-// Placeholder: set a unique password per deployment before flashing (min 8 chars for WPA2).
-static const char* apPass = "ChangeMe123";
+// Per-unit setup hotspot (ISS-020, ADR 0020): SSID and password derived in
+// wifi_init() from the factory MAC and the build's secret key
+// (include/wifi_hotspot_cred.h, same as scripts/hotspot_password.py).
+static const uint8_t kHotspotKey[GATEWAY_HOTSPOT_KEY_LEN] = GATEWAY_HOTSPOT_KEY_BYTES;
+// Written once in wifi_init() before the soft-AP starts, read-only afterwards
+// (log lines). Empty: no hotspot in this boot (factory MAC unreadable).
+static char gApSsid[WIFI_HOTSPOT_SSID_SIZE] = "";
 
 static app_wifi_config_t gConfig;
 
@@ -248,7 +266,12 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
       LOG_DEBUG(MODULE, "%s ignored in %s", wifi_fsm_event_name(ev), wifi_fsm_state_name(before));
       break;
     case WIFI_LOG_STATION_DISABLED:
-      LOG_WARN(MODULE, "Station disabled: wifi.ssid is empty. Hotspot '%s' and the portal stay up", apSSID);
+      if(gApSsid[0] != '\0'){
+        LOG_WARN(MODULE, "Station disabled: wifi.ssid is empty. Hotspot '%s' and the portal stay up", gApSsid);
+      } else {
+        LOG_ERROR(MODULE, "Station disabled: wifi.ssid is empty and the hotspot is off (factory MAC unreadable): "
+                          "no network access, USB needed");
+      }
       break;
     case WIFI_LOG_CONNECTING:
       LOG_INFO(MODULE, "Connecting to '%s'...", gConfig.ssid);
@@ -422,7 +445,7 @@ void wifiEventHandler(WiFiEvent_t event, WiFiEventInfo_t info){
 
     // AP Events
     case ARDUINO_EVENT_WIFI_AP_START:
-      LOG_INFO(MODULE, "SoftAP Started (SSID: %s, IP: %s)", apSSID, WiFi.softAPIP().toString().c_str());
+      LOG_INFO(MODULE, "SoftAP Started (SSID: %s, IP: %s)", gApSsid, WiFi.softAPIP().toString().c_str());
       return;
     case ARDUINO_EVENT_WIFI_AP_STOP:
       LOG_INFO(MODULE, "SoftAP Stopped");
@@ -455,6 +478,44 @@ void wifiEventHandler(WiFiEvent_t event, WiFiEventInfo_t info){
     LOG_ERROR(MODULE, "message post into queue fail");
     return;
   }
+}
+
+/* Reads the factory MAC and derives this unit's hotspot SSID (into gApSsid) and
+ * password (ISS-020, ADR 0020). Prints SSID, MAC and password once for the
+ * installer's label.
+ *
+ * esp_efuse_mac_get_default(): the factory MAC from eFuse (the "base" MAC,
+ * = the STA MAC; the soft-AP MAC is base + 1). Not esp_read_mac(): that would
+ * follow a custom base MAC set with esp_base_mac_addr_set(); the password must
+ * stay tied to the chip. IDF 4.4 (Arduino-ESP32 2.0.17) has no ESP_MAC_BASE.
+ *
+ * false (MAC unreadable or implausible: all 0, all FF, multicast): no hotspot
+ * in this boot, ERROR log. Never a fixed or shared fallback password: that is
+ * what ISS-020 removed. A failed factory-MAC read means broken eFuse, on which
+ * the Wi-Fi driver itself depends; a retry would read the same bits. The
+ * station still connects if configured, so the portal stays reachable on the
+ * site LAN. */
+static bool wifi_hotspot_prepare(char password[WIFI_HOTSPOT_PASS_SIZE]){
+  uint8_t mac[WIFI_HOTSPOT_MAC_LEN] = {0};
+  password[0] = '\0';
+  esp_err_t err = esp_efuse_mac_get_default(mac);
+  if(err != ESP_OK || !wifi_hotspot_mac_plausible(mac)){
+    gApSsid[0] = '\0';
+    LOG_ERROR(MODULE, "Factory MAC unreadable (%s, %02X:%02X:%02X:%02X:%02X:%02X): setup hotspot NOT started "
+                      "(no shared fallback password, ADR 0020); portal only via the station",
+              esp_err_to_name(err), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return false;
+  }
+
+  wifi_hotspot_cred_derive(kHotspotKey, mac, gApSsid, password);
+  LOG_INFO(MODULE, "Setup hotspot SSID '%s', factory MAC %02X:%02X:%02X:%02X:%02X:%02X",
+           gApSsid, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  // Straight to USB serial, not through the logger: the password must only
+  // ever reach the physical serial port (ADR 0020), also if log lines get
+  // another sink later (web log buffer, MQTT, flash). Same line format.
+  Serial.printf("[INFO] [%s] Setup hotspot password: %s (for the unit label; USB serial only)\n",
+                MODULE, password);
+  return true;
 }
 
 sys_status_t wifi_init(const app_wifi_config_t* cfg){
@@ -495,19 +556,32 @@ sys_status_t wifi_init(const app_wifi_config_t* cfg){
     return SYS_ERR_NO_MEMORY;
   }
 
-  WiFi.mode(WIFI_AP_STA);
+  char apPass[WIFI_HOTSPOT_PASS_SIZE];
+  const bool hotspot = wifi_hotspot_prepare(apPass);
+
+  // persistent(false) BEFORE the first mode(): the Wi-Fi storage (RAM or NVS
+  // flash) is chosen once, at the driver's first start inside mode(); set
+  // afterwards it had no effect and every softAP()/begin() config was written
+  // to NVS. Without a hotspot the mode is STA only: AP_STA would start the
+  // soft-AP with whatever AP config the driver loaded from NVS (the old fixed
+  // password on units flashed before ISS-020).
   WiFi.persistent(false);
+  WiFi.mode(hotspot ? WIFI_AP_STA : WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(false);
 
-  IPAddress apIP(192, 168, 4, 1);
-  IPAddress apGateway(192, 168, 4, 1);
-  IPAddress apSubnet(255, 255, 255, 0);
-  WiFi.softAPConfig(apIP, apGateway, apSubnet);
+  if(hotspot){
+    IPAddress apIP(192, 168, 4, 1);
+    IPAddress apGateway(192, 168, 4, 1);
+    IPAddress apSubnet(255, 255, 255, 0);
+    WiFi.softAPConfig(apIP, apGateway, apSubnet);
 
-  if (!WiFi.softAP(apSSID, apPass)) {
-    LOG_ERROR(MODULE, "SoftAP startup failed!");
-    return SYS_ERR_FAIL;
+    const bool apOk = WiFi.softAP(gApSsid, apPass);
+    wifi_hotspot_wipe(apPass, sizeof(apPass));  // the driver keeps its own copy
+    if(!apOk){
+      LOG_ERROR(MODULE, "SoftAP startup failed!");
+      return SYS_ERR_FAIL;
+    }
   }
 
   WiFi.onEvent(wifiEventHandler);
