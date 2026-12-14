@@ -1,5 +1,6 @@
 import { icons } from '../utils/icons.js';
 import { getSystemInfo } from '../api/system.js';
+import { applyConfigMode } from '../utils/config-mode.js';
 
 export function renderTopbar() {
   return `
@@ -25,6 +26,7 @@ export function initTopbar() {
 async function fetchIP() {
   try {
     const info = await getSystemInfo();
+    applyConfigMode(info);  // settings-page notice on a defaults boot (ISS-042)
     const el = document.getElementById('topbar-ip-text');
     if (el && info.ipAddress) {
       el.textContent = info.ipAddress;

@@ -12,6 +12,7 @@ import { icons } from './utils/icons.js';
 import { apiGet, apiPost, describeFailure } from './api/client.js';
 import { RELOAD_AFTER_REBOOT_MS } from './api/system.js';
 import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from './utils/reboot.js';
+import { DEFAULTS_SAVE_CONFIRM, defaultsNoticeHtml, isDefaultsBoot } from './utils/config-mode.js';
 
 import * as dashboardPage from './pages/dashboard.js';
 import * as wifiPage from './pages/wifi.js';
@@ -34,8 +35,11 @@ function init() {
   const content = document.getElementById('page-content');
   let html = '';
   allPages.forEach((p, i) => {
+    // Settings pages: notice shown only while the gateway runs on built-in
+    // defaults (utils/config-mode.js; the dashboard has its own banner).
     html += `<div class="panel${i === 0 ? ' active' : ''}" id="panel-${p.id}">
       <div class="page-header"><h2>${p.title}</h2><p>${p.description}</p></div>
+      ${p.id !== dashboardPage.id ? defaultsNoticeHtml() : ''}
       ${p.render()}
     </div>`;
   });
@@ -113,6 +117,9 @@ async function handleSave() {
     showToast(bad.message, 'warning');
     return;
   }
+  // Defaults boot (ISS-042): the save replaces the saved files with what is on
+  // screen, which started from built-in defaults. A normal boot asks nothing.
+  if (isDefaultsBoot() && !confirm(DEFAULTS_SAVE_CONFIRM)) return;
   const config = {};
   allPages.forEach(p => { if (p.getData) Object.assign(config, p.getData()); });
 

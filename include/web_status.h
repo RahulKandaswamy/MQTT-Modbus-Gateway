@@ -35,13 +35,22 @@
  *               "bootCount", "crashCount", "brownoutCount", "crashStreak",
  *               "lastCrash": { "reason", "cause", "detail", "description",
  *                              "uptimeS", "boot" }   (only if crashCount > 0),
- *               "safeMode": { "active", "reason", "retryInS" },
+ *               "safeMode": { "active", "reason", "retryInS",
+ *                             "configDefaults", "configDefaultsReason",
+ *                             "streakLowered" },
  *               "stable", "storageOk", "storageErr" (only if !storageOk),
  *               "recordReset" }
  *   (ISS-005, system_health.h. Names are the system_*_name() strings.
  *    Before system_health_boot() ran: { "initialized": false } only.
  *    safeMode.reason is "" and retryInS 0 when not active; retryInS is the
- *    time left until the automatic normal attempt, rounded up, >= 0.)
+ *    time left until the automatic normal attempt, rounded up, >= 0.
+ *    configDefaults (ADR 0022, ISS-042): this boot runs on built-in defaults,
+ *    the configuration files were not read, so /api/config and the portal
+ *    forms show defaults and a save replaces the saved files.
+ *    configDefaultsReason: system_health_defaults_reason(crashStreak) when
+ *    configDefaults, else "". streakLowered: first boot after a defaults
+ *    boot, trying the files again with the crash streak lowered to 3 (normal
+ *    mode, so it may be true while active is false).)
  *   "watchdog": { "running", "hwWdtOk", "hwWdtTimeoutS", "idle1Watched",
  *                 "watchCount", "stackMinFreeBytes" }   (system_monitor.h)
  *   "logDropped": <log lines dropped since boot, logger busy>
@@ -83,9 +92,9 @@
  * members together, including the comma that joins them to the members
  * above (not the enclosing braces): every string at its buffer length made of
  * characters that all need escaping ('"', 2 bytes each), the longest names,
- * every number at its widest. Measured worst case is 1029 bytes; checked by
- * test_web_status. */
-#define WEB_STATUS_HEALTH_JSON_MAX_LEN 1152
+ * every number at its widest, configDefaultsReason for crash streak 255 (ADR
+ * 0022). Measured worst case is 1186 bytes; checked by test_web_status. */
+#define WEB_STATUS_HEALTH_JSON_MAX_LEN 1280
 
 /* Fixed name per sys_status_t: SYS_OK "ok", SYS_ERR_FAIL "fail",
  * SYS_ERR_INVALID_PARAM "invalid_param", SYS_ERR_INVALID_STATE

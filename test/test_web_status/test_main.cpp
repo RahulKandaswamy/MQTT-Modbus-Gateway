@@ -496,12 +496,112 @@ void test_health_normal_boot_exact_shape(void) {
       "{\"health\":{\"initialized\":true,\"resetReason\":\"software\",\"resetClass\":\"planned\","
       "\"restartNote\":{\"cause\":\"planned\",\"detail\":\"web reboot\",\"uptimeS\":3600},"
       "\"bootCount\":12,\"crashCount\":0,\"brownoutCount\":0,\"crashStreak\":0,"
-      "\"safeMode\":{\"active\":false,\"reason\":\"\",\"retryInS\":0},"
+      "\"safeMode\":{\"active\":false,\"reason\":\"\",\"retryInS\":0,"
+      "\"configDefaults\":false,\"configDefaultsReason\":\"\",\"streakLowered\":false},"
       "\"stable\":true,\"storageOk\":true,\"recordReset\":false},"
       "\"watchdog\":{\"running\":true,\"hwWdtOk\":true,\"hwWdtTimeoutS\":10,\"idle1Watched\":true,"
       "\"watchCount\":7,\"stackMinFreeBytes\":2412},"
       "\"logDropped\":0}",
       gOut);
+}
+
+// ADR 0022: fifth crash in a row, safe mode on built-in defaults.
+static void health_defaults_boot(uint8_t streak) {
+  health_safe_mode();
+  gHealth.record.crashCount = streak;
+  gHealth.record.crashStreak = streak;
+  gHealth.configDefaults = true;
+  snprintf(gHealth.safeModeReason, sizeof(gHealth.safeModeReason),
+           "%u crashes in a row, last: panic", (unsigned)streak);
+}
+
+void test_health_defaults_boot_exact_safe_mode_shape(void) {
+  health_defaults_boot(5);
+  mon_ok();
+  build_health(0, 0);
+  char safeMode[512];
+  serializeJson(gDoc["health"]["safeMode"], safeMode, sizeof(safeMode));
+  TEST_ASSERT_EQUAL_STRING(
+      "{\"active\":true,\"reason\":\"5 crashes in a row, last: panic\",\"retryInS\":3600,"
+      "\"configDefaults\":true,"
+      "\"configDefaultsReason\":\"5 crashes in a row, also in safe mode: configuration files "
+      "ignored, built-in defaults\","
+      "\"streakLowered\":false}",
+      safeMode);
+}
+
+void test_health_defaults_reason_uses_crash_streak(void) {
+  health_defaults_boot(17);
+  build_health(0, 0);
+  char expect[SYSTEM_HEALTH_DEFAULTS_REASON_LEN];
+  system_health_defaults_reason(17, expect, sizeof(expect));
+  TEST_ASSERT_EQUAL_STRING(expect,
+                           gDoc["health"]["safeMode"]["configDefaultsReason"].as<const char*>());
+  TEST_ASSERT_EQUAL(0, strncmp("17 crashes in a row",
+                               gDoc["health"]["safeMode"]["configDefaultsReason"].as<const char*>(),
+                               19));
+}
+
+void test_health_defaults_reason_widest_streak_not_truncated(void) {
+  health_defaults_boot(255);
+  build_health(0, 0);
+  const char* reason = gDoc["health"]["safeMode"]["configDefaultsReason"];
+  TEST_ASSERT_EQUAL_STRING(
+      "255 crashes in a row, also in safe mode: configuration files ignored, built-in defaults",
+      reason);
+  TEST_ASSERT_LESS_THAN(SYSTEM_HEALTH_DEFAULTS_REASON_LEN, strlen(reason) + 1);
+}
+
+void test_health_defaults_reason_empty_when_not_defaults(void) {
+  health_safe_mode();  // ordinary safe mode (streak 3)
+  build_health(0, 0);
+  JsonObject sm = gDoc["health"]["safeMode"];
+  TEST_ASSERT_TRUE(sm["configDefaults"].is<bool>());
+  TEST_ASSERT_FALSE(sm["configDefaults"].as<bool>());
+  TEST_ASSERT_TRUE(sm["configDefaultsReason"].is<const char*>());
+  TEST_ASSERT_EQUAL_STRING("", sm["configDefaultsReason"].as<const char*>());
+  TEST_ASSERT_TRUE(sm["streakLowered"].is<bool>());
+  TEST_ASSERT_FALSE(sm["streakLowered"].as<bool>());
+}
+
+// First boot after a defaults boot: normal mode, streak lowered to 3.
+void test_health_streak_lowered_reported_outside_safe_mode(void) {
+  health_normal();
+  gHealth.resetClass = SYSTEM_RESET_CLASS_PLANNED;
+  gHealth.record.crashStreak = 3;
+  gHealth.streakLowered = true;
+  gHealth.stableReached = false;
+  build_health(0, 0);
+  JsonObject sm = gDoc["health"]["safeMode"];
+  TEST_ASSERT_FALSE(sm["active"].as<bool>());
+  TEST_ASSERT_FALSE(sm["configDefaults"].as<bool>());
+  TEST_ASSERT_EQUAL_STRING("", sm["configDefaultsReason"].as<const char*>());
+  TEST_ASSERT_TRUE(sm["streakLowered"].as<bool>());
+}
+
+// The reason is printable ASCII made by the system module; this checks that the
+// JSON stays valid (and parses back to the same text) with the escaping
+// serializer and that nothing of the safe-mode reason leaks into it.
+void test_health_defaults_reason_is_valid_json_with_quoted_safe_mode_reason(void) {
+  health_defaults_boot(5);
+  memset(gHealth.safeModeReason, '"', SYSTEM_HEALTH_REASON_LEN - 1);
+  gHealth.safeModeReason[SYSTEM_HEALTH_REASON_LEN - 1] = '\0';
+  build_health(0, 0);  // asserts the output parses back
+  JsonObject sm = gDoc["health"]["safeMode"];
+  TEST_ASSERT_EQUAL(SYSTEM_HEALTH_REASON_LEN - 1, strlen(sm["reason"].as<const char*>()));
+  TEST_ASSERT_NULL(strchr(sm["configDefaultsReason"].as<const char*>(), '"'));
+  TEST_ASSERT_TRUE(sm["configDefaults"].as<bool>());
+}
+
+void test_health_defaults_not_shown_before_init(void) {
+  memset(&gHealth, 0, sizeof(gHealth));
+  gHealth.configDefaults = true;
+  gHealth.streakLowered = true;
+  gDoc.clear();
+  JsonObject root = gDoc.to<JsonObject>();
+  web_status_add_health(root, &gHealth, 0);
+  serializeJson(gDoc, gOut, sizeof(gOut));
+  TEST_ASSERT_EQUAL_STRING("{\"health\":{\"initialized\":false}}", gOut);
 }
 
 void test_health_safe_mode_reason_retry_and_last_crash(void) {
@@ -706,6 +806,8 @@ static void fill_health_worst_case(system_reset_reason_t crashReason,
   memset(gHealth.record.lastCrash.detail, '"', SYSTEM_HEALTH_DETAIL_LEN - 1);
   gHealth.safeMode = true;
   memset(gHealth.safeModeReason, '"', SYSTEM_HEALTH_REASON_LEN - 1);
+  gHealth.configDefaults = true;   // adds the reason text (streak 255: widest)
+  gHealth.streakLowered = false;   // "false" is one byte wider than "true"
   gHealth.stableReached = false;
   gHealth.storageOk = false;
   gHealth.storageErr = INT32_MIN;
@@ -1014,6 +1116,13 @@ int main(int, char**) {
   RUN_TEST(test_boot_safe_mode_and_not_run_total);
   RUN_TEST(test_health_normal_boot_exact_shape);
   RUN_TEST(test_health_safe_mode_reason_retry_and_last_crash);
+  RUN_TEST(test_health_defaults_boot_exact_safe_mode_shape);
+  RUN_TEST(test_health_defaults_reason_uses_crash_streak);
+  RUN_TEST(test_health_defaults_reason_widest_streak_not_truncated);
+  RUN_TEST(test_health_defaults_reason_empty_when_not_defaults);
+  RUN_TEST(test_health_streak_lowered_reported_outside_safe_mode);
+  RUN_TEST(test_health_defaults_reason_is_valid_json_with_quoted_safe_mode_reason);
+  RUN_TEST(test_health_defaults_not_shown_before_init);
   RUN_TEST(test_health_last_crash_only_when_crashes_counted);
   RUN_TEST(test_health_restart_note_only_when_valid);
   RUN_TEST(test_health_storage_error_only_when_not_ok);

@@ -169,6 +169,18 @@ void web_status_add_health(JsonObject root, const system_health_snapshot_t* h, u
   }
   sm["reason"] = (const char*)text;
   sm["retryInS"] = h->safeMode ? web_status_safe_mode_retry_in_s(uptimeMs) : 0u;
+  // ADR 0022 / ISS-042: on built-in defaults the portal forms show defaults,
+  // not the saved files; the portal warns before a save replaces them.
+  sm["configDefaults"] = h->configDefaults;
+  char defaultsReason[SYSTEM_HEALTH_DEFAULTS_REASON_LEN];
+  defaultsReason[0] = '\0';
+  if (h->configDefaults) {
+    char made[SYSTEM_HEALTH_DEFAULTS_REASON_LEN];
+    system_health_defaults_reason(r->crashStreak, made, sizeof(made));
+    web_copy_printable(defaultsReason, sizeof(defaultsReason), made, sizeof(made));
+  }
+  sm["configDefaultsReason"] = (const char*)defaultsReason;  // copied into the document
+  sm["streakLowered"] = h->streakLowered;
 
   o["stable"] = h->stableReached;
   o["storageOk"] = h->storageOk;

@@ -3,6 +3,7 @@ import { getSystemInfo, requestNormalBoot, RELOAD_AFTER_REBOOT_MS } from '../api
 import { describeFailure } from '../api/client.js';
 import { showToast } from '../components/toast.js';
 import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from '../utils/reboot.js';
+import { applyConfigMode, isConfigDefaults, safeModeOf } from '../utils/config-mode.js';
 
 export const id = 'dashboard';
 export const title = 'System Dashboard';
@@ -13,6 +14,20 @@ let refreshTimer = null;
 
 export function render() {
   return `
+    <!-- ── Built-in defaults (ISS-042, ADR 0022, filled by updateDefaultsBanner) ── -->
+    <div class="safe-mode-banner" id="defaults-banner" role="alert" hidden>
+      <div class="safe-mode-text">
+        <strong>Running on built-in defaults</strong>
+        <p id="defaults-cause"></p>
+        <p>The settings pages show defaults, not your saved values. Saving replaces the saved configuration with what you enter: re-enter your Wi-Fi, MQTT and Modbus settings and upload the tag file, then the gateway restarts and tries them.</p>
+      </div>
+    </div>
+
+    <!-- ── First boot after a defaults boot (filled by updateDefaultsBanner) ── -->
+    <div class="info-banner" id="streak-lowered-banner" role="status" hidden>
+      Trying the saved configuration again after a defaults boot.
+    </div>
+
     <!-- ── Safe mode (ISS-005, filled by updateSafeModeBanner) ── -->
     <div class="safe-mode-banner" id="safe-mode-banner" role="alert" hidden>
       <div class="safe-mode-text">
@@ -234,6 +249,8 @@ async function fetchSystemInfo() {
   try {
     const info = await getSystemInfo();
 
+    applyConfigMode(info);
+    updateDefaultsBanner(info);
     updateSafeModeBanner(info);
     updateFaultBanner(info);
     updateHealth(info);
@@ -328,13 +345,32 @@ async function fetchSystemInfo() {
   }
 }
 
+// Defaults-boot banner and the info line after one (ISS-042, ADR 0022).
+// Hidden when the firmware sends no `health.safeMode` (older versions).
+function updateDefaultsBanner(info) {
+  const sm = safeModeOf(info);
+  const defaults = isConfigDefaults(info);
+  const el = document.getElementById('defaults-banner');
+  if (el) {
+    el.hidden = !defaults;
+    if (defaults) {
+      const streak = Number(info.health.crashStreak);
+      const times = Number.isInteger(streak) && streak > 0 ? `${streak} times` : 'repeatedly';
+      setText('defaults-cause',
+        `The saved configuration crashed the gateway ${times}, so it was not loaded ` +
+        '(Wi-Fi station off, login admin/admin).');
+    }
+  }
+  const retryLine = document.getElementById('streak-lowered-banner');
+  if (retryLine) retryLine.hidden = defaults || !(sm && sm.streakLowered === true);
+}
+
 // Safe-mode banner (ISS-005). Device text only through textContent.
 // Hidden when not in safe mode or when the firmware sends no `health`.
 function updateSafeModeBanner(info) {
   const el = document.getElementById('safe-mode-banner');
   if (!el) return;
-  const health = info && info.health && typeof info.health === 'object' ? info.health : null;
-  const sm = health && health.safeMode && typeof health.safeMode === 'object' ? health.safeMode : null;
+  const sm = safeModeOf(info);
   const active = !!sm && sm.active === true;
   el.hidden = !active;
   if (!active) return;
