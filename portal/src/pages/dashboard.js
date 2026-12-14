@@ -3,7 +3,7 @@ import { getSystemInfo, requestNormalBoot, RELOAD_AFTER_REBOOT_MS } from '../api
 import { describeFailure } from '../api/client.js';
 import { showToast } from '../components/toast.js';
 import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from '../utils/reboot.js';
-import { applyConfigMode, isConfigDefaults, safeModeOf } from '../utils/config-mode.js';
+import { isConfigDefaults, observeMode, safeModeOf } from '../utils/config-mode.js';
 
 export const id = 'dashboard';
 export const title = 'System Dashboard';
@@ -19,7 +19,8 @@ export function render() {
       <div class="safe-mode-text">
         <strong>Running on built-in defaults</strong>
         <p id="defaults-cause"></p>
-        <p>The settings pages show defaults, not your saved values. Saving replaces the saved configuration with what you enter: re-enter your Wi-Fi, MQTT and Modbus settings and upload the tag file, then the gateway restarts and tries them.</p>
+        <p>The settings pages show defaults, not your saved values. Each save and each tag upload replaces that saved file and restarts the gateway right away, which then tries the saved files again; a replaced file is kept as &lt;file&gt;.crashed (recoverable over USB only).</p>
+        <p>If you are not sure which file crashed it, fix the settings first: Wi-Fi, MQTT, Modbus, and your own portal login on the Security page (otherwise admin/admin stays the login). Save, then upload the tag file.</p>
       </div>
     </div>
 
@@ -249,7 +250,7 @@ async function fetchSystemInfo() {
   try {
     const info = await getSystemInfo();
 
-    applyConfigMode(info);
+    observeMode(info);
     updateDefaultsBanner(info);
     updateSafeModeBanner(info);
     updateFaultBanner(info);
@@ -355,10 +356,10 @@ function updateDefaultsBanner(info) {
     el.hidden = !defaults;
     if (defaults) {
       const streak = Number(info.health.crashStreak);
-      const times = Number.isInteger(streak) && streak > 0 ? `${streak} times` : 'repeatedly';
+      const streakText = Number.isInteger(streak) && streak > 0 ? ` (crash streak ${streak})` : '';
       setText('defaults-cause',
-        `The saved configuration crashed the gateway ${times}, so it was not loaded ` +
-        '(Wi-Fi station off, login admin/admin).');
+        `The saved configuration was not loaded after repeated crashes in safe mode${streakText}: ` +
+        'the Wi-Fi station is off and the portal login is the recovery login admin/admin.');
     }
   }
   const retryLine = document.getElementById('streak-lowered-banner');

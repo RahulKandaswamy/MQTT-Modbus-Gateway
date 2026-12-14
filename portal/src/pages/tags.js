@@ -2,7 +2,8 @@ import { icons } from '../utils/icons.js';
 import { sectionCard } from '../components/form.js';
 import { showToast } from '../components/toast.js';
 import { apiUpload, describeFailure } from '../api/client.js';
-import { DEFAULTS_UPLOAD_CONFIRM, isDefaultsBoot } from '../utils/config-mode.js';
+import { getSystemInfo } from '../api/system.js';
+import { DEFAULTS_UPLOAD_CONFIRM, isDefaultsBoot, observeMode } from '../utils/config-mode.js';
 
 // Firmware limit for tag_config.json (CONFIG_TAGS_MAX_BYTES).
 const TAGS_MAX_BYTES = 256 * 1024;
@@ -60,7 +61,14 @@ export function init() {
       showToast(`File too large (max ${TAGS_MAX_BYTES} bytes)`, 'error');
       return;
     }
-    // Defaults boot (ISS-042): the upload replaces the saved tag file.
+    // Defaults boot (ISS-042): the upload replaces the saved tag file. The
+    // device's mode is read now, not taken from the last poll.
+    try {
+      observeMode(await getSystemInfo());
+    } catch (e) {
+      showToast('Connection error', 'error');
+      return;
+    }
     if (!confirm(isDefaultsBoot() ? DEFAULTS_UPLOAD_CONFIRM
       : 'Upload this tag registry? The gateway checks it and reboots to apply it.')) return;
     const btn = document.getElementById('btn-upload-tags');
