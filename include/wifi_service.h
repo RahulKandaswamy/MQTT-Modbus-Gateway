@@ -25,13 +25,21 @@ typedef struct{
 
 /* Brings up the soft-AP (setup hotspot) and prepares the station. With an
  * empty SSID the station is disabled for this boot (wifi_station_disabled());
- * the hotspot and the portal still come up. */
+ * the hotspot and the portal still come up.
+ * Hotspot SSID "Xpredict_Gateway_XXXX" and password are per unit, derived from
+ * the factory MAC and the build's secret key (ISS-020, ADR 0020,
+ * include/wifi_hotspot_cred.h); SSID and MAC are logged, the password is
+ * printed on USB serial only, with the key fingerprint. The soft-AP only ever
+ * beacons with the derived config. If the factory MAC cannot be read or the
+ * soft-AP fails to start, the hotspot stays off for this boot (ERROR log,
+ * Wi-Fi in STA mode, still SYS_OK: the station runs). SYS_ERR_FAIL if the
+ * driver cannot start, or an AP cannot be switched off (Wi-Fi stopped). */
 sys_status_t wifi_init(const app_wifi_config_t* cfg);
 /* From INITIALIZED or STOPPED, with no previous task alive (else SYS_ERR_INVALID_STATE).
  * Drops events queued before the last stop and connects the STA (unless disabled). */
 sys_status_t wifi_start(void);
 /* Bounded (WIFI_STOP_TIMEOUT_MS in wifi_service.cpp): returns when the task has exited.
- * The task disconnects the STA (soft-AP stays up) and posts APP_EVENT_NETWORK_DOWN if it
+ * The task disconnects the STA (soft-AP, if up, stays up) and posts APP_EVENT_NETWORK_DOWN if it
  * had announced NETWORK_UP. SYS_OK on a stopped/initialised service.
  * SYS_ERR_TIMEOUT: the task is still running; state stays RUNNING, call again.
  * Not from the Wi-Fi event handler or other callbacks (blocks). */
@@ -62,7 +70,7 @@ connection_state_t wifi_get_connection_state(void);
  */
 void wifi_get_link(bool *up, uint32_t *gotIpCount);
 /* true when wifi_init() found an empty SSID: the station is never started in
- * this boot (no WiFi.begin()), only the hotspot runs. Any task, after init. */
+ * this boot (no WiFi.begin()), only the hotspot (if up) runs. Any task, after init. */
 bool wifi_station_disabled(void);
 
 #endif

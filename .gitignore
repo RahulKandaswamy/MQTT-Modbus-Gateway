@@ -21,3 +21,6 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 *.swp
+
+# Setup-hotspot secret key (ISS-020, ADR 0020): never commit
+secrets/

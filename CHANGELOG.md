@@ -18,7 +18,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 > 2147483647 or with two tags on the same `topic` are now refused on save and those tags are
 > skipped at boot.
 
+> **Upgrade note (setup hotspot, ADR 0020):** the hotspot is now `Xpredict_Gateway_XXXX` with a
+> password per unit (printed on USB serial at boot; `scripts/hotspot_password.py <MAC>`).
+> Building firmware needs `secrets/hotspot_key.txt` (`scripts/new_hotspot_key.py`); keep the
+> same key for all builds and back it up.
+
 ### Fixed
+- Every unit had the same setup hotspot (`Xpredict_Gateway` / `ChangeMe123`), always on: one
+  leaked password opened every site. Name and password are now per unit, derived from the
+  factory MAC and a build key that is not in git (ISS-020, ADR 0020).
+- The Wi-Fi driver stored the hotspot and site Wi-Fi passwords in flash on every boot
+  (`WiFi.persistent(false)` came too late); units flashed earlier still hold them (ISS-052).
 - MQTT write commands are safe (ISS-013, ISS-014, ADR 0019): `retain` and `qos` were read in
   the wrong order; retained commands are ignored unless the tag sets `acceptRetained`;
   commands queued by the broker while offline are never applied; every value is checked

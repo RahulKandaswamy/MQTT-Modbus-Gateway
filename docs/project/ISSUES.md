@@ -242,7 +242,7 @@ Unknown paths redirect to `http://192.168.4.1/` also for clients on the STA netw
 (The reboot half is fixed by ISS-002: reboots are scheduled with an esp_timer, no
 `vTaskDelay`/`esp_restart` in handlers.)
 
-### ISS-020 · network · high · open
+### ISS-020 · network · high · fixed (`fix/iss-020-hotspot-credentials`)
 Setup hotspot SSID `Xpredict_Gateway` and password are the same for every unit
 (`src/wifi_service.cpp:130`), and the hotspot stays on in normal operation: one leaked
 password opens the gateway at every customer site. Decided (Q-009 → ADR 0020): SSID with the
@@ -251,6 +251,14 @@ in git; a release build without it fails), printed in the boot log, `scripts/` t
 recompute it. Done when: two units flashed with the same image show different SSIDs and
 passwords, the derivation is host-tested with a fixed test key, and the build fails without
 the key.
+Fixed (ADR 0020): `src/wifi_hotspot_cred.cpp` (portable SHA-256/HMAC, FIPS 180-4 and RFC 4231
+known answers, shared vector with `scripts/hotspot_password.py`, 22 host tests); key from
+`secrets/hotspot_key.txt` through `scripts/hotspot_key_embed.py`; password printed once on USB
+serial; no hotspot if the factory MAC is unreadable. Also fixed: `WiFi.persistent(false)` ran
+after the first `WiFi.mode()`, so every boot wrote the AP and station credentials to the
+driver's NVS. **Not verified on hardware**: two units show different SSIDs/passwords, the
+script reproduces them from the logged MAC, and the hotspot works in safe mode
+(`hardware-test` test 33).
 
 ### ISS-021 · network · medium · open
 While STA keeps retrying a missing AP, the soft-AP follows the scan across channels and
@@ -582,6 +590,16 @@ the Modbus write log comes from a FIFO that assumes eModbus calls back once per 
 order (true for ModbusClientRTU 1.7.6; a mismatch shows "?", logging only); measure the
 subscriber task stack high-water mark after the first command on hardware (decoder adds two
 JsonDocuments); "Subscriber not running" WARN is per message during a stop.
+
+### ISS-052 · network · medium · open
+Units flashed before ISS-020 keep the old hotspot config (`Xpredict_Gateway` /
+`ChangeMe123`) and the site Wi-Fi credentials in the Wi-Fi driver's NVS area (written on every
+boot until ISS-020 moved `WiFi.persistent(false)`). The driver still loads them at init (NVS
+is read even with RAM storage), but since the ISS-020 review the AP is started only after the
+derived config is set, so the old hotspot no longer beacons; the stored site password stays in
+flash. Done when: the first boot of the new firmware
+clears the driver's stored Wi-Fi config once (`esp_wifi_restore()` or erasing the `nvs.net80211`
+keys, with a one-time flag), host-tested where possible, checked on an upgraded board.
 ---
 
 ## Planned features
