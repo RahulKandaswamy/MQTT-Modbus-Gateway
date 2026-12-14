@@ -66,13 +66,3 @@ Until answered: nothing is pushed, work is merged locally (`STATUS.md`).
 Blocks: PRs and CI runs, branch protection, the push steps of the release process
 (`docs/VERSIONING.md` §3–4), GitHub Releases (ISS-027), Q-010. Depending on the answer,
 ADR 0001 (public repo without company history) may need to be superseded.
-
-### Q-012 · Safe mode when a recovery step crashes
-Safe mode (ADR 0012) skips only the field services; config load, the web server, the hotspot
-and the Wi-Fi station still run, so a crash inside one of them (e.g. a config file that crashes
-the parser) keeps restarting with the portal unreachable. Options: (a) after N further crashes in
-safe mode, ignore the config files and boot with built-in defaults (portal login `admin`/`admin`,
-files untouched, a portal save fixes them) · (b) skip the Wi-Fi station in safe mode, keep only
-the hotspot · (c) accept it.
-Recommendation: (a), possibly with (b).
-Blocks: ISS-042.

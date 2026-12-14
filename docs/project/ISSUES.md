@@ -464,7 +464,10 @@ just grows. Options: (a) after N crashes in safe mode, ignore the config files a
 built-in defaults (portal login `admin`/`admin`, files untouched, a portal save fixes them);
 (b) skip "wifi start" in safe mode and keep only the hotspot; (c) accept it. Also: a crash
 before the "health record" step (logger init, before `setup()`) is not counted.
-Done when: an owner decision, and a crash injected into config load ends in a reachable portal.
+Decided (Q-012 → ADR 0022): option (a), from a crash streak of 5 boot in safe mode on
+built-in defaults without reading the files.
+Done when: a crash injected into config load ends in a reachable portal on defaults within
+about 5 boots, the portal says why, and a portal save repairs it.
 
 ### ISS-043 · acquisition, modbus, mqtt, web · high · fixed (`fix/iss-043-stale-values`)
 **Library tasks are not watched; stale values stay valid.** The eModbus worker, the esp-mqtt
