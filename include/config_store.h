@@ -30,6 +30,8 @@
  *      SYS_ERR_NO_MEMORY (it may be good). Only a content fault makes main
  *      "unusable" here, never a memory or I/O failure.
  *   4. rename .tmp -> main.
+ *   Step 3 on a defaults boot (config_store_set_current_unread): main is not
+ *   read and is treated as unusable (removed; .bak kept).
  *   Running out of memory while reading or validating .tmp is
  *   SYS_ERR_NO_MEMORY too (the content was not judged): .tmp removed.
  *   Any storage failure: SYS_ERR_FAIL, a file-level fault in *result, .tmp
@@ -118,6 +120,37 @@ void config_store_load_system(const config_fs_ops_t* ops, config_system_t* out,
  * tagsFromBackup, tagsLoaded, tagsSkipped and faults in *status. */
 void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
                             config_status_t* status);
+
+/* ---------------------------------------------------------- defaults boot
+ * ADR 0022 / ISS-042: after repeated crashes in safe mode the gateway boots
+ * on built-in defaults without reading or parsing any configuration file
+ * (main, .bak or .tmp): a file that crashes the parser or a recovery step
+ * must not be touched again. */
+
+/* Reason in the two faults below (<= 28 chars, see config_system_fallback). */
+#define CONFIG_DEFAULTS_BOOT_REASON "not read after crashes"
+
+/* Fills *sys with config_system_defaults() except wifi.ssid = "" (no Wi-Fi
+ * station: hotspot only, ADR 0022; the parser's default "abcd" would start a
+ * station), empties *tags (must be empty) and records in *status (not reset):
+ * systemSource = tagsSource = CONFIG_SOURCE_DEFAULTS, tagsLoaded = 0 and the
+ * file-level faults
+ *   "system_config.json: not read after crashes, defaults used"
+ *   "tag_config.json: not read after crashes, 0 tags".
+ * Takes no file system: it cannot touch a file. Also switches saves to
+ * "current file not read" (config_store_set_current_unread(true)) for the
+ * rest of this boot. NULL args are ignored (nothing recorded for them). */
+void config_store_load_defaults_boot(config_system_t* sys, config_tag_list_t* tags,
+                                     config_status_t* status);
+
+/* Save step 3 without reading the current main file (defaults boot: that
+ * file may be what crashed the gateway; parsing it in the save would crash
+ * the save too). When on, a save treats an existing main as unusable without
+ * reading it: main is removed (replaced by the new file) and the existing
+ * .bak stays the backup. Main is the prime suspect of the crash, so it must
+ * not become the boot fallback. The new file is still validated strictly.
+ * Off at start; config_store_load_defaults_boot() turns it on. */
+void config_store_set_current_unread(bool on);
 
 /* ------------------------------------------------------------------- save */
 

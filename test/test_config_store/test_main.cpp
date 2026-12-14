@@ -69,6 +69,7 @@ void setUp(void) {
   lastHookMsg[0] = '\0';
   config_set_fault_hook(NULL);
   config_set_parse_memory_limit(0);
+  config_store_set_current_unread(false);
 }
 
 void tearDown(void) {
@@ -1945,8 +1946,202 @@ void test_legacy_records_no_fault(void) {
   TEST_ASSERT_EQUAL_INT(0, hookCalls);
 }
 
+/* ------------------------------------------- defaults boot (ADR 0022, ISS-042) */
+
+// Every config file (main, .bak, .tmp) present; main of each is the file
+// that "crashed" the gateway.
+static const char* const kCrashSys = "{\"wifi\":{\"ssid\":\"crash\"";
+static const char* const kCrashTags = "[{\"tagId\":";
+
+static void put_all_config_files(void) {
+  fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  fake_fs_put(CONFIG_SYSTEM_TMP_PATH, kSysOlder);
+  fake_fs_put(CONFIG_TAGS_PATH, kCrashTags);
+  fake_fs_put(CONFIG_TAGS_BAK_PATH, kTagsOld);
+  fake_fs_put(CONFIG_TAGS_TMP_PATH, kTagsOlder);
+}
+
+static void assert_all_config_files_untouched(void) {
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_BAK_PATH));
+  TEST_ASSERT_EQUAL_STRING(kSysOlder, fake_fs_get(CONFIG_SYSTEM_TMP_PATH));
+  TEST_ASSERT_EQUAL_STRING(kCrashTags, fake_fs_get(CONFIG_TAGS_PATH));
+  TEST_ASSERT_EQUAL_STRING(kTagsOld, fake_fs_get(CONFIG_TAGS_BAK_PATH));
+  TEST_ASSERT_EQUAL_STRING(kTagsOlder, fake_fs_get(CONFIG_TAGS_TMP_PATH));
+}
+
+void test_defaults_boot_reads_no_file_and_leaves_files_untouched(void) {
+  put_all_config_files();
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL_INT_MESSAGE(0, gFakeFs.opCount, gFakeFs.log);
+  assert_all_config_files_untouched();
+}
+
+void test_defaults_boot_gives_defaults_without_station(void) {
+  put_all_config_files();
+  config_store_load_defaults_boot(&sys, &tags, &st);
+
+  config_system_t expect;
+  config_system_defaults(&expect);
+  expect.wifi.ssid[0] = '\0';  // the only difference: no Wi-Fi station
+  TEST_ASSERT_EQUAL_MEMORY(&expect, &sys, sizeof(expect));
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.ssid);
+  // Recovery login of ADR 0022.
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalPassword);
+  TEST_ASSERT_NULL(tags.tags);
+  TEST_ASSERT_EQUAL_UINT16(0, tags.count);
+}
+
+void test_defaults_boot_status_and_fault_texts(void) {
+  config_set_fault_hook(count_hook);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  config_set_fault_hook(NULL);
+
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.systemSource);
+  TEST_ASSERT_EQUAL(CONFIG_SOURCE_DEFAULTS, st.tagsSource);
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+  TEST_ASSERT_FALSE(st.tagsFromBackup);
+  TEST_ASSERT_EQUAL_UINT16(0, st.tagsLoaded);
+  TEST_ASSERT_EQUAL_UINT16(0, st.tagsSkipped);
+  TEST_ASSERT_TRUE(config_has_faults(&st));
+  TEST_ASSERT_EQUAL_UINT8(2, st.faultCount);
+  TEST_ASSERT_EQUAL_UINT16(2, st.faultTotal);
+  TEST_ASSERT_EQUAL_STRING("system_config.json: not read after crashes, defaults used",
+                           st.faults[0]);
+  TEST_ASSERT_EQUAL_STRING("tag_config.json: not read after crashes, 0 tags", st.faults[1]);
+  TEST_ASSERT_TRUE(config_fault_is_file_level(st.faults[0]));
+  TEST_ASSERT_TRUE(config_fault_is_file_level(st.faults[1]));
+  TEST_ASSERT_EQUAL_INT(2, hookCalls);  // both logged once
+}
+
+void test_defaults_boot_faults_kept_after_mount_faults(void) {
+  // A mount fault first (status not reset by the defaults boot).
+  config_status_add_file_fault(&st, "LittleFS unreadable, not formatted");
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL_UINT8(3, st.faultCount);
+  TEST_ASSERT_EQUAL_STRING("LittleFS unreadable, not formatted", st.faults[0]);
+  TEST_ASSERT_TRUE(has_file_fault(&st, "system_config.json: not read after crashes"));
+}
+
+void test_defaults_boot_null_args_ignored(void) {
+  config_store_load_defaults_boot(NULL, NULL, NULL);
+  config_store_load_defaults_boot(&sys, NULL, NULL);
+  TEST_ASSERT_EQUAL_STRING("", sys.wifi.ssid);
+  TEST_ASSERT_EQUAL_STRING("admin", sys.portalUsername);
+}
+
+// The running defaults can be shown by GET /api/config and saved back once
+// the user enters a station; the strict save rejects the empty ssid alone.
+void test_defaults_boot_config_saved_back_needs_only_ssid(void) {
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  config_status_t r;
+  config_status_reset(&r);
+  config_system_t out;
+  // The defaults as the portal would send them, without a station.
+  const char* json =
+      "{\"wifi\":{\"ssid\":\"\",\"password\":\"\"},\"mqtt\":{\"broker\":\"b\",\"port\":1883},"
+      "\"modbus\":{},\"acquisition\":{},\"publisher\":{},"
+      "\"portal\":{\"username\":\"admin\",\"password\":\"admin\"}}";
+  config_parse_system_for_save(json, strlen(json), &out, &r);
+  TEST_ASSERT_EQUAL_UINT16(1, r.faultTotal);
+  TEST_ASSERT_TRUE(has_fault(&r, "system: wifi.ssid empty"));
+}
+
+void test_defaults_boot_save_system_never_reads_current_file(void) {
+  put_all_config_files();
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  fake_fs_reboot();  // clear the log
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_PATH ";"), gFakeFs.log);
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_SYSTEM_BAK_PATH ";"), gFakeFs.log);
+  // The suspect main is replaced, never promoted to the backup.
+  assert_live_system(kSysNew, kSysOld);
+  // Tags untouched by a system save.
+  TEST_ASSERT_EQUAL_STRING(kCrashTags, fake_fs_get(CONFIG_TAGS_PATH));
+  // Next (normal) boot loads the new file.
+  config_store_set_current_unread(false);
+  boot_system();
+  TEST_ASSERT_TRUE(system_equals(&sys, kSysNew));
+  TEST_ASSERT_FALSE(st.systemFromBackup);
+}
+
+void test_defaults_boot_save_system_without_current_file(void) {
+  fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, kSysOld);
+}
+
+void test_defaults_boot_save_system_still_strict(void) {
+  put_all_config_files();
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  TEST_ASSERT_EQUAL(SYS_ERR_INVALID_PARAM, save_system("{}"));
+  // Rejected: nothing changed except the (stale) .tmp, which the save owns.
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
+  TEST_ASSERT_EQUAL_STRING(kSysOld, fake_fs_get(CONFIG_SYSTEM_BAK_PATH));
+  TEST_ASSERT_FALSE(fake_fs_has(CONFIG_SYSTEM_TMP_PATH));
+}
+
+void test_defaults_boot_commit_tags_never_reads_current_file(void) {
+  put_all_config_files();
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  fake_fs_reboot();
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(kTagsNew));
+  TEST_ASSERT_NULL_MESSAGE(strstr(gFakeFs.log, "read " CONFIG_TAGS_PATH ";"), gFakeFs.log);
+  assert_live_tags(kTagsNew, kTagsOld);
+  TEST_ASSERT_EQUAL_STRING(kCrashSys, fake_fs_get(CONFIG_SYSTEM_PATH));
+}
+
+void test_defaults_boot_save_power_cut_loads_backup_or_new(void) {
+  // Ops: write tmp, read tmp, exists main, remove main, rename = 5.
+  for (int n = 0; n <= 5; n++) {
+    setUp();
+    fake_fs_put(CONFIG_SYSTEM_PATH, kCrashSys);
+    fake_fs_put(CONFIG_SYSTEM_BAK_PATH, kSysOld);
+    config_store_load_defaults_boot(&sys, &tags, &st);
+    config_tag_list_free(&tags);
+    gFakeFs.crashAfter = n;
+    (void)save_system(kSysNew);
+    char msg[48];
+    snprintf(msg, sizeof(msg), "cut after %d ops", n);
+    TEST_ASSERT_EQUAL_STRING_MESSAGE(kSysOld, fake_fs_get(CONFIG_SYSTEM_BAK_PATH), msg);
+    // The next boot is a normal one: new file, or (main cut away) the backup,
+    // or the unchanged suspect main (which goes back to defaults by crashing).
+    config_store_set_current_unread(false);
+    boot_system();
+    bool isNew = system_equals(&sys, kSysNew);
+    TEST_ASSERT_EQUAL_MESSAGE(n >= 5, isNew, msg);
+    if (!isNew) TEST_ASSERT_TRUE_MESSAGE(system_equals(&sys, kSysOld), msg);
+  }
+}
+
+void test_normal_boot_save_still_reads_current_file(void) {
+  // A defaults boot earlier in the process must not leak: the flag is reset.
+  config_store_load_defaults_boot(&sys, &tags, &st);
+  config_store_set_current_unread(false);
+  fake_fs_put(CONFIG_SYSTEM_PATH, kSysOld);
+  TEST_ASSERT_EQUAL(SYS_OK, save_system(kSysNew));
+  assert_live_system(kSysNew, kSysOld);  // usable main became the backup
+  TEST_ASSERT_EQUAL_INT_MESSAGE(SYSTEM_SAVE_OPS, gFakeFs.opCount, gFakeFs.log);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_defaults_boot_reads_no_file_and_leaves_files_untouched);
+  RUN_TEST(test_defaults_boot_gives_defaults_without_station);
+  RUN_TEST(test_defaults_boot_status_and_fault_texts);
+  RUN_TEST(test_defaults_boot_faults_kept_after_mount_faults);
+  RUN_TEST(test_defaults_boot_null_args_ignored);
+  RUN_TEST(test_defaults_boot_config_saved_back_needs_only_ssid);
+  RUN_TEST(test_defaults_boot_save_system_never_reads_current_file);
+  RUN_TEST(test_defaults_boot_save_system_without_current_file);
+  RUN_TEST(test_defaults_boot_save_system_still_strict);
+  RUN_TEST(test_defaults_boot_commit_tags_never_reads_current_file);
+  RUN_TEST(test_defaults_boot_save_power_cut_loads_backup_or_new);
+  RUN_TEST(test_normal_boot_save_still_reads_current_file);
   RUN_TEST(test_legacy_portal_removed_once);
   RUN_TEST(test_legacy_none_when_absent);
   RUN_TEST(test_legacy_remove_failure_reported);

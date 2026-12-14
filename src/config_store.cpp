@@ -38,6 +38,10 @@ static config_system_t gScratchSystem;
 
 #define REASON_LEN 40
 
+// Defaults boot (ADR 0022): saves must not read the current main file.
+// Written once at boot (config init), before any save can run.
+static bool gCurrentUnread = false;
+
 static bool ops_valid(const config_fs_ops_t* ops) {
   return ops != NULL && ops->exists != NULL && ops->remove != NULL && ops->rename != NULL &&
          ops->write_all != NULL && ops->read_all != NULL;
@@ -235,6 +239,23 @@ void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
   load_file(ops, &kTagsFile, out, status);
 }
 
+/* ========================================================= defaults boot */
+
+void config_store_load_defaults_boot(config_system_t* sys, config_tag_list_t* tags,
+                                     config_status_t* status) {
+  gCurrentUnread = true;
+  if (sys != NULL) {
+    config_system_fallback(sys, status, CONFIG_DEFAULTS_BOOT_REASON);
+    sys->wifi.ssid[0] = '\0';  // no station: hotspot only (ADR 0022)
+  }
+  if (tags != NULL) {
+    config_tags_fallback(tags, status, CONFIG_DEFAULTS_BOOT_REASON);
+    if (status != NULL) status->tagsSkipped = 0;
+  }
+}
+
+void config_store_set_current_unread(bool on) { gCurrentUnread = on; }
+
 /* ================================================================== save */
 
 // The parser's outcome suffixes are wrong for a rejected save (nothing was
@@ -311,16 +332,23 @@ static sys_status_t validate_and_swap(const config_fs_ops_t* ops, const file_des
 
   // 3. The current main becomes the backup only if it is usable; otherwise
   //    the existing .bak stays the last good file.
-  config_status_reset(&gCandMain);
   bool mainOk = false;
-  config_read_t rm = load_candidate(ops, f, f->path, false, out, &gCandMain, &mainOk);
-  config_tag_list_free(&list);
-  // Not readable (I/O error, no memory for the buffer) says nothing about its
-  // content: do not delete a possibly good file, give up instead.
-  if (rm == CONFIG_READ_FAILED) return storage_fail(ops, f, result, "cannot read current file");
-  // Same for memory: a main file that did not fit is not corrupt. Deleting
-  // it would leave an older .bak as the only copy (review of 5ffc3a5).
-  if (gCandMain.noMemory) return no_memory(ops, f, result, true);
+  if (gCurrentUnread) {
+    // Defaults boot (ADR 0022): main may be what crashed the gateway, so it
+    // is not parsed, and as the prime suspect it must not become the backup
+    // either: it is replaced like an unusable file, .bak stays.
+    mainOk = false;
+  } else {
+    config_status_reset(&gCandMain);
+    config_read_t rm = load_candidate(ops, f, f->path, false, out, &gCandMain, &mainOk);
+    config_tag_list_free(&list);
+    // Not readable (I/O error, no memory for the buffer) says nothing about its
+    // content: do not delete a possibly good file, give up instead.
+    if (rm == CONFIG_READ_FAILED) return storage_fail(ops, f, result, "cannot read current file");
+    // Same for memory: a main file that did not fit is not corrupt. Deleting
+    // it would leave an older .bak as the only copy (review of 5ffc3a5).
+    if (gCandMain.noMemory) return no_memory(ops, f, result, true);
+  }
   bool movedToBak = false;
   if (mainOk) {
     if (!ops->remove(f->bak)) return storage_fail(ops, f, result, "cannot remove old backup");
