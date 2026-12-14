@@ -15,18 +15,23 @@ dashboards and cloud rules are built against them. Change them deliberately.
 | Telemetry, one per PUBLISH tag | tag `topic` from tag config | `{"id":<tagId>,"ts":<ms since boot>,"type":"telemetry","value":<v>}` | 1 | no | `publisher.cpp` |
 | Gateway online | `<clientId>/MQTT-YT-300` | `{"value":1}` | 1 | yes | `mqtt_service.cpp` onConnect |
 | Gateway offline (LWT) | `<clientId>/MQTT-YT-300` | `{"value":0}` | 1 | yes | broker, on unclean disconnect |
-| Command, one per SUBSCRIBE tag | tag `topic` | `{"value":<v>}` | sub 1 | n/a | `subscriber.cpp` |
+| Command, one per SUBSCRIBE tag | tag `topic` | `{"value":<v>}`, checked by `subscriber_command_decode()` | sub 1 | retained ignored unless the tag sets `acceptRetained` | `subscriber.cpp` |
 | Alerts (module disabled) | `XP/TW-1/ALERTS` (hardcoded) | `{"type":"alert","severity":..,"message":..,"ts":..}` | 1 | yes | `alert_service.cpp` |
 
 `value` JSON type follows the tag `dataType`: BOOL → `true/false`, integer types → number,
-FLOAT32 → number, STRING → string.
+FLOAT32 → number, STRING → string. Commands (ADR 0019, `subscriber_command.cpp`): BOOL also
+accepts `0`/`1`; integers must be integral and in range (`5.0` ok, `5.5`/out of range
+rejected); FLOAT32 finite and in float range; strings, `null`, duplicate `value` keys and
+payloads over 511 bytes rejected. The connection is always a clean session, so commands queued
+by the broker while the gateway was offline are never delivered (`mqtt.cleanSession` ignored).
+A topic over 127 chars is dropped, never cut.
 
 Publishing: every `publishIntervalMs` all valid PUBLISH tags are sent (no report by
 exception yet). Invalid tags are skipped silently.
 
 Known gaps (fix, don't copy): `ts` is uptime not wall-clock; no quality field; graceful
-disconnect leaves the retained status at 1; no command acknowledgement; retained commands
-are re-applied on every reconnect; `onMessage` swaps qos/retain.
+disconnect leaves the retained status at 1; no command acknowledgement (write results are
+only logged).
 
 ## Change classification
 

@@ -12,7 +12,7 @@
     "password": "your_password",
     "clientId": "your_client_id",
     "secure": false,
-    "cleanSession": false,
+    "cleanSession": true,
     "autoReconnect": true,
     "keepAlive": 120
   },

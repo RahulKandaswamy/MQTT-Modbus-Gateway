@@ -1400,6 +1400,57 @@ void test_reject_text_tag_unknown_word_order(void) {
       "\"modbus\":{\"wordOrder\":\"X\"}}]",
       "tag 1: unknown wordOrder");
 }
+// ADR 0019: a non-boolean acceptRetained rejects the save (strict), text
+// without the "skipped" outcome.
+void test_reject_text_tag_accept_retained_not_boolean(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":1,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"topicType\":\"SUBSCRIBE\","
+      "\"access\":\"READ_WRITE\",\"modbus\":{},\"acceptRetained\":\"true\"}]",
+      "tag 1: acceptRetained not a boolean");
+}
+// TAG_ID_MAX (ISS-009 write-token bit): strict save rejects, no outcome suffix.
+void test_reject_text_tag_id_above_max(void) {
+  assert_tags_rejected_exact(
+      "[{\"tagId\":2147483648,\"topic\":\"t\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]",
+      "tag[0]: tagId above 2147483647");
+}
+// ISS-003: a duplicate topic rejects the save (strict), text without outcome.
+void test_reject_text_tag_duplicate_topic(void) {
+  assert_tags_rejected_exact("[" TAG(1, "plant/cmd", "TAG_UINT16") "," TAG(2, "plant/cmd",
+                                                                          "TAG_UINT16") "]",
+                             "tag 2: duplicate topic");
+  TEST_ASSERT_EQUAL_UINT16(1, result.faultTotal);
+  TEST_ASSERT_EQUAL_UINT16(1, result.tagsSkipped);
+}
+// ISS-003: topic over 127 bytes or with '+'/'#' rejects the save (strict).
+void test_reject_text_tag_topic_too_long(void) {
+  char upload[512];
+  char topic[129];
+  memset(topic, 't', 128);
+  topic[128] = '\0';
+  snprintf(upload, sizeof(upload),
+           "[{\"tagId\":1,\"topic\":\"%s\",\"dataType\":\"TAG_UINT16\",\"modbus\":{}}]", topic);
+  assert_tags_rejected_exact(upload, "tag 1: topic longer than 127 chars");
+}
+void test_reject_text_tag_topic_wildcard(void) {
+  assert_tags_rejected_exact("[" TAG(1, "plant/+/t", "TAG_UINT16") "]",
+                             "tag 1: topic contains MQTT wildcard (+ or #)");
+  assert_tags_rejected_exact("[" TAG(1, "plant/#", "TAG_UINT16") "]",
+                             "tag 1: topic contains MQTT wildcard (+ or #)");
+}
+void test_reject_text_tag_duplicate_topic_publish_and_subscribe(void) {
+  assert_tags_rejected_exact(
+      "[" TAG(1, "plant/t", "TAG_UINT16") ","
+      "{\"tagId\":2,\"topic\":\"plant/t\",\"topicType\":\"SUBSCRIBE\",\"access\":\"READ_WRITE\","
+      "\"dataType\":\"TAG_UINT16\",\"modbus\":{\"functionCode\":6}}]",
+      "tag 2: duplicate topic");
+}
+void test_commit_tags_topics_differing_in_case_accepted(void) {
+  fake_fs_put(CONFIG_TAGS_PATH, kTagsOld);
+  const char* upload = "[" TAG(1, "Plant/T", "TAG_UINT16") "," TAG(2, "plant/t", "TAG_UINT16") "]";
+  TEST_ASSERT_EQUAL(SYS_OK, upload_and_commit_tags(upload));
+  TEST_ASSERT_EQUAL_UINT16(0, result.faultTotal);
+}
 void test_reject_text_tags_bad_json(void) {
   assert_tags_rejected_exact("[{", "tag_config.json: bad JSON (IncompleteInput)");
 }
@@ -2009,6 +2060,13 @@ int main(int, char**) {
   RUN_TEST(test_reject_text_tag_unknown_topic_type);
   RUN_TEST(test_reject_text_tag_unknown_access);
   RUN_TEST(test_reject_text_tag_unknown_word_order);
+  RUN_TEST(test_reject_text_tag_accept_retained_not_boolean);
+  RUN_TEST(test_reject_text_tag_id_above_max);
+  RUN_TEST(test_reject_text_tag_duplicate_topic);
+  RUN_TEST(test_reject_text_tag_duplicate_topic_publish_and_subscribe);
+  RUN_TEST(test_reject_text_tag_topic_too_long);
+  RUN_TEST(test_reject_text_tag_topic_wildcard);
+  RUN_TEST(test_commit_tags_topics_differing_in_case_accepted);
   RUN_TEST(test_reject_text_tags_bad_json);
   RUN_TEST(test_reject_text_tags_root_not_array);
   RUN_TEST(test_reject_text_tags_empty);

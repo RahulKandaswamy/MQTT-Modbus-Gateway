@@ -245,7 +245,9 @@ void config_system_defaults(config_system_t* out) {
   copy_str(out->mqtt.password, sizeof(out->mqtt.password), "1234");
   copy_str(out->mqtt.clientId, sizeof(out->mqtt.clientId), "abcd");
   out->mqtt.secure = false;
-  out->mqtt.cleanSession = false;
+  // Ignored for the connection (always a clean session, ADR 0019); true so the
+  // defaults match what the gateway does and mqtt_init does not warn.
+  out->mqtt.cleanSession = true;
   out->mqtt.autoReconnect = true;
   out->mqtt.keepAlive = 120;
 
@@ -726,10 +728,25 @@ static bool opt_uint(JsonVariantConst v, uint32_t def, uint32_t minV,
 
 typedef enum { TAG_PARSE_OK, TAG_PARSE_SKIP, TAG_PARSE_NO_MEMORY } tag_parse_result_t;
 
+// 32-bit FNV-1a of a topic. Only a pre-filter for the duplicate-topic check:
+// equal hashes are confirmed with strcmp, so a collision costs one strcmp and
+// never skips a tag wrongly.
+static uint32_t topic_hash(const char* s) {
+  uint32_t h = 2166136261u;
+  for (; *s != '\0'; s++) {
+    h ^= (uint8_t)*s;
+    h *= 16777619u;
+  }
+  return h;
+}
+
 // Parses one array entry into *tag. On TAG_PARSE_SKIP one fault has been
-// recorded; on TAG_PARSE_OK *tag owns three malloc'd strings.
+// recorded; on TAG_PARSE_OK *tag owns three malloc'd strings and
+// acceptedHashes[acceptedCount] holds topic_hash(tag->topic).
+// acceptedHashes[i] is topic_hash(accepted[i].topic) for i < acceptedCount.
 static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
                                         const tag_config_t* accepted,
+                                        uint32_t* acceptedHashes,
                                         uint16_t acceptedCount,
                                         tag_config_t* tag, config_status_t* st) {
   memset(tag, 0, sizeof(*tag));
@@ -737,6 +754,11 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
   char label[24];
   JsonVariantConst idV = v["tagId"];
   bool idValid = !idV.is<bool>() && idV.is<uint32_t>();
+  // Top bit reserved for the Modbus write token (TAG_ID_MAX, ISS-009). The
+  // id is not usable, so the tag is labelled by its index like other
+  // invalid ids.
+  bool idTooLarge = idValid && idV.as<uint32_t>() > TAG_ID_MAX;
+  if (idTooLarge) idValid = false;
   if (idValid) {
     tag->tagId = idV.as<uint32_t>();
     snprintf(label, sizeof(label), "tag %lu", (unsigned long)tag->tagId);
@@ -752,6 +774,7 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
 
   if (!v.is<JsonObjectConst>()) SKIP("not an object");
   if (idV.isNull()) SKIP("missing tagId");
+  if (idTooLarge) SKIP("tagId above 2147483647");
   if (!idValid) SKIP("invalid tagId");
 
   JsonVariantConst dtV = v["dataType"];
@@ -782,12 +805,47 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
     tag->sourceConfig.modbus.wordOrder = parse_word_order(mb["wordOrder"], &unknownWordOrder);
   }
 
+  // Safety-relevant (ADR 0019): a wrong type is not guessed, the tag is
+  // skipped like other wrong-typed tag fields. null = absent. Accepted on
+  // tags that cannot receive commands (no effect there, no fault), like the
+  // modbus fields of a non-MODBUS tag.
+  JsonVariantConst arV = v["acceptRetained"];
+  if (!arV.isNull() && !arV.is<bool>()) SKIP("acceptRetained not a boolean");
+  tag->acceptRetained = arV.isNull() ? false : arV.as<bool>();
+
   const char* topic = str_or_null(v["topic"]);
   if (topic == NULL || topic[0] == '\0') SKIP("missing or empty topic");
+  // Checked before uniqueness, so an invalid topic never reserves a topic.
+  // Longer topics are dropped by the MQTT client on receive (TAG_TOPIC_MAX_LEN).
+  // Counted in bytes, as the client does.
+  static_assert(TAG_TOPIC_MAX_LEN == 127, "update the fault text below");
+  if (strlen(topic) > TAG_TOPIC_MAX_LEN) SKIP("topic longer than 127 chars");
+  // '+' and '#' are filter wildcards: invalid in a PUBLISH topic; a SUBSCRIBE
+  // tag would never match tag_find_by_topic (exact compare), and overlapping
+  // subscriptions can make a broker deliver one command twice. A topic
+  // starting with '$' is allowed (e.g. AWS IoT "$aws/things/..." topics).
+  if (strpbrk(topic, "+#") != NULL) SKIP("topic contains MQTT wildcard (+ or #)");
 
+  // Uniqueness against the tags accepted so far: the first one wins, a later
+  // duplicate is skipped. Topics (ISS-003, ISS-013): the subscriber resolves
+  // a command by topic (tag_find_by_topic, first match), so a second command
+  // tag with the same topic would never be written, and a PUBLISH tag sharing
+  // a SUBSCRIBE tag's topic would feed the gateway its own telemetry as
+  // commands. Exact, case-sensitive compare, as MQTT topics are. A duplicate
+  // tagId is reported in preference to a duplicate topic.
+  // Cost: one pass over the accepted tags per tag, O(n^2) integer compares
+  // overall (the same bound the tagId check always had); strcmp only on a
+  // hash match. CONFIG_TAGS_MAX_BYTES (256 KB) limits a file to a few
+  // thousand valid tags, i.e. some 10^7 integer compares at worst.
+  uint32_t hash = topic_hash(topic);
+  bool duplicateTopic = false;
   for (uint16_t i = 0; i < acceptedCount; i++) {
     if (accepted[i].tagId == tag->tagId) SKIP("duplicate tagId");
+    if (!duplicateTopic && acceptedHashes[i] == hash && strcmp(accepted[i].topic, topic) == 0) {
+      duplicateTopic = true;
+    }
   }
+  if (duplicateTopic) SKIP("duplicate topic");
 #undef SKIP
 
   tag->name = dup_str(str_or_null(v["name"]));
@@ -802,6 +860,7 @@ static tag_parse_result_t parse_one_tag(JsonVariantConst v, size_t index,
   if (unknownTopicType) config_status_add_fault(st, "%s: unknown topicType, default used", label);
   if (unknownAccess) config_status_add_fault(st, "%s: unknown access, default used", label);
   if (unknownWordOrder) config_status_add_fault(st, "%s: unknown wordOrder, default used", label);
+  acceptedHashes[acceptedCount] = hash;
   return TAG_PARSE_OK;
 }
 
@@ -871,16 +930,25 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
     return SYS_OK;
   }
   out->tags = tags;
+  // Topic hashes of the accepted tags (duplicate-topic check), freed below.
+  uint32_t* hashes = (uint32_t*)calloc(cap, sizeof(uint32_t));
+  if (hashes == NULL) {
+    st->noMemory = true;
+    config_tags_fallback(out, st, "not enough memory for tags");
+    return SYS_OK;
+  }
 
   size_t index = 0;
   for (JsonVariantConst v : arr) {
     if (index >= cap) break;
-    tag_parse_result_t r = parse_one_tag(v, index, tags, out->count, &tags[out->count], st);
+    tag_parse_result_t r =
+        parse_one_tag(v, index, tags, hashes, out->count, &tags[out->count], st);
     if (r == TAG_PARSE_OK) {
       out->count++;
     } else if (r == TAG_PARSE_SKIP) {
       if (st->tagsSkipped < UINT16_MAX) st->tagsSkipped++;
     } else {
+      free(hashes);
       st->tagsSkipped = 0;
       st->noMemory = true;
       config_tags_fallback(out, st, "not enough memory for tags");
@@ -888,6 +956,7 @@ static sys_status_t parse_tags_doc(JsonDocument& doc, const char* text, size_t l
     }
     index++;
   }
+  free(hashes);
   if (total > cap) {
     size_t extra = total - cap;
     uint32_t skipped = (uint32_t)st->tagsSkipped + (uint32_t)extra;

@@ -10,7 +10,28 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 > LittleFS image from the same release; an older firmware with this `littlefs.bin` has no
 > portal page. After upgrading, the old `/index.html` on LittleFS is deleted automatically.
 
+> **Upgrade note (MQTT commands, ADR 0019):** retained commands are now ignored unless the tag
+> sets `"acceptRetained": true`, and commands sent while a gateway was offline are no longer
+> applied when it reconnects (the connection is always a clean session; `mqtt.cleanSession` is
+> ignored). Command values outside the tag's type or range are rejected instead of wrapped. A
+> sender that relied on any of this must resend or opt in. Tag files with a `tagId` above
+> 2147483647 or with two tags on the same `topic` are now refused on save and those tags are
+> skipped at boot.
+
 ### Fixed
+- MQTT write commands are safe (ISS-013, ISS-014, ADR 0019): `retain` and `qos` were read in
+  the wrong order; retained commands are ignored unless the tag sets `acceptRetained`;
+  commands queued by the broker while offline are never applied; every value is checked
+  against the tag type and range (70000 into a UINT16 used to become 4464, `"abc"` became 0,
+  5.5 was cut to 5); cut, oversize or ambiguous payloads (duplicate `"value"` keys) are
+  rejected; each rejection logs one WARN with the tag, the reason and the topic.
+- A write the slave refuses or that times out no longer marks the tag invalid: write results
+  are logged ("Write to <tag> confirmed / failed") and never change the read value (ISS-009
+  part, ADR 0021).
+- A tag with a `tagId` above 65535 never received its Modbus replies (16-bit lookup).
+- Two tags on the same topic: only the first command tag was ever written, or a command tag
+  received telemetry. Duplicate topics are now rejected, and so are topics over 127 bytes or
+  with MQTT wildcards `+`/`#`, which loaded but never received a command (part of ISS-003).
 - A filesystem that cannot be mounted is no longer formatted silently: the gateway retries
   once, formats only an unreadable (corrupt) or blank partition, never on other errors, and
   reports it (`config.fsFormatted`, fault "LittleFS unreadable, formatted (config lost)" or
@@ -108,6 +129,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   about 1 s; a failed post logs "post failed, supervisor polls the link" (ISS-040, ADR 0018).
 
 ### Added
+- Optional tag field `acceptRetained` (default `false`, ADR 0019).
 - Fault build only: `fault drop-event <network-up|network-down|mqtt-connected|
   mqtt-disconnected|all-link|none>` drops the next post of that event, to test ISS-040 on
   hardware.
@@ -134,6 +156,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   against real data without flashing.
 
 ### Changed
+- `mqtt.cleanSession` defaults to `true` and is ignored for the connection (always clean,
+  ADR 0019); a `false` in the file logs one WARN at boot. The portal's "Clean Session" toggle
+  is removed.
+- `tagId` is limited to 0..2147483647 (the top bit marks Modbus write requests).
+- One log line per MQTT write: the subscriber's "Command dispatched" and the dispatcher's
+  "Dispatching MODBUS write" lines are DEBUG; the result line is INFO/WARN.
 - Wi-Fi: an empty `wifi.ssid` in `system_config.json` now leaves the station off (hotspot and
   portal only) with a config fault, instead of trying to connect. A `wifi.password` of 1-7
   characters is a boot fault and is rejected on save (WPA2: empty or 8-64); `reconnectTimeoutMs`

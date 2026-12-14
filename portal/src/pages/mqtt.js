@@ -22,7 +22,6 @@ export function render() {
       </div>
       <div class="options-group">
         ${toggleRow({ id: 'mqtt-secure', name: 'TLS / SSL', description: 'Encrypt transport with TLS' })}
-        ${toggleRow({ id: 'mqtt-cleanSession', name: 'Clean Session', description: 'Discard pending state on connect' })}
         ${toggleRow({ id: 'mqtt-autoReconnect', name: 'Auto Reconnect', description: 'Re-establish connection on broker disconnect', checked: true })}
       </div>
     `)}
@@ -42,7 +41,6 @@ export function setData(config) {
   if (m.clientId) el('mqtt-clientId').value = m.clientId;
   if (m.keepAlive) el('mqtt-keepAlive').value = m.keepAlive;
   el('mqtt-secure').checked = m.secure === true;
-  el('mqtt-cleanSession').checked = m.cleanSession === true;
   el('mqtt-autoReconnect').checked = m.autoReconnect !== false;
 }
 
@@ -57,7 +55,9 @@ export function getData() {
       clientId: el('mqtt-clientId')?.value.trim() || '',
       keepAlive: parseInt(el('mqtt-keepAlive')?.value) || 120,
       secure: el('mqtt-secure')?.checked ?? false,
-      cleanSession: el('mqtt-cleanSession')?.checked ?? false,
+      // Always true: the gateway always connects with a clean session (ADR 0019);
+      // false would only make mqtt_init log a WARN at every boot.
+      cleanSession: true,
       autoReconnect: el('mqtt-autoReconnect')?.checked ?? true,
     }
   };

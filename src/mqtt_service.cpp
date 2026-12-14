@@ -1,6 +1,7 @@
 #include <PsychicMqttClient.h>
 #include "mqtt_service.h"
 #include "mqtt_link.h"
+#include "mqtt_rx.h"
 #include "subscriber.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -384,12 +385,26 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   espCfg->reconnect_timeout_ms = MQTT_RECONNECT_TIMEOUT_MS;
 #endif
 
+  // Always a clean session (ISS-013, ADR 0019): with a persistent session and
+  // QoS 1 subscriptions the broker queues commands sent while the gateway is
+  // offline and delivers them on reconnect WITHOUT the retain flag, so the
+  // subscriber could not tell them from fresh ones. The gateway gains nothing
+  // from a persistent session: the subscriber re-subscribes on every new broker
+  // connection (restarted by the supervisor, ADR 0011/0018) and the gateway
+  // only publishes telemetry. A clean connect also discards a session the
+  // broker still holds from an earlier persistent connection.
+  // (Subscribing commands at QoS 0 instead is not enough: some brokers, e.g.
+  // EMQX by default, queue QoS 0 messages for persistent sessions too.)
+  if(!gConfig.cleanSession){
+    LOG_WARN(MODULE, "mqtt.cleanSession false ignored: commands queued while offline are never applied (ADR 0019)");
+  }
+
   gClient
   .setServer(gURI)
   .setCredentials(gConfig.username, gConfig.password)
   .setClientId(gConfig.clientId)
   .setKeepAlive(gConfig.keepAlive)
-  .setCleanSession(gConfig.cleanSession)
+  .setCleanSession(true)
   .setAutoReconnect(gConfig.autoReconnect)
   .setCACert(gConfig.caCert)
   .setWill(gStatusTopic, 1, true, "{\"value\":0}")
@@ -433,16 +448,24 @@ sys_status_t mqtt_init(const mqtt_config_t* cfg){
   .onSubscribe([](uint16_t packetId){
     LOG_INFO(MODULE, "Subscribe acknowledged, packet id: %d", packetId);
   })
-  .onMessage([](char* topic, char* payload, int qos, bool retain, bool dup){
-    mqtt_msg_t msg = {};
-
-    strncpy(msg.topic, topic, sizeof(msg.topic)-1);
-    msg.topic[sizeof(msg.topic)-1] = '\0';
-    strncpy(msg.payload, payload, sizeof(msg.payload)-1);
-    msg.payload[sizeof(msg.payload)-1] = '\0';
-    msg.len = strnlen(payload, sizeof(msg.payload)-1);
-    msg.qos = qos;
-    msg.retain = retain;
+  // Library order is (topic, payload, retain, qos, dup): retain BEFORE qos
+  // (ISS-014; the old lambda had them swapped). Runs on the esp-mqtt task.
+  // PsychicMqttClient reassembles messages that esp-mqtt delivers in chunks and
+  // passes complete, NUL-terminated copies, but no length: binary payloads are
+  // seen up to their first NUL (the decoder only accepts JSON text anyway).
+  .onMessage([](char* topic, char* payload, int retain, int qos, bool dup){
+    (void)dup;
+    // ~650 B on the esp-mqtt task stack, as before this change.
+    mqtt_msg_t msg;
+    // An oversize payload is copied cut, with len marking it: the subscriber
+    // rejects it with the tag name in the log (never parses a cut payload).
+    mqtt_rx_result_t r = mqtt_rx_copy(topic, payload, retain, qos, &msg);
+    if(r == MQTT_RX_TOPIC_TOO_LONG){
+      // A cut topic could equal another tag's topic: drop it.
+      LOG_WARN(MODULE, "Message dropped: topic longer than %u chars", (unsigned)(MQTT_MAX_TOPIC_LENGTH - 1));
+      return;
+    }
+    if(r != MQTT_RX_OK) return;
 
     subscriber_post(&msg);
   });

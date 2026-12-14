@@ -13,6 +13,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Largest valid tagId (0 is valid too). The top bit of the 32-bit eModbus
+ * request token is reserved to mark write requests (token = tagId |
+ * 0x80000000, ISS-009), so a tagId must fit in 31 bits. config_parse_tags
+ * skips tags above this value. */
+#define TAG_ID_MAX 0x7FFFFFFFUL
+
+/* Longest tag topic in bytes, without the terminating NUL. The MQTT client
+ * copies a received topic into char[MQTT_MAX_TOPIC_LENGTH] and drops longer
+ * ones (mqtt_rx_copy), so a longer SUBSCRIBE topic would never receive a
+ * command. Must stay equal to MQTT_MAX_TOPIC_LENGTH - 1 (include/mqtt_service.h).
+ * config_parse_tags skips tags with a longer topic. */
+#define TAG_TOPIC_MAX_LEN 127
+
 typedef enum {
   WORD_ABCD = 10,
   WORD_CDAB = 11,
@@ -93,6 +106,12 @@ typedef struct {
   tag_access_t access;
   tag_type_t dataType;
   tag_source_config_t sourceConfig;
+  /* JSON "acceptRetained" (optional, default false). When true, a command for
+   * this tag delivered with the MQTT retain flag is accepted; false = retained
+   * commands are ignored (ADR 0019). Only meaningful for command tags
+   * (topicType SUBSCRIBE with write access); kept but without effect on
+   * other tags. */
+  bool acceptRetained;
 } tag_config_t;
 
 #endif

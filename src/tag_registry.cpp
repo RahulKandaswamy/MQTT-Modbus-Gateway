@@ -59,7 +59,7 @@ uint16_t tag_count(){
   return gTagCount;
 }
 
-const tag_config_t* tag_find_by_id(uint16_t tagId){
+const tag_config_t* tag_find_by_id(uint32_t tagId){
   if (gTags == NULL) return NULL;
   for(uint16_t i = 0; i < gTagCount; i++){
     if(gTags[i].tagId == tagId){
