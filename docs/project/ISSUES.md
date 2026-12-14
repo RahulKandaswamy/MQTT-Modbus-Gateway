@@ -594,9 +594,10 @@ JsonDocuments); "Subscriber not running" WARN is per message during a stop.
 ### ISS-052 · network · medium · open
 Units flashed before ISS-020 keep the old hotspot config (`Xpredict_Gateway` /
 `ChangeMe123`) and the site Wi-Fi credentials in the Wi-Fi driver's NVS area (written on every
-boot until ISS-020 moved `WiFi.persistent(false)`). The driver loads them at start, so with
-`WIFI_AP_STA` the old hotspot can be up for a few milliseconds before `softAP()` replaces it,
-and the stored site password stays in flash. Done when: the first boot of the new firmware
+boot until ISS-020 moved `WiFi.persistent(false)`). The driver still loads them at init (NVS
+is read even with RAM storage), but since the ISS-020 review the AP is started only after the
+derived config is set, so the old hotspot no longer beacons; the stored site password stays in
+flash. Done when: the first boot of the new firmware
 clears the driver's stored Wi-Fi config once (`esp_wifi_restore()` or erasing the `nvs.net80211`
 keys, with a one-time flag), host-tested where possible, checked on an upgraded board.
 ---

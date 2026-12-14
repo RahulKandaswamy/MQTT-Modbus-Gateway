@@ -67,13 +67,16 @@ firmware. The same firmware file is flashed to every unit; nothing is set by han
   repository**. Every build PC needs the same file (or `GATEWAY_HOTSPOT_KEY_HEX`); a different
   key gives different passwords. Without a key the firmware build stops.
 - **At installation:** open the serial monitor after flashing. The unit prints
-  `Setup hotspot SSID 'Xpredict_Gateway_XXXX', factory MAC AA:BB:CC:DD:EE:FF` and
+  `Setup hotspot SSID 'Xpredict_Gateway_XXXX', factory MAC AA:BB:CC:DD:EE:FF, key fingerprint
+  XXXXXXXX` and
   `Setup hotspot password: XXXX-XXXX-XXXX` (USB serial only). Put both on a label or the
   installation sheet.
 - **Lost label:** `python scripts/hotspot_password.py AA:BB:CC:DD:EE:FF` prints the SSID and
   password again from the MAC (needs the key file).
-- If the factory MAC cannot be read, the unit starts no hotspot at all (no fallback password)
-  and logs an ERROR; the portal stays reachable on the site network if Wi-Fi is configured.
+- **Key fingerprint:** `pio run`, `hotspot_password.py` and the boot log all print it. If a
+  unit's fingerprint differs from yours, it was built with another key.
+- If the factory MAC cannot be read or the hotspot fails to start, the unit runs without a
+  hotspot (never a fallback or open one) and logs an ERROR; the portal stays reachable on the site network if Wi-Fi is configured.
 
 ## Web portal
 
