@@ -74,6 +74,23 @@ void test_sha256_million_a_streamed_in_odd_chunks(void){
   TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, got, 32);
 }
 
+// Padding edge cases: 55 = the last length whose padding fits one block,
+// 56 = the first that needs a second block, 63 / 64 / 65 around a full block.
+void test_sha256_a_repeated_around_block_edges(void){
+  static const struct { size_t n; const char* hex; } v[] = {
+    {55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+    {56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+    {63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+    {64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+    {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+  };
+  char buf[65];
+  memset(buf, 'a', sizeof(buf));
+  for(size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++){
+    assert_sha256(buf, v[i].n, v[i].hex);
+  }
+}
+
 void test_sha256_final_wipes_context(void){
   wifi_hotspot_sha256_t ctx;
   wifi_hotspot_sha256_init(&ctx);
@@ -111,6 +128,47 @@ void test_hmac_rfc4231_case6_key_longer_than_block(void){
   wifi_hotspot_hmac_sha256(key, sizeof(key), (const uint8_t*)msg, strlen(msg), got);
   hex_to_bytes("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", expect, 32);
   TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, got, 32);
+}
+
+// NIST HMAC example "keylen=blocklen": a key of exactly 64 bytes is used as is.
+void test_hmac_key_exactly_one_block(void){
+  uint8_t key[64];
+  for(unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)i;
+  const char* msg = "Sample message for keylen=blocklen";
+  uint8_t got[32], expect[32];
+  wifi_hotspot_hmac_sha256(key, sizeof(key), (const uint8_t*)msg, strlen(msg), got);
+  hex_to_bytes("8bb9a1db9806f20df7f77b82138c7914d174d59e13dc4d0169c9057b133e1d62", expect, 32);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, got, 32);
+}
+
+// 65 bytes: the first length that is hashed first.
+void test_hmac_key_one_byte_over_block(void){
+  uint8_t key[65];
+  for(unsigned i = 0; i < sizeof(key); i++) key[i] = (uint8_t)i;
+  const char* msg = "Sample message for keylen=blocklen";
+  uint8_t got[32], expect[32];
+  wifi_hotspot_hmac_sha256(key, sizeof(key), (const uint8_t*)msg, strlen(msg), got);
+  hex_to_bytes("5890dd7c325a59c6f25bf72df2554a72eca5d41d77166ad3b15cf58b7ee6ec64", expect, 32);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expect, got, 32);
+}
+
+/* ------------------------------------------------------- Key fingerprint */
+
+void test_key_fingerprint_test_key_matches_python_reference(void){
+  uint8_t key[WIFI_HOTSPOT_KEY_LEN];
+  test_key(key);
+  char fp[WIFI_HOTSPOT_KEY_FP_SIZE];
+  memset(fp, 0x7E, sizeof(fp));
+  wifi_hotspot_key_fingerprint(key, fp);
+  TEST_ASSERT_EQUAL_STRING("283B9DAB", fp);
+}
+
+void test_key_fingerprint_other_key(void){
+  uint8_t key[WIFI_HOTSPOT_KEY_LEN];
+  memset(key, 0x5a, sizeof(key));
+  char fp[WIFI_HOTSPOT_KEY_FP_SIZE];
+  wifi_hotspot_key_fingerprint(key, fp);
+  TEST_ASSERT_EQUAL_STRING("FF91EAE0", fp);
 }
 
 /* ------------------------------------------------------------ Derivation */
@@ -253,10 +311,15 @@ int main(int, char**){
   RUN_TEST(test_sha256_empty);
   RUN_TEST(test_sha256_two_blocks_fips180);
   RUN_TEST(test_sha256_million_a_streamed_in_odd_chunks);
+  RUN_TEST(test_sha256_a_repeated_around_block_edges);
   RUN_TEST(test_sha256_final_wipes_context);
   RUN_TEST(test_hmac_rfc4231_case1);
   RUN_TEST(test_hmac_rfc4231_case2);
   RUN_TEST(test_hmac_rfc4231_case6_key_longer_than_block);
+  RUN_TEST(test_hmac_key_exactly_one_block);
+  RUN_TEST(test_hmac_key_one_byte_over_block);
+  RUN_TEST(test_key_fingerprint_test_key_matches_python_reference);
+  RUN_TEST(test_key_fingerprint_other_key);
   RUN_TEST(test_derive_shared_vector_matches_python_reference);
   RUN_TEST(test_derive_more_vectors_match_python_reference);
   RUN_TEST(test_derive_neighbouring_macs_give_different_passwords);

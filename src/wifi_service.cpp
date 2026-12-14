@@ -54,7 +54,8 @@ static_assert(GATEWAY_HOTSPOT_KEY_LEN == WIFI_HOTSPOT_KEY_LEN, "hotspot key must
  * the status checks after it (and, rarely, an esp_wifi_connect(), see
  * wifi_call_begin), WiFi.disconnect() or WiFi.disconnect(true), or the link
  * check's reads (wifi_read_link, in a step that calls nothing else). A mode change
- * (esp_wifi_set_mode AP <-> AP+STA; the soft-AP stays up), a few esp_wifi_*
+ * (esp_wifi_set_mode AP <-> AP+STA; the soft-AP stays up; none without the
+ * hotspot, where STA_OFF is a plain disconnect), a few esp_wifi_*
  * requests served by the Wi-Fi driver task and one DHCP client start/stop
  * through the lwIP thread. None of them waits for the connection (no
  * waitForConnectResult); normally milliseconds. Estimate, not measured. */
@@ -145,9 +146,14 @@ typedef struct {
 // wifi_init() from the factory MAC and the build's secret key
 // (include/wifi_hotspot_cred.h, same as scripts/hotspot_password.py).
 static const uint8_t kHotspotKey[GATEWAY_HOTSPOT_KEY_LEN] = GATEWAY_HOTSPOT_KEY_BYTES;
-// Written once in wifi_init() before the soft-AP starts, read-only afterwards
-// (log lines). Empty: no hotspot in this boot (factory MAC unreadable).
+// Written in wifi_init() before the soft-AP starts, read-only afterwards
+// (log lines). Empty: no hotspot in this boot.
 static char gApSsid[WIFI_HOTSPOT_SSID_SIZE] = "";
+// true: the soft-AP runs with this unit's derived config. false (factory MAC
+// unreadable, or the AP failed to start): no hotspot in this boot, the
+// driver runs in STA mode only. Written in wifi_init() before the task can
+// exist, read by the wifi task.
+static volatile bool gHotspotUp = false;
 
 static app_wifi_config_t gConfig;
 
@@ -266,10 +272,10 @@ static void wifi_log(const wifi_fsm_out_t& o, wifi_fsm_event_t ev, uint8_t reaso
       LOG_DEBUG(MODULE, "%s ignored in %s", wifi_fsm_event_name(ev), wifi_fsm_state_name(before));
       break;
     case WIFI_LOG_STATION_DISABLED:
-      if(gApSsid[0] != '\0'){
+      if(gHotspotUp){
         LOG_WARN(MODULE, "Station disabled: wifi.ssid is empty. Hotspot '%s' and the portal stay up", gApSsid);
       } else {
-        LOG_ERROR(MODULE, "Station disabled: wifi.ssid is empty and the hotspot is off (factory MAC unreadable): "
+        LOG_ERROR(MODULE, "Station disabled: wifi.ssid is empty and the hotspot is off (see the boot log): "
                           "no network access, USB needed");
       }
       break;
@@ -355,16 +361,20 @@ static void wifi_step(wifi_fsm_event_t ev, uint8_t reason){
     wifi_post(APP_EVENT_NETWORK_DOWN, "NETWORK_DOWN");
   }
   if(o.actions & WIFI_ACT_DISCONNECT){
-    // Ends the attempt; STA stays enabled, the soft-AP stays up. Its
+    // Ends the attempt; STA stays enabled, the soft-AP (if up) stays up. Its
     // DISCONNECTED (ASSOC_LEAVE) is ignored by the FSM in RETRY_WAIT / IDLE.
     if(!WiFi.disconnect(false)){
       LOG_WARN(MODULE, "STA disconnect fail");
     }
   }
   if(o.actions & WIFI_ACT_STA_OFF){
-    // Switches the STA off; the soft-AP (setup portal) stays up. WiFi.begin()
-    // on the next start enables the STA again.
-    if(!WiFi.disconnect(true)){
+    // With the hotspot: switches the STA off (mode AP+STA -> AP); the soft-AP
+    // (setup portal) stays up. WiFi.begin() on the next start enables the STA
+    // again. Without the hotspot (mode STA): only disconnect. disconnect(true)
+    // would go to mode NULL, i.e. esp_wifi_stop() + esp_wifi_deinit(), and the
+    // next begin() would re-init the driver (reloading its NVS config); the STA
+    // staying enabled but unconnected is harmless (auto-reconnect is off).
+    if(!WiFi.disconnect(gHotspotUp)){
       LOG_WARN(MODULE, "STA disconnect fail");
     }
   }
@@ -508,14 +518,111 @@ static bool wifi_hotspot_prepare(char password[WIFI_HOTSPOT_PASS_SIZE]){
   }
 
   wifi_hotspot_cred_derive(kHotspotKey, mac, gApSsid, password);
-  LOG_INFO(MODULE, "Setup hotspot SSID '%s', factory MAC %02X:%02X:%02X:%02X:%02X:%02X",
-           gApSsid, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  char fp[WIFI_HOTSPOT_KEY_FP_SIZE];
+  wifi_hotspot_key_fingerprint(kHotspotKey, fp);  // not secret: names the key, as the build prints it
+  LOG_INFO(MODULE, "Setup hotspot SSID '%s', factory MAC %02X:%02X:%02X:%02X:%02X:%02X, key fingerprint %s",
+           gApSsid, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], fp);
   // Straight to USB serial, not through the logger: the password must only
   // ever reach the physical serial port (ADR 0020), also if log lines get
   // another sink later (web log buffer, MQTT, flash). Same line format.
   Serial.printf("[INFO] [%s] Setup hotspot password: %s (for the unit label; USB serial only)\n",
                 MODULE, password);
   return true;
+}
+
+static_assert(sizeof(((wifi_ap_config_t*)0)->ssid) >= WIFI_HOTSPOT_SSID_SIZE - 1u, "AP SSID field too small");
+static_assert(sizeof(((wifi_ap_config_t*)0)->password) >= WIFI_HOTSPOT_PASS_SIZE, "AP password field too small");
+
+/* Starts the soft-AP with the derived SSID and password; the AP never beacons
+ * with any other config (ISS-020 review). Expects the driver running in STA
+ * mode (WiFi.mode(WIFI_STA) in wifi_init).
+ *
+ * Why not WiFi.mode(WIFI_AP_STA) + WiFi.softAP() (Arduino-ESP32 2.0.17):
+ * mode() calls esp_wifi_set_mode() and esp_wifi_start() at once, so the AP
+ * starts with the driver's current AP config, and softAP() replaces it only
+ * afterwards (milliseconds of beacons). That config is what esp_wifi_init()
+ * loaded from NVS (cfg.nvs_enable = CONFIG_ESP32_WIFI_NVS_ENABLED = 1 in every
+ * esp32s3 sdkconfig of this core; esp_wifi_set_storage(RAM) only stops later
+ * writes): on units flashed before ISS-020 the old shared hotspot
+ * ("Xpredict_Gateway"/"ChangeMe123"), on a fresh chip the IDF default, an
+ * OPEN "ESP_xxxxxx" AP. esp_wifi_set_config(WIFI_IF_AP) cannot be called
+ * before the AP mode is set ("only when specified interface is enabled").
+ *
+ * Instead the IDF's documented order, with public esp_wifi_* calls only:
+ * stop the running driver (it stays initialised; Arduino's netifs and event
+ * forwarding, created by WiFi.mode(), stay), set mode AP+STA and the AP
+ * config while stopped, start. The stop/start raises STA_STOP / STA_START
+ * (Arduino resets its STA status bits, re-applies the sleep setting) and
+ * AP_START; no station is connected yet at this point.
+ *
+ * If the mode or config cannot be set, the mode goes back to STA before the
+ * start, so no AP with another config is started. *driverRunning: false if
+ * esp_wifi_start() failed (the caller restarts the STA). The fields match
+ * Arduino's softAP(ssid, pass) defaults (WiFiAP.cpp wifi_softap_config,
+ * channel 1), so the softAP() call after this finds the config equal and does
+ * not set it again. The config copy is wiped. */
+static esp_err_t wifi_ap_start_derived(const char* password, bool* driverRunning){
+  wifi_config_t conf;
+  memset(&conf, 0, sizeof(conf));
+  const size_t ssidLen = strlen(gApSsid);
+  memcpy(conf.ap.ssid, gApSsid, ssidLen);
+  conf.ap.ssid_len = (uint8_t)ssidLen;
+  memcpy(conf.ap.password, password, strlen(password) + 1u);
+  conf.ap.channel = 1;
+  conf.ap.authmode = WIFI_AUTH_WPA2_PSK;
+  conf.ap.ssid_hidden = 0;
+  conf.ap.max_connection = 4;
+  conf.ap.beacon_interval = 100;
+  conf.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
+  conf.ap.ftm_responder = false;
+
+  *driverRunning = true;
+  esp_err_t err = esp_wifi_stop();
+  if(err == ESP_OK){
+    err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if(err == ESP_OK){
+      err = esp_wifi_set_config(WIFI_IF_AP, &conf);
+    }
+    if(err != ESP_OK){
+      (void)esp_wifi_set_mode(WIFI_MODE_STA);  // checked by wifi_hotspot_off()
+    }
+    // Always: Arduino still counts the driver as started.
+    esp_err_t startErr = esp_wifi_start();
+    if(startErr != ESP_OK){
+      *driverRunning = false;
+      if(err == ESP_OK) err = startErr;
+    }
+  }
+  wifi_hotspot_wipe(&conf, sizeof(conf));
+  return err;
+}
+
+/* No hotspot in this boot: makes sure no AP runs (with any config) and the
+ * station driver runs. SYS_ERR_FAIL only if the AP cannot be switched off:
+ * then the driver is stopped altogether (no Wi-Fi at all is safer than an AP
+ * with a config that is not this unit's). */
+static sys_status_t wifi_hotspot_off(bool driverRunning){
+  gHotspotUp = false;
+  gApSsid[0] = '\0';
+  wifi_mode_t m = WIFI_MODE_NULL;
+  esp_err_t err = esp_wifi_get_mode(&m);
+  if(err == ESP_OK && (m & WIFI_MODE_AP) != 0){
+    err = esp_wifi_set_mode(WIFI_MODE_STA);  // a running driver stops the AP here
+    if(err == ESP_OK) err = esp_wifi_get_mode(&m);
+  }
+  if(err != ESP_OK || (m & WIFI_MODE_AP) != 0){
+    LOG_ERROR(MODULE, "Cannot switch the soft-AP off (%s): Wi-Fi stopped for this boot", esp_err_to_name(err));
+    (void)esp_wifi_stop();
+    return SYS_ERR_FAIL;
+  }
+  if(!driverRunning){
+    err = esp_wifi_start();
+    if(err != ESP_OK){
+      LOG_ERROR(MODULE, "Wi-Fi driver restart failed (%s)", esp_err_to_name(err));
+      return SYS_ERR_FAIL;
+    }
+  }
+  return SYS_OK;
 }
 
 sys_status_t wifi_init(const app_wifi_config_t* cfg){
@@ -557,32 +664,52 @@ sys_status_t wifi_init(const app_wifi_config_t* cfg){
   }
 
   char apPass[WIFI_HOTSPOT_PASS_SIZE];
-  const bool hotspot = wifi_hotspot_prepare(apPass);
+  bool hotspot = wifi_hotspot_prepare(apPass);
 
   // persistent(false) BEFORE the first mode(): the Wi-Fi storage (RAM or NVS
   // flash) is chosen once, at the driver's first start inside mode(); set
   // afterwards it had no effect and every softAP()/begin() config was written
-  // to NVS. Without a hotspot the mode is STA only: AP_STA would start the
-  // soft-AP with whatever AP config the driver loaded from NVS (the old fixed
-  // password on units flashed before ISS-020).
+  // to NVS. The driver starts in STA mode, never AP: an AP started by mode()
+  // would beacon with the AP config loaded from NVS or the IDF's open default
+  // (see wifi_ap_start_derived).
   WiFi.persistent(false);
-  WiFi.mode(hotspot ? WIFI_AP_STA : WIFI_STA);
+  if(!WiFi.mode(WIFI_STA)){
+    wifi_hotspot_wipe(apPass, sizeof(apPass));
+    LOG_ERROR(MODULE, "Wi-Fi driver start failed");
+    return SYS_ERR_FAIL;
+  }
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(false);
 
   if(hotspot){
-    IPAddress apIP(192, 168, 4, 1);
-    IPAddress apGateway(192, 168, 4, 1);
-    IPAddress apSubnet(255, 255, 255, 0);
-    WiFi.softAPConfig(apIP, apGateway, apSubnet);
-
-    const bool apOk = WiFi.softAP(gApSsid, apPass);
+    bool driverRunning = true;
+    const char* failedStep = "";
+    esp_err_t err = wifi_ap_start_derived(apPass, &driverRunning);
+    if(err != ESP_OK){
+      failedStep = "AP start";
+    } else {
+      IPAddress apIP(192, 168, 4, 1);
+      IPAddress apGateway(192, 168, 4, 1);
+      IPAddress apSubnet(255, 255, 255, 0);
+      if(!WiFi.softAPConfig(apIP, apGateway, apSubnet)){
+        failedStep = "softAPConfig";
+      } else if(!WiFi.softAP(gApSsid, apPass)){  // config already equal: checks, sets nothing
+        failedStep = "softAP";
+      }
+    }
     wifi_hotspot_wipe(apPass, sizeof(apPass));  // the driver keeps its own copy
-    if(!apOk){
-      LOG_ERROR(MODULE, "SoftAP startup failed!");
-      return SYS_ERR_FAIL;
+    if(failedStep[0] != '\0'){
+      // Never leave an AP up that is not this unit's derived one; continue
+      // like an unreadable MAC: station only (the portal on the site LAN).
+      LOG_ERROR(MODULE, "Setup hotspot failed to start (%s, %s): hotspot off for this boot, station only",
+                failedStep, err != ESP_OK ? esp_err_to_name(err) : "Arduino WiFi call returned false");
+      hotspot = false;
+      if(wifi_hotspot_off(driverRunning) != SYS_OK){
+        return SYS_ERR_FAIL;
+      }
     }
   }
+  gHotspotUp = hotspot;
 
   WiFi.onEvent(wifiEventHandler);
 

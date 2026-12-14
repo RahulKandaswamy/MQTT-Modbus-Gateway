@@ -158,6 +158,24 @@ void wifi_hotspot_hmac_sha256(const uint8_t* key, size_t keyLen,
 
 /* ------------------------------------------------------------ Credentials */
 
+void wifi_hotspot_key_fingerprint(const uint8_t key[WIFI_HOTSPOT_KEY_LEN],
+                                  char out[WIFI_HOTSPOT_KEY_FP_SIZE]){
+  static const char kHex[] = "0123456789ABCDEF";
+  static const char kContext[] = WIFI_HOTSPOT_KEY_FP_CONTEXT;
+  wifi_hotspot_sha256_t ctx;
+  uint8_t digest[WIFI_HOTSPOT_SHA256_LEN];
+  wifi_hotspot_sha256_init(&ctx);
+  wifi_hotspot_sha256_update(&ctx, (const uint8_t*)kContext, sizeof(kContext) - 1u);
+  wifi_hotspot_sha256_update(&ctx, key, WIFI_HOTSPOT_KEY_LEN);
+  wifi_hotspot_sha256_final(&ctx, digest);  // wipes ctx (it held the key)
+  for(unsigned i = 0; i < 4u; i++){
+    out[2u * i]      = kHex[digest[i] >> 4];
+    out[2u * i + 1u] = kHex[digest[i] & 0x0Fu];
+  }
+  out[8] = '\0';
+  wifi_hotspot_wipe(digest, sizeof(digest));
+}
+
 bool wifi_hotspot_mac_plausible(const uint8_t mac[WIFI_HOTSPOT_MAC_LEN]){
   bool allZero = true;
   bool allOnes = true;

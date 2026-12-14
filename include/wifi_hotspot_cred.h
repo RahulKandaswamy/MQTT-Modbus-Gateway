@@ -63,6 +63,20 @@ void wifi_hotspot_cred_derive(const uint8_t key[WIFI_HOTSPOT_KEY_LEN],
  */
 bool wifi_hotspot_mac_plausible(const uint8_t mac[WIFI_HOTSPOT_MAC_LEN]);
 
+#define WIFI_HOTSPOT_KEY_FP_CONTEXT "xiot-key-fp"
+/* 8 upper-case hex characters + NUL. */
+#define WIFI_HOTSPOT_KEY_FP_SIZE 9u
+static_assert(sizeof(WIFI_HOTSPOT_KEY_FP_CONTEXT) - 1u == 11u, "fingerprint context is 11 ASCII bytes, no NUL");
+
+/**
+ * Key fingerprint, not secret: the first 4 bytes of
+ * SHA-256("xiot-key-fp" (11 bytes, no NUL) + key[32]) as 8 upper-case hex
+ * characters. Shows which key a unit was built with (boot log) and matches
+ * scripts/hotspot_key_embed.py and scripts/hotspot_password.py.
+ */
+void wifi_hotspot_key_fingerprint(const uint8_t key[WIFI_HOTSPOT_KEY_LEN],
+                                  char out[WIFI_HOTSPOT_KEY_FP_SIZE]);
+
 /** Overwrites n bytes with zeros; not removed by the optimiser. */
 void wifi_hotspot_wipe(void* p, size_t n);
 
