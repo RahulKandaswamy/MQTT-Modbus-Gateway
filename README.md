@@ -217,6 +217,24 @@ by itself after 60 minutes (one normal attempt), or with **Restart normally** on
 dashboard; a portal save, the Reboot button and a power cycle also give one normal attempt.
 If that attempt crashes again before it has run 10 minutes, the next boot is safe mode again.
 
+If the gateway **keeps crashing in safe mode too** (5 crashes in a row, the last one in safe
+mode, e.g. because a configuration file crashes the parser), it boots in safe mode **on
+built-in defaults** (ADR 0022). A crash that only happens in normal mode (Modbus, MQTT) never
+leads there: the unit stays in safe mode with its files. On a defaults boot the configuration files are not read at all (and never formatted), the Wi-Fi station is
+off (setup hotspot only), the portal login is the recovery login `admin` / `admin`, and there
+are 0 tags. The dashboard shows "Running on built-in defaults" and every settings page "Showing
+built-in defaults, not your saved values". **The pages show defaults, not your saved values:
+saving replaces the saved configuration with what is on screen** (the portal asks first), so
+re-enter the real Wi-Fi, MQTT and Modbus settings (the defaults contain placeholders such as
+broker `www.abcd.com`) and set your own portal login on the Security page (otherwise
+`admin` / `admin` stays the login). Each save and each tag upload restarts the gateway right
+away; if you do not know which file crashed it, fix the settings first. The file that was in
+use is kept as `<file>.crashed` (never loaded; recoverable over USB only), the older `.bak`
+stays. A portal page loaded in one mode refuses to save after the gateway restarted in the
+other mode ("Reload the page before saving"). Any restart that is not a crash (the save, the 60-minute retry, **Restart
+normally**, a power cycle; not a brownout) tries the saved files again with the crash count set
+back to 3: the next crash gives safe mode with the files, the one after that defaults again.
+
 `GET /api/system` adds (existing fields unchanged):
 
 ```json
@@ -227,14 +245,17 @@ If that attempt crashes again before it has run 10 minutes, the next boot is saf
               "lastCrash": { "reason": "software", "cause": "health_watchdog", "detail": "acquisition",
                              "description": "task watchdog (acquisition)", "uptimeS": 95, "boot": 19 },
               "safeMode": { "active": true, "reason": "3 crashes in a row, last: task watchdog (acquisition)",
-                            "retryInS": 3540 },
+                            "retryInS": 3540, "configDefaults": false, "configDefaultsReason": "",
+                            "streakLowered": false },
               "stable": false, "storageOk": true, "recordReset": false },
 "watchdog": { "running": true, "hwWdtOk": true, "hwWdtTimeoutS": 10, "idle1Watched": true,
               "watchCount": 7, "stackMinFreeBytes": 2412 },
 "logDropped": 0
 ```
 
-`restartNote` is present only when the previous run left one (`cause` `none` is the uptime
+`safeMode.configDefaults` is true on a defaults boot (`configDefaultsReason` e.g. "5 crashes in a
+row, also in safe mode: configuration files ignored, built-in defaults"); `streakLowered` is true
+on the first boot after a defaults boot. `restartNote` is present only when the previous run left one (`cause` `none` is the uptime
 breadcrumb a crash leaves), `lastCrash` only when `crashCount > 0`, `storageErr` only when
 `storageOk` is false; before the record is read `health` is `{"initialized":false}`. Restart
 causes: `planned` (detail `web config`, `web tags`, `web reboot`), `user_normal_boot`

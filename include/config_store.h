@@ -30,6 +30,11 @@
  *      SYS_ERR_NO_MEMORY (it may be good). Only a content fault makes main
  *      "unusable" here, never a memory or I/O failure.
  *   4. rename .tmp -> main.
+ *   Step 3 on a defaults boot (config_store_set_current_unread): main is not
+ *   read; an existing main is renamed to <path>.crashed (an older .crashed
+ *   removed first); .bak is kept. If step 4 then fails, .crashed is renamed
+ *   back to main. A power cut between the two renames leaves no main: the
+ *   next (normal) boot loads .bak (or defaults); .crashed is never loaded.
  *   Running out of memory while reading or validating .tmp is
  *   SYS_ERR_NO_MEMORY too (the content was not judged): .tmp removed.
  *   Any storage failure: SYS_ERR_FAIL, a file-level fault in *result, .tmp
@@ -71,6 +76,12 @@
 #define CONFIG_TAGS_PATH "/tag_config.json"
 #define CONFIG_TAGS_TMP_PATH "/tag_config.json.tmp"   /* tag uploads stream here */
 #define CONFIG_TAGS_BAK_PATH "/tag_config.json.bak"
+
+/* Defaults boot (ADR 0022): a save keeps the unread file that was in use
+ * here, one generation, for recovery over USB. Never read, loaded, used as a
+ * fallback or removed by anything but the next such save. */
+#define CONFIG_SYSTEM_CRASHED_PATH "/system_config.json.crashed"
+#define CONFIG_TAGS_CRASHED_PATH "/tag_config.json.crashed"
 
 /* Size limits, for loading and saving. Larger files are invalid content.
  * 256 KB for tags assumes PSRAM (BOARD_HAS_PSRAM: large malloc()s are served
@@ -118,6 +129,48 @@ void config_store_load_system(const config_fs_ops_t* ops, config_system_t* out,
  * tagsFromBackup, tagsLoaded, tagsSkipped and faults in *status. */
 void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
                             config_status_t* status);
+
+/* ---------------------------------------------------------- defaults boot
+ * ADR 0022 / ISS-042: after repeated crashes in safe mode the gateway boots
+ * on built-in defaults without reading or parsing any configuration file
+ * (main, .bak or .tmp): a file that crashes the parser or a recovery step
+ * must not be touched again. */
+
+/* Reason in the two faults below (<= 28 chars, see config_system_fallback). */
+#define CONFIG_DEFAULTS_BOOT_REASON "not read after crashes"
+
+/* Fills *sys with config_system_defaults() except wifi.ssid = "" (no Wi-Fi
+ * station: hotspot only, ADR 0022; the parser's default "abcd" would start a
+ * station), empties *tags (must be empty) and records in *status (not reset):
+ * systemSource = tagsSource = CONFIG_SOURCE_DEFAULTS, tagsLoaded = 0 and the
+ * file-level faults
+ *   "system_config.json: not read after crashes, defaults used"
+ *   "tag_config.json: not read after crashes, 0 tags".
+ * Takes no file system: it cannot touch a file. Also switches saves to
+ * "current file not read" (config_store_set_current_unread(true)) for the
+ * rest of this boot. NULL args are ignored (nothing recorded for them). */
+void config_store_load_defaults_boot(config_system_t* sys, config_tag_list_t* tags,
+                                     config_status_t* status);
+
+/* Save step 3 without reading the current main file (defaults boot: that
+ * file may be what crashed the gateway; parsing it in the save would crash
+ * the save too). When on, a save does not judge the current main: an
+ * existing main is renamed, unread, to CONFIG_*_CRASHED_PATH (replacing an
+ * older one) and the existing .bak stays the backup. Main is the prime
+ * suspect of the crash, so it must not become the boot fallback, but it may
+ * be good (the crash came from the other file), so it is kept for USB
+ * recovery. The new file is still validated strictly. Off at start;
+ * config_store_load_defaults_boot() turns it on (for both files). A
+ * successful save turns it off for its own file: main is then this boot's
+ * validated file, so a second save on the same boot treats it normally
+ * (main -> .bak) and the unread file stays in .crashed. */
+void config_store_set_current_unread(bool on);
+
+/* True if the last config_store_save_system / config_store_commit_tags
+ * returned SYS_OK and moved the unread main to CONFIG_*_CRASHED_PATH (for the
+ * caller's log line). False after any other outcome. Same serialization as
+ * the saves. */
+bool config_store_last_save_kept_crashed(void);
 
 /* ------------------------------------------------------------------- save */
 

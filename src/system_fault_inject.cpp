@@ -6,6 +6,7 @@
 #include "system_fault_inject.h"
 
 #include <Arduino.h>
+#include <esp_attr.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 
 #include "logger.h"
+#include "system_fault_arm.h"
 #include "system_fault_drop.h"
 #include "system_health.h"
 #include "system_monitor.h"
@@ -49,6 +51,46 @@ static_assert(FAULT_LINE_LEN > sizeof("fault hang ") + configMAX_TASK_NAME_LEN, 
 static_assert(FAULT_LINE_LEN > sizeof("fault drop-event mqtt-disconnected"), "line buffer too small");
 
 static esp_timer_handle_t gRestartTimer = NULL;
+
+/* `fault crash-config` (ISS-042): survives every reset but a power loss
+ * (system_fault_arm.h). Guarded by gArmMux: config init (setup()) reads it,
+ * the console task writes it. */
+static RTC_NOINIT_ATTR system_fault_arm_word_t sCrashConfigArm;
+static portMUX_TYPE gArmMux = portMUX_INITIALIZER_UNLOCKED;
+static bool gArmBootChecked = false; /* under gArmMux */
+
+/* Once per boot, after the "health record" step: a boot after a power cycle
+ * clears the arm (RTC garbage, or a word that survived a short power dip).
+ * Returns false (nothing checked) before the health record step. */
+static bool arm_boot_check(void){
+  bool checked;
+  portENTER_CRITICAL(&gArmMux);
+  checked = gArmBootChecked;
+  portEXIT_CRITICAL(&gArmMux);
+  if(checked) return true;
+
+  system_health_snapshot_t h; // < 256 B; callers: setup() (8 KB stack) or the console
+  system_health_get(&h);
+  if(!h.initialized) return false;
+  bool power = (h.resetClass == SYSTEM_RESET_CLASS_POWER || h.resetClass == SYSTEM_RESET_CLASS_BROWNOUT);
+
+  portENTER_CRITICAL(&gArmMux);
+  if(!gArmBootChecked){
+    system_fault_arm_word_t w = sCrashConfigArm;
+    if(!system_fault_arm_is_set(&w, power)) system_fault_arm_set(&sCrashConfigArm, false);
+    gArmBootChecked = true;
+  }
+  portEXIT_CRITICAL(&gArmMux);
+  return true;
+}
+
+bool system_fault_crash_config_armed(void){
+  if(!arm_boot_check()) return false;
+  portENTER_CRITICAL(&gArmMux);
+  system_fault_arm_word_t w = sCrashConfigArm;
+  portEXIT_CRITICAL(&gArmMux);
+  return system_fault_arm_is_set(&w, false);
+}
 
 /* ------------------------------------------------------------ output */
 
@@ -97,6 +139,38 @@ static void cmd_help(void){
   out("  fault restart        planned restart through system_restart(): not a crash");
   out("  fault drop-event <e> drop the next post of link event e (one-shot), e = network-up,");
   out("                       network-down, mqtt-connected, mqtt-disconnected, all-link; none disarms");
+  out("  fault crash-config on|off  config panics before reading the files (survives crash resets,");
+  out("                       cleared by off and by a power cycle); defaults from streak %u (crash in safe mode)",
+      (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
+}
+
+static void cmd_crash_config(const char* arg){
+  bool on;
+  if(arg != NULL && strcmp(arg, "on") == 0){
+    on = true;
+  } else if(arg != NULL && strcmp(arg, "off") == 0){
+    on = false;
+  } else {
+    out("usage: fault crash-config <on|off>");
+    return;
+  }
+  if(!arm_boot_check()){ // cannot happen after setup(): the health record step ran
+    out("refused: health record not initialised");
+    return;
+  }
+  portENTER_CRITICAL(&gArmMux);
+  system_fault_arm_set(&sCrashConfigArm, on);
+  portEXIT_CRITICAL(&gArmMux);
+  if(on){
+    out("crash-config armed: the config module panics before reading the files from the next boot on "
+        "(type 'fault restart' or 'fault panic' to start)");
+    out("expect: normal boots crash, safe mode from streak %u, then from streak %u safe mode on built-in "
+        "defaults (files not read, no panic), portal on the hotspot",
+        (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK, (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
+  } else {
+    out("crash-config disarmed: the files are read normally again (after a defaults boot the next normal "
+        "attempt lowers the crash streak to %u)", (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK);
+  }
 }
 
 /* Armed drops as "mqtt-connected network-up" ("none" if nothing). */
@@ -150,9 +224,10 @@ static void cmd_status(void){
         h.note.detail[0] ? " (" : "", h.note.detail, h.note.detail[0] ? ")" : "",
         system_health_source_name(h.recordSource), h.recordReset ? " (started from zero)" : "",
         h.storageOk ? "ok" : esp_err_to_name((esp_err_t)h.storageErr));
-    out("boots %lu, crashes %lu, crash streak %u (safe mode at %u), brownouts %lu",
+    out("boots %lu, crashes %lu, crash streak %u (safe mode at %u, defaults at %u), brownouts %lu",
         (unsigned long)r->bootCount, (unsigned long)r->crashCount, (unsigned)r->crashStreak,
-        (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK, (unsigned long)r->brownoutCount);
+        (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK, (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK,
+        (unsigned long)r->brownoutCount);
     if(r->crashCount > 0){
       char what[SYSTEM_HEALTH_REASON_LEN];
       system_health_describe_crash(&r->lastCrash, what, sizeof(what));
@@ -162,6 +237,8 @@ static void cmd_status(void){
     if(h.safeMode){
       out("safe mode: yes, %s; normal boot retry in %lu s", h.safeModeReason,
           sec_left(SYSTEM_SAFE_MODE_RETRY_MS, up));
+      out("built-in defaults: %s (getter %s)", h.configDefaults ? "yes, configuration files ignored" : "no",
+          system_health_defaults_boot() ? "true" : "false");
     } else if(h.stableReached){
       out("safe mode: no; stable: yes (after %lu s)", (unsigned long)(SYSTEM_STABLE_UPTIME_MS / 1000u));
     } else {
@@ -186,6 +263,7 @@ static void cmd_status(void){
   char names[80];
   armed_names(names, sizeof(names));
   out("drop-event armed: %s", names);
+  out("crash-config armed: %s", system_fault_crash_config_armed() ? "yes" : "no");
 }
 
 static void cmd_hang(const char* name){
@@ -258,8 +336,9 @@ static void cmd_spin(const char* arg){
 }
 
 static void cmd_panic(void){
-  out("abort() now: expect reset reason panic, a crash (streak +1; %u in a row = safe mode)",
-      (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK);
+  out("abort() now: expect reset reason panic, a crash (streak +1; %u in a row = safe mode, %u with a crash "
+      "in safe mode = defaults)",
+      (unsigned)SYSTEM_SAFE_MODE_CRASH_STREAK, (unsigned)SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
   Serial.flush();
   abort();
 }
@@ -322,6 +401,8 @@ static void handle_line(char* line){
     cmd_restart();
   } else if(strcmp(cmd, "drop-event") == 0){
     cmd_drop_event(arg);
+  } else if(strcmp(cmd, "crash-config") == 0){
+    cmd_crash_config(arg);
   } else {
     out("refused: unknown command '%s' (try 'fault help')", cmd);
   }

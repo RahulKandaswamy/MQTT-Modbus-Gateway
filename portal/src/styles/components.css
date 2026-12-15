@@ -178,6 +178,20 @@
 .safe-mode-banner strong { font-size: 15px; }
 .safe-mode-banner p { margin: 6px 0 0; color: var(--text-primary); }
 .safe-mode-text { flex: 1 1 280px; }
+.info-banner {
+  margin-bottom: 24px; padding: 10px 16px; border-radius: var(--radius);
+  background: var(--accent-muted); color: var(--accent-hover);
+  border: 1px solid rgba(56,139,253,0.4); font-size: 13px;
+}
+.info-banner[hidden] { display: none; }
+/* Settings pages on a defaults boot (ISS-042): body.config-defaults is set
+   from /api/system by utils/config-mode.js. */
+.defaults-notice {
+  display: none; margin-bottom: 16px; padding: 8px 14px; border-radius: var(--radius);
+  background: var(--error-muted); color: var(--error);
+  border: 1px solid rgba(248,81,73,0.5); font-size: 13px; font-weight: 600;
+}
+body.config-defaults .defaults-notice { display: block; }
 .kpi-sub { margin-top: 6px; font-size: 11px; color: var(--text-secondary); word-break: break-word; }
 .kpi-sub:empty { display: none; }
 .dashboard-section-header {

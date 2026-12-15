@@ -45,6 +45,8 @@
 #define CONFIG_MOUNT_FAULT_MOUNT "LittleFS mount failed"
 #define CONFIG_MOUNT_FAULT_FORMAT "LittleFS format failed"
 #define CONFIG_MOUNT_FAULT_MOUNT_AFTER_FORMAT "LittleFS formatted, mount still failed"
+/* config_mount_fs_no_format: corrupt, left as it is (defaults boot, ADR 0022). */
+#define CONFIG_MOUNT_FAULT_NOT_FORMATTED "LittleFS unreadable, not formatted"
 
 /* Pause before the second mount attempt. */
 #define CONFIG_MOUNT_RETRY_DELAY_MS 100u
@@ -100,5 +102,16 @@ bool config_mount_all_erased(const uint8_t* buf, size_t len);
  * fsMounted false and "LittleFS mount failed" recorded (if status is set).
  * status NULL: nothing is called, CONFIG_MOUNT_FAILED. */
 config_mount_result_t config_mount_fs(const config_mount_ops_t* ops, config_status_t* status);
+
+/* Defaults boot (ADR 0022, ISS-042): a crash loop must never cost the user's
+ * files, so this policy never formats. Steps 1-2 as above; if the retry
+ * fails, the partition is left untouched and unmounted with one fault:
+ * CORRUPT -> CONFIG_MOUNT_FAULT_NOT_FORMATTED, OTHER -> "LittleFS mount
+ * failed[ (<err>)]". Returns CONFIG_MOUNT_OK, CONFIG_MOUNT_OK_RETRIED or
+ * CONFIG_MOUNT_FAILED; format() and is_blank() are never called (they may be
+ * NULL). Sets status->fsMounted, never fsFormatted. ops NULL or mount /
+ * delay_ms NULL: nothing called, "LittleFS mount failed", CONFIG_MOUNT_FAILED. */
+config_mount_result_t config_mount_fs_no_format(const config_mount_ops_t* ops,
+                                                config_status_t* status);
 
 #endif

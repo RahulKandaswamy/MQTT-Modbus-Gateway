@@ -1,5 +1,6 @@
 import { icons } from '../utils/icons.js';
 import { getSystemInfo } from '../api/system.js';
+import { observeMode } from '../utils/config-mode.js';
 
 export function renderTopbar() {
   return `
@@ -25,6 +26,7 @@ export function initTopbar() {
 async function fetchIP() {
   try {
     const info = await getSystemInfo();
+    observeMode(info);  // ISS-042: mode change since the forms were loaded
     const el = document.getElementById('topbar-ip-text');
     if (el && info.ipAddress) {
       el.textContent = info.ipAddress;

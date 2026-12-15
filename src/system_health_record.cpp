@@ -11,6 +11,11 @@ static_assert(sizeof(system_health_crash_t) == 36, "crash layout has implicit pa
 static_assert(sizeof(system_health_record_t) == 52, "record layout has implicit padding");
 static_assert(sizeof(system_health_blob_t) == 64, "blob layout has implicit padding");
 static_assert(sizeof(system_health_record_t) <= UINT16_MAX, "size field is 16 bits");
+static_assert(SYSTEM_DEFAULTS_BOOT_CRASH_STREAK > SYSTEM_SAFE_MODE_CRASH_STREAK,
+              "ADR 0022: the defaults boot comes after safe mode with the files");
+static_assert(SYSTEM_HEALTH_NVS_STREAK_CAP >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK,
+              "every threshold must survive a power loss (NVS)");
+static_assert(SYSTEM_DEFAULTS_BOOT_CRASH_STREAK <= UINT8_MAX, "crashStreak is 8 bits");
 
 /* ------------------------------------------------------------------ names */
 
@@ -167,6 +172,8 @@ bool system_health_blob_decode(const void* data, size_t len, system_health_recor
   if (blob.crc != system_health_crc32(&blob, offsetof(system_health_blob_t, crc))) return false;
 
   *out = blob.rec;
+  out->defaultsBoot = (blob.rec.defaultsBoot == 1u) ? 1u : 0u;
+  out->lastBootSafe = (blob.rec.lastBootSafe == 1u) ? 1u : 0u;
   memset(out->reserved, 0, sizeof(out->reserved));
   system_health_crash_t* c = &out->lastCrash;
   if (c->resetReason >= (uint8_t)SYSTEM_RESET_REASON_COUNT) c->resetReason = SYSTEM_RESET_UNKNOWN;
@@ -197,7 +204,7 @@ system_health_source_t system_health_record_select(const system_health_record_t*
 /* -------------------------------------------------------- NVS write policy */
 
 static uint8_t capped_streak(uint8_t streak) {
-  return streak > SYSTEM_SAFE_MODE_CRASH_STREAK ? (uint8_t)SYSTEM_SAFE_MODE_CRASH_STREAK : streak;
+  return streak > SYSTEM_HEALTH_NVS_STREAK_CAP ? (uint8_t)SYSTEM_HEALTH_NVS_STREAK_CAP : streak;
 }
 
 bool system_health_nvs_write_needed(system_health_nvs_read_t read,
@@ -207,6 +214,8 @@ bool system_health_nvs_write_needed(system_health_nvs_read_t read,
   if (read != SYSTEM_HEALTH_NVS_READ_OK && read != SYSTEM_HEALTH_NVS_READ_NONE) return false;
   if (inNvs == NULL) return true;
   if (capped_streak(next->crashStreak) != capped_streak(inNvs->crashStreak)) return true;
+  /* ADR 0022: defaultsBoot / lastBootSafe are never a reason of their own
+   * (they ride along with every write; why that suffices: header). */
   if (next->bootCount < inNvs->bootCount) return true; /* NVS ahead: resync */
   return next->bootCount - inNvs->bootCount >= SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS;
 }
@@ -299,6 +308,7 @@ void system_health_describe_crash(const system_health_crash_t* crash, char* buf,
   } else {
     snprintf(buf, len, "%s", what);
   }
+  buf[len - 1] = '\0'; // a non-C99 host snprintf (MinGW msvcrt) may leave it unterminated
 }
 
 void system_health_on_boot(const system_health_record_t* prev, system_reset_reason_t reason,
@@ -319,6 +329,9 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
   decision->restartRecovered = system_health_restart_recovered(reason, cause);
 
   uint32_t crashedBoot = rec.bootCount;
+  // Mode of the previous (for a crash: the crashed) boot. A defaults boot is
+  // always a safe-mode boot; both flags are checked so either one suffices.
+  uint8_t prevSafe = (rec.lastBootSafe != 0 || rec.defaultsBoot != 0) ? 1u : 0u;
   rec.bootCount = sat_inc_u32(rec.bootCount);
 
   if (cls == SYSTEM_RESET_CLASS_BROWNOUT) {
@@ -339,14 +352,42 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
 
     if (rec.crashStreak >= SYSTEM_SAFE_MODE_CRASH_STREAK) {
       decision->safeMode = true;
+      // ADR 0022: only a crash of a boot that already ran in safe mode means a
+      // RECOVERY step (config load, Wi-Fi, web) may crash on the files: skip
+      // them entirely. A crash of a normal boot (a FIELD step, e.g. in the
+      // hourly retry) is handled by safe mode with the files.
+      bool crashedInSafeMode = (prevSafe != 0);
+      decision->configDefaults =
+          crashedInSafeMode && rec.crashStreak >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK;
       char what[SYSTEM_HEALTH_REASON_LEN];
       system_health_describe_crash(c, what, sizeof(what));
       snprintf(decision->reason, sizeof(decision->reason), "%u crashes in a row, last: %s",
                (unsigned)rec.crashStreak, what);
+      decision->reason[sizeof(decision->reason) - 1] = '\0'; // NUL-safe on any libc
     }
+  } else if (cls != SYSTEM_RESET_CLASS_BROWNOUT && rec.defaultsBoot != 0 &&
+             rec.crashStreak > SYSTEM_SAFE_MODE_CRASH_STREAK) {
+    // ADR 0022: a planned restart / power cycle after a defaults boot tries
+    // the files again; a still-crashing config is back in safe mode with the
+    // files after one crash and on defaults after two. Never raises a streak.
+    // Not on BROWNOUT: a supply that browns out on every defaults boot would
+    // otherwise cycle 3-4-5 through the files.
+    rec.crashStreak = (uint8_t)SYSTEM_SAFE_MODE_CRASH_STREAK;
+    decision->streakLowered = true;
   }
 
+  rec.defaultsBoot = decision->configDefaults ? 1u : 0u;
+  rec.lastBootSafe = decision->safeMode ? 1u : 0u;
+  memset(rec.reserved, 0, sizeof(rec.reserved));
   *next = rec;
+}
+
+void system_health_defaults_reason(uint8_t crashStreak, char* buf, size_t len) {
+  if (buf == NULL || len == 0) return;
+  snprintf(buf, len,
+           "%u crashes in a row, also in safe mode: configuration files ignored, built-in defaults",
+           (unsigned)crashStreak);
+  buf[len - 1] = '\0'; // a non-C99 host snprintf (MinGW msvcrt) may leave it unterminated
 }
 
 bool system_health_mark_stable(system_health_record_t* rec) {

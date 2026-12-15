@@ -36,7 +36,7 @@ Routes in `src/web_server.cpp` today:
 | POST | `/api/upload-tags` | `pages/tags.js` | raw body only (multipart → 415, ADR 0009) → `config_begin/write/commit_tags_upload` via `web_tag_upload`; same replies plus 408 when the body is not received in time |
 | POST | `/api/reboot` | `main.js` | reboot timer; 503 if a reboot is already pending |
 | POST | `/api/system/normal-boot` | dashboard (safe-mode banner) | 202 + restart in normal mode; 409 when not in safe mode; 503 if a reboot is pending |
-| GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion`, plus `config` and `boot` fault objects, `health` (reset record, safe mode), `watchdog`, `logDropped`; `wifiStatus` is true only with an IP, `wifiStationDisabled` (shape in README "When configuration is missing or invalid"; built by `src/web_status.cpp`) |
+| GET | `/api/system` | dashboard, topbar | health JSON, `fwVersion`, plus `config` and `boot` fault objects, `health` (reset record, safe mode incl. `safeMode.configDefaults` / `configDefaultsReason` / `streakLowered`, ADR 0022), `watchdog`, `logDropped`; `wifiStatus` is true only with an IP, `wifiStationDisabled` (shape in README "When configuration is missing or invalid"; built by `src/web_status.cpp`) |
 | - | `/api/update` | `api/ota.js` | **missing in firmware**: portal OTA upload is broken |
 
 When adding or changing an endpoint, update this table, the firmware route and the portal

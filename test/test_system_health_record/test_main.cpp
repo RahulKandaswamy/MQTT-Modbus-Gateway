@@ -614,7 +614,7 @@ void test_describe_truncates_to_buffer(void) {
   strcpy(c.detail, "acquisition");
   char buf[8];
   system_health_describe_crash(&c, buf, sizeof(buf));
-  TEST_ASSERT_EQUAL_STRING("task wat", buf);  // 7 chars + NUL
+  TEST_ASSERT_EQUAL_STRING("task wa", buf);  // 7 chars + NUL
   memset(c.detail, 'Z', sizeof(c.detail));  // no NUL: bounded copy
   char big[SYSTEM_HEALTH_REASON_LEN];
   system_health_describe_crash(&c, big, sizeof(big));
@@ -723,6 +723,37 @@ void test_blob_decode_sanitises_fields_with_good_crc(void) {
   TEST_ASSERT_EQUAL('?', out.lastCrash.detail[0]);
 }
 
+// ADR 0022: defaultsBoot lives in a former reserved byte (same version/size).
+void test_blob_defaults_flag_roundtrip_and_sanitised(void) {
+  system_health_record_t r = sample_record();
+  system_health_blob_t blob;
+  system_health_record_t out;
+
+  r.defaultsBoot = 1;
+  system_health_blob_encode(&r, &blob);
+  TEST_ASSERT_TRUE(system_health_blob_decode(&blob, sizeof(blob), &out));
+  TEST_ASSERT_EQUAL_UINT8(1, out.defaultsBoot);
+
+  r.defaultsBoot = 0;  // older blobs: the byte was reserved, always 0
+  system_health_blob_encode(&r, &blob);
+  TEST_ASSERT_TRUE(system_health_blob_decode(&blob, sizeof(blob), &out));
+  TEST_ASSERT_EQUAL_UINT8(0, out.defaultsBoot);
+
+  r.lastBootSafe = 1;
+  system_health_blob_encode(&r, &blob);
+  TEST_ASSERT_TRUE(system_health_blob_decode(&blob, sizeof(blob), &out));
+  TEST_ASSERT_EQUAL_UINT8(1, out.lastBootSafe);
+
+  r.defaultsBoot = 7;  // anything but 1 (good CRC): not a defaults boot
+  r.lastBootSafe = 9;
+  r.reserved[0] = 0xEE;
+  system_health_blob_encode(&r, &blob);
+  TEST_ASSERT_TRUE(system_health_blob_decode(&blob, sizeof(blob), &out));
+  TEST_ASSERT_EQUAL_UINT8(0, out.defaultsBoot);
+  TEST_ASSERT_EQUAL_UINT8(0, out.lastBootSafe);
+  TEST_ASSERT_EQUAL_UINT8(0, out.reserved[0]);
+}
+
 // ------------------------------------------------------------ record selection
 
 void test_select_nvs_only_rtc_only_none(void) {
@@ -819,13 +850,35 @@ void test_nvs_write_policy_rules(void) {
     next.crashStreak = s;
     TEST_ASSERT_TRUE(system_health_nvs_write_needed(OK, &nvs, &next));
   }
-  // above the threshold: no (only the lag rule)
-  nvs.crashStreak = 3;
-  next.crashStreak = 4;
+  // safe mode up to the defaults threshold (ADR 0022): yes
+  for (uint8_t s = SYSTEM_SAFE_MODE_CRASH_STREAK + 1; s <= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK; s++) {
+    nvs.crashStreak = (uint8_t)(s - 1);
+    next.crashStreak = s;
+    TEST_ASSERT_TRUE(system_health_nvs_write_needed(OK, &nvs, &next));
+  }
+  // above the defaults threshold: no (only the lag rule)
+  nvs.crashStreak = 5;
+  next.crashStreak = 6;
   TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
   nvs.crashStreak = 7;
   next.crashStreak = 200;
   TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  // mode flags (ADR 0022) are never a reason of their own (wear; they ride
+  // along with the streak writes, see header)
+  next.defaultsBoot = 1;
+  TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  nvs.defaultsBoot = 1;
+  TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  next.defaultsBoot = 0;
+  TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  nvs.defaultsBoot = 0;
+  // lastBootSafe is never a reason of its own (RTC mirror only, see header)
+  next.lastBootSafe = 1;
+  TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  nvs.lastBootSafe = 1;
+  next.lastBootSafe = 0;
+  TEST_ASSERT_FALSE(system_health_nvs_write_needed(OK, &nvs, &next));
+  nvs.lastBootSafe = 0;
   // NVS below the threshold, next above it (a write was lost): yes
   nvs.crashStreak = 2;
   next.crashStreak = 5;
@@ -927,19 +980,332 @@ void test_crash_loop_bounded_writes_and_threshold_persisted(void) {
     }
   }
   TEST_ASSERT_EQUAL_UINT32(101, s.cur.bootCount);
-  // 1 fresh + 3 streak steps + one per 16 boots
-  int bound = 1 + (int)SYSTEM_SAFE_MODE_CRASH_STREAK + 100 / (int)SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS + 1;
+  // 1 fresh + 5 streak steps + one per 16 boots
+  int bound = 1 + (int)SYSTEM_HEALTH_NVS_STREAK_CAP + 100 / (int)SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS + 1;
   TEST_ASSERT_TRUE(s.nvsWrites <= bound);
-  TEST_ASSERT_TRUE(s.nvsWrites >= 1 + (int)SYSTEM_SAFE_MODE_CRASH_STREAK);
+  TEST_ASSERT_TRUE(s.nvsWrites >= 1 + (int)SYSTEM_HEALTH_NVS_STREAK_CAP);
   // NVS never more than the lag behind the mirror
   TEST_ASSERT_TRUE(s.cur.bootCount - sim_nvs(&s).bootCount < SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS);
 
-  // Power lost: NVS alone still says ">= threshold": one normal attempt,
-  // then the next crash is safe mode again.
+  TEST_ASSERT_TRUE(s.dec.configDefaults);
+  TEST_ASSERT_EQUAL_UINT8(1, sim_nvs(&s).defaultsBoot);  // persisted when entering defaults
+
+  // Power lost: NVS alone says "defaults boot, streak >= 5": the power-on
+  // boot is one normal attempt with the streak lowered to 3 (ADR 0022, a
+  // non-crash reset after a defaults boot), persisted at once; the next crash
+  // is safe mode with the files, the one after defaults again.
+  int before = s.nvsWrites;
   sim_boot(&s, SYSTEM_RESET_POWERON, false);
   TEST_ASSERT_FALSE(s.dec.safeMode);
+  TEST_ASSERT_TRUE(s.dec.streakLowered);
+  TEST_ASSERT_EQUAL(before + 1, s.nvsWrites);
+  TEST_ASSERT_EQUAL_UINT8(3, sim_nvs(&s).crashStreak);
+  TEST_ASSERT_EQUAL_UINT8(0, sim_nvs(&s).defaultsBoot);
   sim_boot(&s, SYSTEM_RESET_PANIC, false);
   TEST_ASSERT_TRUE(s.dec.safeMode);
+  TEST_ASSERT_FALSE(s.dec.configDefaults);
+  sim_boot(&s, SYSTEM_RESET_PANIC, false);
+  TEST_ASSERT_TRUE(s.dec.configDefaults);
+}
+
+// ADR 0022 persistence: a crash loop without power loss reaches defaults at
+// the 5th crash from the RTC mirror alone, even if NVS cannot be read (and is
+// therefore never written) in any of those boots.
+void test_defaults_reached_from_mirror_alone_with_nvs_unreadable(void) {
+  static sim_t s;
+  sim_init(&s);
+  sim_boot(&s, SYSTEM_RESET_POWERON, true);
+  for (int i = 1; i <= 5; i++) {
+    sim_boot(&s, SYSTEM_RESET_PANIC, true);
+    TEST_ASSERT_EQUAL(i >= 3, s.dec.safeMode);
+    TEST_ASSERT_EQUAL(i >= 5, s.dec.configDefaults);
+  }
+  TEST_ASSERT_EQUAL(0, s.nvsWrites);
+}
+
+// Power loss at every point of the loop. The power-on boot is a normal
+// attempt and counts nothing; after a defaults boot it lowers the streak to 3
+// (two crashes back to defaults, like any restart from defaults). Worst case:
+// the NVS write of the last counted crash was cut off (NVS keeps the previous
+// blob, writes are atomic): one crash more before defaults is reached, never
+// more than two crashes after defaults was reached.
+static int crashes_to_defaults(sim_t* s) {
+  for (int n = 1; n <= 10; n++) {
+    sim_boot(s, SYSTEM_RESET_PANIC, false);
+    if (s->dec.configDefaults) return n;
+  }
+  return 99;
+}
+
+void test_power_loss_mid_loop_worst_case(void) {
+  static sim_t s;
+  static sim_t lost;
+  for (int k = 0; k <= 7; k++) {  // power lost after k counted crashes
+    sim_init(&s);
+    sim_boot(&s, SYSTEM_RESET_POWERON, false);
+    for (int i = 0; i < k; i++) sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    // (a) power lost after the last write completed
+    // A defaults boot needs a crash of a safe-mode boot, and the power-on
+    // boot is a normal one: at least 2 crashes.
+    int expect = k >= 3 ? 2 : 5 - k;
+    lost = s;
+    sim_boot(&lost, SYSTEM_RESET_POWERON, false);
+    TEST_ASSERT_FALSE(lost.dec.safeMode);  // normal attempt with the files
+    TEST_ASSERT_EQUAL(k >= 5, lost.dec.streakLowered);
+    TEST_ASSERT_EQUAL_MESSAGE(expect, crashes_to_defaults(&lost), "power loss after the write");
+
+    // (b) power lost during the last boot's NVS write: NVS holds the blob of
+    // the boot before (streak k - 1, not a defaults boot)
+    if (k >= 1 && k <= 5) {
+      lost = s;
+      system_health_record_t r = sim_nvs(&lost);
+      r.crashStreak = (uint8_t)(k - 1);
+      r.defaultsBoot = 0;
+      system_health_blob_encode(&r, &lost.nvs);
+      sim_boot(&lost, SYSTEM_RESET_POWERON, false);
+      int expectCut = k >= 4 ? 2 : 6 - k;  // at most one more than (a)
+      TEST_ASSERT_EQUAL_MESSAGE(expectCut, crashes_to_defaults(&lost), "power loss during the write");
+      TEST_ASSERT_TRUE(expectCut <= expect + 1);
+    }
+  }
+}
+
+// ------------------------------------------------------------ defaults boot (ADR 0022)
+
+typedef struct {
+  system_reset_reason_t reason;
+  system_restart_cause_t cause;  // NONE: no note
+  bool crash;
+} reset_kind_t;
+
+static const reset_kind_t kResetKinds[] = {
+    {SYSTEM_RESET_PANIC, SYSTEM_RESTART_NONE, true},
+    {SYSTEM_RESET_INT_WDT, SYSTEM_RESTART_NONE, true},
+    {SYSTEM_RESET_TASK_WDT, SYSTEM_RESTART_NONE, true},
+    {SYSTEM_RESET_WDT, SYSTEM_RESTART_NONE, true},
+    {SYSTEM_RESET_PANIC, SYSTEM_RESTART_PLANNED, true},  // panic during a planned restart
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_HEALTH_WATCHDOG, true},
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_BOOT_OOM, true},
+    {SYSTEM_RESET_POWERON, SYSTEM_RESTART_NONE, false},
+    {SYSTEM_RESET_EXT, SYSTEM_RESTART_NONE, false},
+    {SYSTEM_RESET_BROWNOUT, SYSTEM_RESTART_NONE, false},
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_PLANNED, false},           // portal save
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_SAFE_MODE_RETRY, false},   // hourly retry
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_USER_NORMAL_BOOT, false},  // "Restart normally"
+    {SYSTEM_RESET_WDT, SYSTEM_RESTART_PLANNED, false},          // restart recovered (ISS-047)
+    {SYSTEM_RESET_SW, SYSTEM_RESTART_NONE, false},              // other
+    {SYSTEM_RESET_UNKNOWN, SYSTEM_RESTART_NONE, false},
+    {SYSTEM_RESET_DEEPSLEEP, SYSTEM_RESTART_NONE, false},
+    {SYSTEM_RESET_SDIO, SYSTEM_RESTART_NONE, false},
+};
+
+// prev streak 0..7 x mode of the previous boot (normal, safe mode with the
+// files, defaults) x every reset kind. (Combinations such as "safe mode at
+// streak 0" do not occur in practice; they show that defaults needs both
+// conditions and that a streak is only ever lowered, never raised.)
+void test_decision_matrix_streak_0_to_7_by_reset_kind(void) {
+  static const char* kModes[] = {"normal", "safe", "defaults"};
+  char msg[128];
+  for (uint8_t mode = 0; mode <= 2; mode++) {
+    for (uint8_t prev = 0; prev <= 7; prev++) {
+      for (size_t k = 0; k < sizeof(kResetKinds) / sizeof(kResetKinds[0]); k++) {
+        const reset_kind_t* rk = &kResetKinds[k];
+        setUp();
+        gRec.crashStreak = prev;
+        gRec.lastBootSafe = (mode >= 1) ? 1 : 0;
+        gRec.defaultsBoot = (mode == 2) ? 1 : 0;
+        boot(rk->reason, rk->cause, rk->cause == SYSTEM_RESTART_NONE ? NULL : "x");
+        snprintf(msg, sizeof(msg), "prev streak %u, prev boot %s, reset %s, note %s", (unsigned)prev,
+                 kModes[mode], system_reset_reason_name(rk->reason), system_restart_cause_name(rk->cause));
+
+        bool brownout = (rk->reason == SYSTEM_RESET_BROWNOUT);
+        bool lower = !rk->crash && !brownout && mode == 2 && prev > 3;
+        uint8_t streak = rk->crash ? (uint8_t)(prev + 1) : (lower ? 3 : prev);
+        bool safe = rk->crash && streak >= 3;
+        bool defaults = rk->crash && streak >= 5 && mode >= 1;  // crashed boot ran in safe mode
+        TEST_ASSERT_EQUAL_MESSAGE(rk->crash, gDec.resetClass == SYSTEM_RESET_CLASS_CRASH, msg);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(streak, gRec.crashStreak, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(lower, gDec.streakLowered, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(safe, gDec.safeMode, msg);
+        TEST_ASSERT_EQUAL_MESSAGE(defaults, gDec.configDefaults, msg);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(defaults ? 1 : 0, gRec.defaultsBoot, msg);
+        TEST_ASSERT_EQUAL_UINT8_MESSAGE(safe ? 1 : 0, gRec.lastBootSafe, msg);
+      }
+    }
+  }
+}
+
+// Review must-fix: a config that only crashes a FIELD step (normal boots
+// only; safe mode is stable) must never reach defaults through the hourly
+// retry, whatever the streak.
+void test_field_only_crash_with_hourly_retry_never_defaults(void) {
+  crash();
+  crash();
+  crash();
+  TEST_ASSERT_TRUE(gDec.safeMode);
+  for (int i = 0; i < 20; i++) {
+    boot(SYSTEM_RESET_SW, SYSTEM_RESTART_SAFE_MODE_RETRY, NULL);  // safe mode ran stable for 60 min
+    TEST_ASSERT_FALSE(gDec.safeMode);
+    TEST_ASSERT_FALSE(gDec.streakLowered);
+    crash();  // the FIELD step crashes the normal attempt
+    TEST_ASSERT_TRUE(gDec.safeMode);
+    TEST_ASSERT_FALSE_MESSAGE(gDec.configDefaults, "FIELD-only crash reached defaults");
+  }
+  TEST_ASSERT_EQUAL_UINT8(23, gRec.crashStreak);
+}
+
+// A config that crashes a RECOVERY step crashes every boot: defaults at 5.
+void test_recovery_crash_every_boot_defaults_at_five(void) {
+  for (int i = 1; i <= 4; i++) {
+    crash();
+    TEST_ASSERT_FALSE(gDec.configDefaults);
+    TEST_ASSERT_EQUAL(i >= 3, gDec.safeMode);
+  }
+  crash();  // boot 4 ran in safe mode and crashed
+  TEST_ASSERT_TRUE(gDec.configDefaults);
+}
+
+// A safe-mode boot that crashes once at a high streak (after FIELD-only
+// retries) goes to defaults at that crash: it crashed in safe mode.
+void test_high_streak_then_crash_in_safe_mode_gives_defaults(void) {
+  for (int i = 0; i < 3; i++) crash();
+  boot(SYSTEM_RESET_SW, SYSTEM_RESTART_SAFE_MODE_RETRY, NULL);
+  crash();  // 4, normal boot crashed: safe mode with the files
+  boot(SYSTEM_RESET_SW, SYSTEM_RESTART_SAFE_MODE_RETRY, NULL);
+  crash();  // 5, normal boot crashed: still files
+  TEST_ASSERT_FALSE(gDec.configDefaults);
+  crash();  // 6, the safe-mode boot crashed (e.g. a RECOVERY step)
+  TEST_ASSERT_TRUE(gDec.configDefaults);
+}
+
+// Minor review fix: a brownout after a defaults boot keeps the streak.
+void test_brownout_after_defaults_keeps_streak(void) {
+  for (int i = 0; i < 5; i++) crash();
+  TEST_ASSERT_TRUE(gDec.configDefaults);
+  boot(SYSTEM_RESET_BROWNOUT, SYSTEM_RESTART_NONE, NULL);
+  TEST_ASSERT_FALSE(gDec.safeMode);
+  TEST_ASSERT_FALSE(gDec.streakLowered);
+  TEST_ASSERT_EQUAL_UINT8(5, gRec.crashStreak);
+  TEST_ASSERT_EQUAL_UINT8(0, gRec.defaultsBoot);
+  TEST_ASSERT_EQUAL_UINT8(0, gRec.lastBootSafe);
+  crash();  // the brownout boot (normal) crashed: safe mode with the files
+  TEST_ASSERT_TRUE(gDec.safeMode);
+  TEST_ASSERT_FALSE(gDec.configDefaults);
+  crash();  // crashed in safe mode: defaults
+  TEST_ASSERT_TRUE(gDec.configDefaults);
+}
+
+void test_defaults_threshold_is_five(void) {
+  TEST_ASSERT_EQUAL(5, SYSTEM_DEFAULTS_BOOT_CRASH_STREAK);
+  TEST_ASSERT_EQUAL(3, SYSTEM_SAFE_MODE_CRASH_STREAK);
+  for (int i = 1; i <= 4; i++) {
+    crash();
+    TEST_ASSERT_FALSE(gDec.configDefaults);
+  }
+  crash();
+  TEST_ASSERT_TRUE(gDec.safeMode);
+  TEST_ASSERT_TRUE(gDec.configDefaults);
+  TEST_ASSERT_EQUAL_STRING("5 crashes in a row, last: panic", gDec.reason);  // safe-mode reason unchanged
+}
+
+// Portal save / hourly retry / "Restart normally" / power from a defaults
+// boot: one normal attempt with the files and the streak lowered to 3; a
+// still-crashing config is in safe mode with the files after one crash and
+// back on defaults after two (ADR 0022); a good one becomes stable.
+static void check_restart_from_defaults(system_reset_reason_t reason, system_restart_cause_t cause) {
+  const char* name = system_restart_cause_name(cause);
+  setUp();
+  for (int i = 0; i < 6; i++) crash();
+  TEST_ASSERT_TRUE_MESSAGE(gDec.configDefaults, name);
+  TEST_ASSERT_EQUAL_UINT8(1, gRec.defaultsBoot);
+
+  boot(reason, cause, cause == SYSTEM_RESTART_NONE ? NULL : "portal save");
+  TEST_ASSERT_FALSE_MESSAGE(gDec.safeMode, name);
+  TEST_ASSERT_TRUE_MESSAGE(gDec.streakLowered, name);
+  TEST_ASSERT_EQUAL_UINT8_MESSAGE(3, gRec.crashStreak, name);
+  TEST_ASSERT_EQUAL_UINT8(0, gRec.defaultsBoot);
+
+  crash();  // still crashing: safe mode with the files
+  TEST_ASSERT_TRUE_MESSAGE(gDec.safeMode, name);
+  TEST_ASSERT_FALSE_MESSAGE(gDec.configDefaults, name);
+  TEST_ASSERT_EQUAL_UINT8(4, gRec.crashStreak);
+
+  crash();  // the second crash (in safe mode): defaults again
+  TEST_ASSERT_TRUE_MESSAGE(gDec.configDefaults, name);
+  TEST_ASSERT_EQUAL_UINT8(5, gRec.crashStreak);
+}
+
+void test_restart_from_defaults_two_crashes_back_to_defaults(void) {
+  check_restart_from_defaults(SYSTEM_RESET_SW, SYSTEM_RESTART_PLANNED);
+  check_restart_from_defaults(SYSTEM_RESET_SW, SYSTEM_RESTART_SAFE_MODE_RETRY);
+  check_restart_from_defaults(SYSTEM_RESET_SW, SYSTEM_RESTART_USER_NORMAL_BOOT);
+  check_restart_from_defaults(SYSTEM_RESET_WDT, SYSTEM_RESTART_PLANNED);  // recovered restart
+  check_restart_from_defaults(SYSTEM_RESET_POWERON, SYSTEM_RESTART_NONE);
+  check_restart_from_defaults(SYSTEM_RESET_EXT, SYSTEM_RESTART_NONE);
+  check_restart_from_defaults(SYSTEM_RESET_SW, SYSTEM_RESTART_NONE);  // other
+}
+
+void test_repaired_config_after_defaults_becomes_stable(void) {
+  for (int i = 0; i < 5; i++) crash();
+  boot(SYSTEM_RESET_SW, SYSTEM_RESTART_PLANNED, "portal save");
+  TEST_ASSERT_EQUAL_UINT8(3, gRec.crashStreak);
+  TEST_ASSERT_TRUE(system_health_mark_stable(&gRec));  // repaired: stable after 10 min
+  TEST_ASSERT_EQUAL_UINT8(0, gRec.crashStreak);
+  crash();
+  TEST_ASSERT_FALSE(gDec.safeMode);
+  TEST_ASSERT_FALSE(gDec.configDefaults);
+}
+
+void test_defaults_reason_text(void) {
+  char buf[SYSTEM_HEALTH_DEFAULTS_REASON_LEN];
+  system_health_defaults_reason(5, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_STRING(
+      "5 crashes in a row, also in safe mode: configuration files ignored, built-in defaults", buf);
+  system_health_defaults_reason(255, buf, sizeof(buf));  // worst case fits
+  TEST_ASSERT_EQUAL_STRING(
+      "255 crashes in a row, also in safe mode: configuration files ignored, built-in defaults", buf);
+  char small[8];
+  system_health_defaults_reason(5, small, sizeof(small));
+  TEST_ASSERT_EQUAL_STRING("5 crash", small);
+  system_health_defaults_reason(5, NULL, 10);  // no-op
+  system_health_defaults_reason(5, buf, 0);    // no-op
+}
+
+// Wear (ADR 0012 bound kept with ADR 0022): crashes alternating with
+// brownouts and safe-mode / defaults boots must not write NVS at boot rate.
+void test_crash_brownout_alternation_bounded_writes(void) {
+  static sim_t s;
+  sim_init(&s);
+  sim_boot(&s, SYSTEM_RESET_POWERON, false);
+  for (int i = 0; i < 100; i++) {
+    sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    sim_boot(&s, SYSTEM_RESET_BROWNOUT, false);
+  }
+  // 1 fresh + 5 streak steps + one per 16 boots (300 boots)
+  TEST_ASSERT_TRUE(s.nvsWrites <= 1 + (int)SYSTEM_HEALTH_NVS_STREAK_CAP + 300 / (int)SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS + 1);
+}
+
+// The NVS defaults flag only changes the streak number after a power cycle,
+// not the mode sequence: with or without it, two crashes to defaults.
+void test_power_cycle_defaults_flag_lost_same_modes(void) {
+  for (uint8_t flag = 0; flag <= 1; flag++) {
+    static sim_t s;
+    sim_init(&s);
+    system_health_record_t r = rec_with(40, 7);
+    r.defaultsBoot = flag;
+    r.lastBootSafe = flag;
+    system_health_blob_encode(&r, &s.nvs);
+    s.nvsHas = true;
+    sim_boot(&s, SYSTEM_RESET_POWERON, false);
+    TEST_ASSERT_FALSE(s.dec.safeMode);
+    TEST_ASSERT_EQUAL(flag == 1, s.dec.streakLowered);
+    sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    TEST_ASSERT_TRUE(s.dec.safeMode);
+    TEST_ASSERT_FALSE(s.dec.configDefaults);
+    sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    TEST_ASSERT_TRUE(s.dec.configDefaults);
+  }
 }
 
 void test_brownout_loop_bounded_writes(void) {
@@ -968,6 +1334,23 @@ void test_streak_steps_below_threshold_each_persisted(void) {
     sim_boot(&s, SYSTEM_RESET_PANIC, false);
     TEST_ASSERT_EQUAL(i, sim_nvs(&s).crashStreak);
   }
+}
+
+// ISS-042 / ADR 0022: the defaults-boot streak must survive a power loss, so
+// every step up to SYSTEM_DEFAULTS_BOOT_CRASH_STREAK is written to NVS at once.
+void test_streak_up_to_defaults_threshold_each_persisted(void) {
+  static sim_t s;
+  sim_init(&s);
+  sim_boot(&s, SYSTEM_RESET_POWERON, false);
+  for (uint8_t i = 1; i <= 5; i++) {
+    sim_boot(&s, SYSTEM_RESET_PANIC, false);
+    TEST_ASSERT_EQUAL_MESSAGE(i, sim_nvs(&s).crashStreak, "streak step not in NVS");
+  }
+  // above 5: only the lag rule (NVS keeps 5)
+  int writes = s.nvsWrites;
+  sim_boot(&s, SYSTEM_RESET_PANIC, false);
+  TEST_ASSERT_EQUAL(writes, s.nvsWrites);
+  TEST_ASSERT_EQUAL(5, sim_nvs(&s).crashStreak);
 }
 
 void test_stable_clear_persisted(void) {
@@ -1146,6 +1529,7 @@ int main(int, char**) {
   RUN_TEST(test_blob_size_or_magic_mismatch_rejected);
   RUN_TEST(test_blob_corrupt_crc_or_length_rejected);
   RUN_TEST(test_blob_decode_sanitises_fields_with_good_crc);
+  RUN_TEST(test_blob_defaults_flag_roundtrip_and_sanitised);
   RUN_TEST(test_select_nvs_only_rtc_only_none);
   RUN_TEST(test_select_newer_mirror_wins);
   RUN_TEST(test_select_tie_goes_to_mirror);
@@ -1154,8 +1538,22 @@ int main(int, char**) {
   RUN_TEST(test_transient_read_error_never_overwrites_good_nvs);
   RUN_TEST(test_crash_loop_bounded_writes_and_threshold_persisted);
   RUN_TEST(test_brownout_loop_bounded_writes);
+  RUN_TEST(test_crash_brownout_alternation_bounded_writes);
+  RUN_TEST(test_power_cycle_defaults_flag_lost_same_modes);
   RUN_TEST(test_planned_reboot_loop_bounded_writes);
   RUN_TEST(test_streak_steps_below_threshold_each_persisted);
+  RUN_TEST(test_streak_up_to_defaults_threshold_each_persisted);
+  RUN_TEST(test_defaults_reached_from_mirror_alone_with_nvs_unreadable);
+  RUN_TEST(test_power_loss_mid_loop_worst_case);
+  RUN_TEST(test_decision_matrix_streak_0_to_7_by_reset_kind);
+  RUN_TEST(test_defaults_threshold_is_five);
+  RUN_TEST(test_field_only_crash_with_hourly_retry_never_defaults);
+  RUN_TEST(test_recovery_crash_every_boot_defaults_at_five);
+  RUN_TEST(test_high_streak_then_crash_in_safe_mode_gives_defaults);
+  RUN_TEST(test_brownout_after_defaults_keeps_streak);
+  RUN_TEST(test_restart_from_defaults_two_crashes_back_to_defaults);
+  RUN_TEST(test_repaired_config_after_defaults_becomes_stable);
+  RUN_TEST(test_defaults_reason_text);
   RUN_TEST(test_stable_clear_persisted);
   RUN_TEST(test_stable_and_retry_boundaries);
   RUN_TEST(test_tick_action);

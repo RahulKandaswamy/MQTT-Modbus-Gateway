@@ -362,8 +362,90 @@ void test_all_erased(void) {
   TEST_ASSERT_EQUAL_UINT32(8192, CONFIG_MOUNT_BLANK_CHECK_BYTES);
 }
 
+/* ------------------------------------- defaults boot: never format (ADR 0022) */
+
+void test_no_format_first_ok(void) {
+  script(OK, CORRUPT, false, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_OK, config_mount_fs_no_format(&kOps, &st));
+  TEST_ASSERT_TRUE(st.fsMounted);
+  TEST_ASSERT_EQUAL_STRING("m", calls);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_no_format_retry_ok(void) {
+  script(CORRUPT, OK, false, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_OK_RETRIED, config_mount_fs_no_format(&kOps, &st));
+  TEST_ASSERT_TRUE(st.fsMounted);
+  TEST_ASSERT_EQUAL_STRING("mdm", calls);
+  TEST_ASSERT_EQUAL_UINT32(CONFIG_MOUNT_RETRY_DELAY_MS, lastDelayMs);
+  TEST_ASSERT_EQUAL_UINT16(0, st.faultTotal);
+}
+
+void test_no_format_corrupt_left_untouched(void) {
+  // Where config_mount_fs would format (corrupt, not blank: config lost).
+  script(CORRUPT, CORRUPT, false, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&kOps, &st));
+  TEST_ASSERT_FALSE(st.fsMounted);
+  TEST_ASSERT_FALSE(st.fsFormatted);
+  TEST_ASSERT_EQUAL_STRING("mdm", calls);  // no blank check, no format, no 3rd mount
+  TEST_ASSERT_EQUAL_INT(0, formatCalls);
+  TEST_ASSERT_EQUAL_INT(0, blankCalls);
+  TEST_ASSERT_EQUAL_UINT8(1, st.faultCount);
+  assert_fault(0, "LittleFS unreadable, not formatted");
+  TEST_ASSERT_EQUAL_INT(1, hookCalls);
+}
+
+void test_no_format_blank_left_untouched(void) {
+  script(CORRUPT, CORRUPT, true, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&kOps, &st));
+  TEST_ASSERT_EQUAL_INT(0, formatCalls);
+  TEST_ASSERT_FALSE(st.fsMounted);
+  assert_fault(0, CONFIG_MOUNT_FAULT_NOT_FORMATTED);
+}
+
+void test_no_format_other_failure_names_error(void) {
+  mountErrName = "ESP_ERR_NO_MEM";
+  script(OTHER, OTHER, false, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&kOps, &st));
+  TEST_ASSERT_EQUAL_STRING("mdm", calls);
+  assert_fault(0, "LittleFS mount failed (ESP_ERR_NO_MEM)");
+}
+
+void test_no_format_works_without_format_ops(void) {
+  const config_mount_ops_t mountOnly = {fake_mount, NULL, NULL, fake_delay};
+  script(CORRUPT, OK, false, true, OK);
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_OK_RETRIED, config_mount_fs_no_format(&mountOnly, &st));
+  TEST_ASSERT_TRUE(st.fsMounted);
+}
+
+void test_no_format_bad_args(void) {
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&kOps, NULL));
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(NULL, &st));
+  assert_fault(0, "LittleFS mount failed");
+  const config_mount_ops_t noMount = {NULL, fake_format, fake_is_blank, fake_delay};
+  const config_mount_ops_t noDelay = {fake_mount, fake_format, fake_is_blank, NULL};
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&noMount, &st));
+  TEST_ASSERT_EQUAL(CONFIG_MOUNT_FAILED, config_mount_fs_no_format(&noDelay, &st));
+  TEST_ASSERT_EQUAL_STRING("", calls);
+  TEST_ASSERT_FALSE(st.fsMounted);
+}
+
+void test_no_format_fault_text_fits_and_is_file_level(void) {
+  TEST_ASSERT_EQUAL_STRING("LittleFS unreadable, not formatted", CONFIG_MOUNT_FAULT_NOT_FORMATTED);
+  TEST_ASSERT_TRUE(strlen(CONFIG_MOUNT_FAULT_NOT_FORMATTED) < CONFIG_FAULT_MSG_LEN);
+  TEST_ASSERT_TRUE(config_fault_is_file_level(CONFIG_MOUNT_FAULT_NOT_FORMATTED));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_no_format_first_ok);
+  RUN_TEST(test_no_format_retry_ok);
+  RUN_TEST(test_no_format_corrupt_left_untouched);
+  RUN_TEST(test_no_format_blank_left_untouched);
+  RUN_TEST(test_no_format_other_failure_names_error);
+  RUN_TEST(test_no_format_works_without_format_ops);
+  RUN_TEST(test_no_format_bad_args);
+  RUN_TEST(test_no_format_fault_text_fits_and_is_file_level);
   RUN_TEST(test_all_erased);
   RUN_TEST(test_mount_first_ok_no_format_no_fault);
   RUN_TEST(test_mount_retry_after_delay_ok_no_format_no_fault);

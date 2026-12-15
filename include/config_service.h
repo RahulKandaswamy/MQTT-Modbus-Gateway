@@ -32,7 +32,21 @@
  * buffer, JSON document, tags, registry) is a file fault too.
  * Returns SYS_OK; SYS_ERR_NO_MEMORY is reserved for fixed-size allocations
  * unrelated to file content (there are none today). All config_get_*()
- * getters return valid data after the call. Idempotent. */
+ * getters return valid data after the call. Idempotent.
+ *
+ * Defaults boot (system_health_defaults_boot(), ADR 0022 / ISS-042): no
+ * configuration file (main, .bak, .tmp, legacy) is opened, read, parsed,
+ * renamed or removed. LittleFS is still mounted (so portal saves can repair
+ * the files) but never formatted: a failed mount leaves it untouched and
+ * unmounted (config_mount_fs_no_format). The system config is the built-in
+ * default with no Wi-Fi station (hotspot only, portal login admin/admin), 0
+ * tags, both sources CONFIG_SOURCE_DEFAULTS, faults "system_config.json: not
+ * read after crashes, defaults used" and "tag_config.json: not read after
+ * crashes, 0 tags" (config_store_load_defaults_boot). Saves on this boot do
+ * not read the current file either: it is kept unread as <file>.crashed for
+ * USB recovery (config_store_set_current_unread); the log says so.
+ * Fault build: on a normal boot, aborts just before the first file read if
+ * system_fault_crash_config_armed(). */
 sys_status_t config_init(void);
 
 /* Load result: FS mount, source of each file, tag counts, fault messages.
@@ -40,7 +54,8 @@ sys_status_t config_init(void);
 const config_status_t* config_get_status(void);
 
 /* The system configuration in use since boot (file, backup or defaults, as
- * config_get_status() says). Saves do not change it (reboot to apply).
+ * config_get_status() says; on a defaults boot the defaults, never the
+ * files). Saves do not change it (reboot to apply).
  * Valid after config_init(); the pointer stays valid forever; read-only.
  * Write it as system_config.json with config_system_to_json()
  * (config_json.h), e.g. for GET /api/config when no file exists. */

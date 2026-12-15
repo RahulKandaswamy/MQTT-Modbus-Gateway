@@ -9,6 +9,8 @@
 #include "config_mount.h"
 #include "config_parse.h"
 #include "config_store.h"
+#include "system_fault_inject.h"
+#include "system_health.h"
 #include "tag_registry.h"
 #include "logger.h"
 
@@ -294,6 +296,35 @@ static void load_system_config(void) {
   }
 }
 
+// Hands the parsed tags to the registry (ownership of the strings moves) and
+// frees the list.
+static void register_tags(config_tag_list_t* list) {
+  // Registry size follows the tag count: failure is a file fault (0 tags).
+  if (tag_registry_init(list->count) != SYS_OK) {
+    config_tags_fallback(list, &gStatus, "not enough memory for registry");
+    (void)tag_registry_init(0);  // capacity 0 allocates nothing, cannot fail
+    return;
+  }
+
+  uint16_t added = 0;
+  for (uint16_t i = 0; i < list->count; i++) {
+    if (tag_registry_add(&list->tags[i]) == SYS_OK) {
+      // Ownership of name/unit/topic moved to the registry.
+      list->tags[i].name = NULL;
+      list->tags[i].unit = NULL;
+      list->tags[i].topic = NULL;
+      added++;
+    } else {
+      LOG_ERROR(MODULE, "Failed to insert tag ID %lu", (unsigned long)list->tags[i].tagId);
+    }
+  }
+  config_tag_list_free(list);
+  gStatus.tagsLoaded = added;
+
+  LOG_INFO(MODULE, "Loaded %u tags into registry (%u skipped)", (unsigned)tag_count(),
+           (unsigned)gStatus.tagsSkipped);
+}
+
 static void load_tags_config(void) {
   config_tag_list_t list = {NULL, 0};
   if (gStatus.fsMounted) {
@@ -304,32 +335,21 @@ static void load_tags_config(void) {
   if (gStatus.tagsFromBackup) {
     LOG_WARN(MODULE, "Tag configuration loaded from backup %s", CONFIG_TAGS_BAK_PATH);
   }
-
-  // Registry size follows the tag count: failure is a file fault (0 tags).
-  if (tag_registry_init(list.count) != SYS_OK) {
-    config_tags_fallback(&list, &gStatus, "not enough memory for registry");
-    (void)tag_registry_init(0);  // capacity 0 allocates nothing, cannot fail
-    return;
-  }
-
-  uint16_t added = 0;
-  for (uint16_t i = 0; i < list.count; i++) {
-    if (tag_registry_add(&list.tags[i]) == SYS_OK) {
-      // Ownership of name/unit/topic moved to the registry.
-      list.tags[i].name = NULL;
-      list.tags[i].unit = NULL;
-      list.tags[i].topic = NULL;
-      added++;
-    } else {
-      LOG_ERROR(MODULE, "Failed to insert tag ID %lu", (unsigned long)list.tags[i].tagId);
-    }
-  }
-  config_tag_list_free(&list);
-  gStatus.tagsLoaded = added;
-
-  LOG_INFO(MODULE, "Loaded %u tags into registry (%u skipped)", (unsigned)tag_count(),
-           (unsigned)gStatus.tagsSkipped);
+  register_tags(&list);
 }
+
+// ADR 0022 / ISS-042: built-in defaults and 0 tags; no configuration file
+// (main, .bak, .tmp) is opened, read, parsed, renamed or removed.
+static void load_defaults_boot(void) {
+  config_tag_list_t list = {NULL, 0};
+  config_store_load_defaults_boot(&gSystem, &list, &gStatus);
+  apply_system_config();
+  LOG_WARN(MODULE, "Configuration files not read after repeated crashes: built-in defaults, "
+                   "0 tags, Wi-Fi station off (ADR 0022)");
+  register_tags(&list);
+}
+
+static void load_files(void);
 
 sys_status_t config_init(void) {
   if (gConfigLoaded) return SYS_OK;
@@ -337,10 +357,21 @@ sys_status_t config_init(void) {
   config_status_reset(&gStatus);
   config_set_fault_hook(log_fault);
 
+  // ADR 0022: decided by the "health record" boot step, which runs first.
+  const bool defaultsBoot = system_health_defaults_boot();
+  // Saves read the current file to judge it, except on a defaults boot
+  // (set again by config_store_load_defaults_boot below).
+  config_store_set_current_unread(false);
+
   // Never format silently (ISS-029): retry the mount once, format only a
   // corrupt or blank partition and report it (faults are logged by the hook).
+  // A defaults boot never formats: a crash loop must not cost the files. The
+  // mount itself reads LittleFS metadata only, no configuration file, and is
+  // needed so a portal save can repair the configuration on this boot.
   LOG_INFO(MODULE, "Mounting LittleFS filesystem...");
-  switch (config_mount_fs(&kMountOps, &gStatus)) {
+  config_mount_result_t mounted = defaultsBoot ? config_mount_fs_no_format(&kMountOps, &gStatus)
+                                               : config_mount_fs(&kMountOps, &gStatus);
+  switch (mounted) {
     case CONFIG_MOUNT_OK:
       LOG_INFO(MODULE, "Mounted LittleFS filesystem successfully");
       break;
@@ -357,10 +388,39 @@ sys_status_t config_init(void) {
     case CONFIG_MOUNT_FORMAT_FAILED:
     case CONFIG_MOUNT_FAILED_AFTER_FORMAT:
     case CONFIG_MOUNT_FAILED:
-      LOG_ERROR(MODULE, "No filesystem: running on built-in defaults");
+      if (defaultsBoot) {
+        LOG_ERROR(MODULE, "No filesystem (not formatted on a defaults boot): saves fail until "
+                          "a normal boot");
+      } else {
+        LOG_ERROR(MODULE, "No filesystem: running on built-in defaults");
+      }
       break;
   }
 
+  if (defaultsBoot) {
+    // Not even the legacy cleanup: the files stay exactly as they are.
+    load_defaults_boot();
+  } else {
+    load_files();
+  }
+
+  if (config_has_faults(&gStatus)) {
+    LOG_WARN(MODULE, "Configuration has %u fault(s)", (unsigned)gStatus.faultTotal);
+    if (gStatus.faultTotal > gStatus.faultCount) {
+      LOG_WARN(MODULE, "%u more faults not stored",
+               (unsigned)(gStatus.faultTotal - gStatus.faultCount));
+    }
+  }
+
+  gConfigLoaded = true;
+  // Every file-content problem (including memory that grows with the file)
+  // is a fault in gStatus, never an error: boot must continue to the portal.
+  return SYS_OK;
+}
+
+// Normal boot: legacy cleanup, then both files (with .tmp cleanup and .bak
+// fallback, config_store).
+static void load_files(void) {
   if (gStatus.fsMounted) {
     // Older firmware served the portal from LittleFS; it is built in now
     // (ADR 0006). Not a fault.
@@ -377,21 +437,15 @@ sys_status_t config_init(void) {
     }
   }
 
-  load_system_config();
-  load_tags_config();
-
-  if (config_has_faults(&gStatus)) {
-    LOG_WARN(MODULE, "Configuration has %u fault(s)", (unsigned)gStatus.faultTotal);
-    if (gStatus.faultTotal > gStatus.faultCount) {
-      LOG_WARN(MODULE, "%u more faults not stored",
-               (unsigned)(gStatus.faultTotal - gStatus.faultCount));
-    }
+  // ISS-042 hardware test (fault build only; constant false otherwise): a
+  // configuration that crashes the parser, just before the first read.
+  if (gStatus.fsMounted && system_fault_crash_config_armed()) {
+    LOG_ERROR(MODULE, "fault crash-config armed: aborting before reading the configuration");
+    abort();
   }
 
-  gConfigLoaded = true;
-  // Every file-content problem (including memory that grows with the file)
-  // is a fault in gStatus, never an error: boot must continue to the portal.
-  return SYS_OK;
+  load_system_config();
+  load_tags_config();
 }
 
 const config_status_t* config_get_status(void) { return &gStatus; }
@@ -456,9 +510,16 @@ static sys_status_t save_begin(const char* file, config_status_t* result) {
 }
 
 // Logs the outcome once: OK at INFO, rejects/failures with each stored reason.
-static void log_save_result(const char* file, sys_status_t rc, const config_status_t* r) {
+// keptCrashed: a defaults-boot save moved the unread file to <file>.crashed.
+static void log_save_result(const char* file, sys_status_t rc, const config_status_t* r,
+                            bool keptCrashed) {
   if (rc == SYS_OK) {
-    LOG_INFO(MODULE, "Saved %s (previous file kept as .bak)", file);
+    if (keptCrashed) {
+      LOG_WARN(MODULE, "Saved %s; the file that was in use was not read (defaults boot) and "
+                       "was kept as %s.crashed", file, file);
+    } else {
+      LOG_INFO(MODULE, "Saved %s (previous file kept as .bak)", file);
+    }
     return;
   }
   if (rc == SYS_ERR_INVALID_PARAM) {
@@ -475,8 +536,10 @@ sys_status_t config_save_system(const char* text, size_t len, config_status_t* r
   sys_status_t rc = save_begin("system_config.json", result);
   if (rc != SYS_OK) return rc;
   rc = config_store_save_system(&kFsOps, text, len, result);
+  // Read while the lock is held: the flag belongs to this save.
+  bool keptCrashed = rc == SYS_OK && config_store_last_save_kept_crashed();
   lock_release();
-  log_save_result("system_config.json", rc, result);
+  log_save_result("system_config.json", rc, result, keptCrashed);
   return rc;
 }
 
@@ -534,8 +597,9 @@ sys_status_t config_commit_tags_upload(uint32_t uploadId, config_status_t* resul
   } else {
     config_store_discard_tags(&kFsOps);
   }
+  bool keptCrashed = rc == SYS_OK && config_store_last_save_kept_crashed();
   upload_leave(uploadId, true);
-  log_save_result("tag_config.json", rc, result);
+  log_save_result("tag_config.json", rc, result, keptCrashed);
   return rc;
 }
 

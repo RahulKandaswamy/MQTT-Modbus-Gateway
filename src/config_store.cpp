@@ -19,15 +19,18 @@ typedef struct {
   const char* path;
   const char* tmp;
   const char* bak;
+  const char* crashed;  // defaults-boot saves only; never read
   size_t maxBytes;
 } file_desc_t;
 
 static const file_desc_t kSystemFile = {KIND_SYSTEM,           "system_config.json",
                                         CONFIG_SYSTEM_PATH,    CONFIG_SYSTEM_TMP_PATH,
-                                        CONFIG_SYSTEM_BAK_PATH, CONFIG_SYSTEM_MAX_BYTES};
+                                        CONFIG_SYSTEM_BAK_PATH, CONFIG_SYSTEM_CRASHED_PATH,
+                                        CONFIG_SYSTEM_MAX_BYTES};
 static const file_desc_t kTagsFile = {KIND_TAGS,           "tag_config.json",
                                       CONFIG_TAGS_PATH,    CONFIG_TAGS_TMP_PATH,
-                                      CONFIG_TAGS_BAK_PATH, CONFIG_TAGS_MAX_BYTES};
+                                      CONFIG_TAGS_BAK_PATH, CONFIG_TAGS_CRASHED_PATH,
+                                      CONFIG_TAGS_MAX_BYTES};
 
 // Scratch for candidate files (boot: main + backup; save: current main).
 // Static to keep ~1.7 KB off the caller's stack (saves run on the httpd
@@ -37,6 +40,15 @@ static config_status_t gCandBak;
 static config_system_t gScratchSystem;
 
 #define REASON_LEN 40
+
+// Defaults boot (ADR 0022): saves must not read the current main file, per
+// file kind (index file_kind_t). Set at boot (config init), before any save
+// can run; cleared for a kind once a save of that kind succeeded (main is
+// then a file this boot wrote and validated, and the unread one is safe in
+// .crashed: a second save must not push it out).
+static bool gCurrentUnread[2] = {false, false};
+// The last save that returned SYS_OK moved the unread main to .crashed.
+static bool gLastSaveKeptCrashed = false;
 
 static bool ops_valid(const config_fs_ops_t* ops) {
   return ops != NULL && ops->exists != NULL && ops->remove != NULL && ops->rename != NULL &&
@@ -235,6 +247,28 @@ void config_store_load_tags(const config_fs_ops_t* ops, config_tag_list_t* out,
   load_file(ops, &kTagsFile, out, status);
 }
 
+/* ========================================================= defaults boot */
+
+void config_store_load_defaults_boot(config_system_t* sys, config_tag_list_t* tags,
+                                     config_status_t* status) {
+  config_store_set_current_unread(true);
+  if (sys != NULL) {
+    config_system_fallback(sys, status, CONFIG_DEFAULTS_BOOT_REASON);
+    sys->wifi.ssid[0] = '\0';  // no station: hotspot only (ADR 0022)
+  }
+  if (tags != NULL) {
+    config_tags_fallback(tags, status, CONFIG_DEFAULTS_BOOT_REASON);
+    if (status != NULL) status->tagsSkipped = 0;
+  }
+}
+
+void config_store_set_current_unread(bool on) {
+  gCurrentUnread[KIND_SYSTEM] = on;
+  gCurrentUnread[KIND_TAGS] = on;
+}
+
+bool config_store_last_save_kept_crashed(void) { return gLastSaveKeptCrashed; }
+
 /* ================================================================== save */
 
 // The parser's outcome suffixes are wrong for a rejected save (nothing was
@@ -311,16 +345,34 @@ static sys_status_t validate_and_swap(const config_fs_ops_t* ops, const file_des
 
   // 3. The current main becomes the backup only if it is usable; otherwise
   //    the existing .bak stays the last good file.
-  config_status_reset(&gCandMain);
   bool mainOk = false;
-  config_read_t rm = load_candidate(ops, f, f->path, false, out, &gCandMain, &mainOk);
-  config_tag_list_free(&list);
-  // Not readable (I/O error, no memory for the buffer) says nothing about its
-  // content: do not delete a possibly good file, give up instead.
-  if (rm == CONFIG_READ_FAILED) return storage_fail(ops, f, result, "cannot read current file");
-  // Same for memory: a main file that did not fit is not corrupt. Deleting
-  // it would leave an older .bak as the only copy (review of 5ffc3a5).
-  if (gCandMain.noMemory) return no_memory(ops, f, result, true);
+  bool movedAside = false;
+  if (gCurrentUnread[f->kind]) {
+    // Defaults boot (ADR 0022): main may be what crashed the gateway, so it
+    // is not parsed, and as the prime suspect it must not become the backup
+    // either. It may also be good (the crash came from the other file), so
+    // it is kept as <file>.crashed (one generation, never loaded) for USB
+    // recovery; .bak stays.
+    if (ops->exists(f->path)) {
+      if (!ops->remove(f->crashed)) {
+        return storage_fail(ops, f, result, "cannot remove old .crashed");
+      }
+      if (!ops->rename(f->path, f->crashed)) {
+        return storage_fail(ops, f, result, "cannot move file aside");
+      }
+      movedAside = true;
+    }
+  } else {
+    config_status_reset(&gCandMain);
+    config_read_t rm = load_candidate(ops, f, f->path, false, out, &gCandMain, &mainOk);
+    config_tag_list_free(&list);
+    // Not readable (I/O error, no memory for the buffer) says nothing about its
+    // content: do not delete a possibly good file, give up instead.
+    if (rm == CONFIG_READ_FAILED) return storage_fail(ops, f, result, "cannot read current file");
+    // Same for memory: a main file that did not fit is not corrupt. Deleting
+    // it would leave an older .bak as the only copy (review of 5ffc3a5).
+    if (gCandMain.noMemory) return no_memory(ops, f, result, true);
+  }
   bool movedToBak = false;
   if (mainOk) {
     if (!ops->remove(f->bak)) return storage_fail(ops, f, result, "cannot remove old backup");
@@ -328,7 +380,7 @@ static sys_status_t validate_and_swap(const config_fs_ops_t* ops, const file_des
       return storage_fail(ops, f, result, "cannot move file to backup");
     }
     movedToBak = true;
-  } else if (ops->exists(f->path)) {
+  } else if (!movedAside && ops->exists(f->path)) {
     // Present but unusable (corrupt, unreadable): rename must not need to
     // overwrite it, and it must not replace the good .bak.
     if (!ops->remove(f->path)) return storage_fail(ops, f, result, "cannot remove bad file");
@@ -337,13 +389,17 @@ static sys_status_t validate_and_swap(const config_fs_ops_t* ops, const file_des
   // 4. Swap in.
   if (!ops->rename(f->tmp, f->path)) {
     if (movedToBak) (void)ops->rename(f->bak, f->path);  // put the old file back
+    if (movedAside) (void)ops->rename(f->crashed, f->path);
     return storage_fail(ops, f, result, "cannot rename temp file");
   }
+  gLastSaveKeptCrashed = movedAside;
+  gCurrentUnread[f->kind] = false;  // main is now this boot's validated file
   return SYS_OK;
 }
 
 sys_status_t config_store_save_system(const config_fs_ops_t* ops, const char* text, size_t len,
                                       config_status_t* result) {
+  gLastSaveKeptCrashed = false;
   if (result == NULL) return SYS_ERR_INVALID_PARAM;
   config_status_reset(result);
 
@@ -373,6 +429,7 @@ sys_status_t config_store_save_system(const config_fs_ops_t* ops, const char* te
 }
 
 sys_status_t config_store_commit_tags(const config_fs_ops_t* ops, config_status_t* result) {
+  gLastSaveKeptCrashed = false;
   if (result == NULL) return SYS_ERR_INVALID_PARAM;
   config_status_reset(result);
 

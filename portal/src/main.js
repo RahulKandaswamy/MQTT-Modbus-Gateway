@@ -10,8 +10,12 @@ import { registerPage, navigate, setConfigData } from './utils/router.js';
 import { validateRequired, validatePages, clearFieldError } from './utils/validation.js';
 import { icons } from './utils/icons.js';
 import { apiGet, apiPost, describeFailure } from './api/client.js';
-import { RELOAD_AFTER_REBOOT_MS } from './api/system.js';
+import { getSystemInfo, RELOAD_AFTER_REBOOT_MS } from './api/system.js';
 import { isRebootPending, isRebootPendingReply, lockActionButtons, markRebootPending } from './utils/reboot.js';
+import {
+  DEFAULTS_SAVE_CONFIRM, FORMS_STALE_MESSAGE, defaultsNoticeHtml, formsFromDefaults, formsStale,
+  modeChangedBannerHtml, observeMode, setLoadedMode,
+} from './utils/config-mode.js';
 
 import * as dashboardPage from './pages/dashboard.js';
 import * as wifiPage from './pages/wifi.js';
@@ -32,14 +36,19 @@ function init() {
 
   // Render ALL panels (hidden by default, shown by router)
   const content = document.getElementById('page-content');
-  let html = '';
+  // Page-wide "reload before saving" banner (utils/config-mode.js).
+  let html = modeChangedBannerHtml();
   allPages.forEach((p, i) => {
+    // Settings pages: notice shown only while the forms hold what was loaded
+    // on a defaults boot (utils/config-mode.js; the dashboard has its own banner).
     html += `<div class="panel${i === 0 ? ' active' : ''}" id="panel-${p.id}">
       <div class="page-header"><h2>${p.title}</h2><p>${p.description}</p></div>
+      ${p.id !== dashboardPage.id ? defaultsNoticeHtml() : ''}
       ${p.render()}
     </div>`;
   });
   content.innerHTML = html;
+  document.getElementById('btn-reload-page').addEventListener('click', () => window.location.reload());
 
   // Initialize all pages
   allPages.forEach(p => { if (p.init) p.init(); });
@@ -82,6 +91,11 @@ function init() {
 }
 
 async function loadConfig() {
+  // The mode the forms are filled in (ISS-042): read just before the config.
+  // A restart after this read shows up as a mode change on the next poll.
+  let info = null;
+  try { info = await getSystemInfo(); } catch (e) { info = null; }
+  setLoadedMode(info);
   try {
     const config = await apiGet('/api/config');
     setConfigData(config);
@@ -113,6 +127,20 @@ async function handleSave() {
     showToast(bad.message, 'warning');
     return;
   }
+  // ISS-042: check the device's mode now (not only at the last poll). Forms
+  // loaded in another mode than the device runs now are refused; forms filled
+  // on a defaults boot ask first. A normal boot asks nothing.
+  try {
+    observeMode(await getSystemInfo());
+  } catch (e) {
+    showToast('Connection error', 'error');
+    return;
+  }
+  if (formsStale()) {
+    showToast(FORMS_STALE_MESSAGE, 'error');
+    return;
+  }
+  if (formsFromDefaults() && !confirm(DEFAULTS_SAVE_CONFIRM)) return;
   const config = {};
   allPages.forEach(p => { if (p.getData) Object.assign(config, p.getData()); });
 

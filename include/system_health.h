@@ -18,7 +18,8 @@
  *  - Writes: the RTC mirror once at boot (system_health_boot) and once when a
  *    normal boot becomes stable if the crash streak was non-zero. NVS only
  *    when system_health_nvs_write_needed() says so (first record, a change of
- *    the crash streak up to the safe-mode threshold, the stable clear, or 16
+ *    the crash streak up to the defaults-boot threshold 5 (ADR 0022), the
+ *    stable clear, or 16
  *    boots behind), so a boot loop cannot wear the nvs partition, and never in
  *    a boot whose NVS read failed with an unexpected error (a transient error
  *    must not replace a good record with a fresh one). Nothing else.
@@ -56,6 +57,12 @@ typedef struct {
   bool storageOk;                        /* NVS read and every NVS write succeeded */
   int32_t storageErr;                    /* esp_err_t of the last NVS failure, 0 = none */
   bool safeMode;                         /* field services not started this boot */
+  bool configDefaults;                   /* ADR 0022: safe mode on built-in defaults,
+                                            configuration files not read (implies
+                                            safeMode); reason: system_health_defaults_reason
+                                            (record.crashStreak) */
+  bool streakLowered;                    /* ADR 0022: non-crash reset after a defaults
+                                            boot, crash streak lowered to 3 */
   char safeModeReason[SYSTEM_HEALTH_REASON_LEN]; /* "" when not in safe mode */
   bool stableReached;                    /* normal boot ran SYSTEM_STABLE_UPTIME_MS */
 } system_health_snapshot_t;
@@ -75,6 +82,20 @@ void system_health_get(system_health_snapshot_t* out);
 /* True if this boot is in safe mode (decided by system_health_boot()). Any
  * task. Used as main.cpp's field gate. */
 bool system_health_safe_mode(void);
+
+/* ADR 0022 / ISS-042: true if this boot runs on built-in defaults (crash
+ * streak >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK after a crash reset): the
+ * configuration files must not be read or parsed at all. Valid once the
+ * "health record" boot step has run, which the boot table runs before
+ * "config init" (static_assert in system_boot_table.cpp); false before it.
+ * Never changes afterwards in this boot. Any task, never blocks, not from an
+ * ISR. Implemented in src/system_health_mode.cpp (host-tested). */
+bool system_health_defaults_boot(void);
+
+/* Publishes this boot's mode for system_health_defaults_boot(). Called once
+ * by system_health_boot() (setup(), "health record" step) only; a later call
+ * is ignored, so the mode cannot change within a boot. */
+void system_health_mode_publish(bool configDefaults);
 
 /* Called by the health monitor (ISS-005 step 2) every second with the uptime
  * since boot. Does nothing before system_health_boot() has run (the previous

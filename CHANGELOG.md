@@ -24,6 +24,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 > same key for all builds and back it up.
 
 ### Fixed
+- A configuration that crashes a boot step that also runs in safe mode (e.g. the config
+  parser) no longer loops forever: after repeated crashes in safe mode (5 in a row) the
+  gateway boots on built-in defaults without reading the files (hotspot only, recovery login,
+  never formats), the portal says so and a save repairs it; the file that was in use is kept as
+  `<file>.crashed` (ISS-042, ADR 0022).
 - Every unit had the same setup hotspot (`Xpredict_Gateway` / `ChangeMe123`), always on: one
   leaked password opened every site. Name and password are now per unit, derived from the
   factory MAC and a build key that is not in git (ISS-020, ADR 0020).
@@ -139,6 +144,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   about 1 s; a failed post logs "post failed, supervisor polls the link" (ISS-040, ADR 0018).
 
 ### Added
+- `/api/system` `health.safeMode.configDefaults`, `configDefaultsReason`, `streakLowered`;
+  portal banner and save confirmation on a defaults boot (ADR 0022). Fault build:
+  `fault crash-config on|off`.
 - Optional tag field `acceptRetained` (default `false`, ADR 0019).
 - Fault build only: `fault drop-event <network-up|network-down|mqtt-connected|
   mqtt-disconnected|all-link|none>` drops the next post of that event, to test ISS-040 on

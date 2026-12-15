@@ -45,6 +45,68 @@
  * is safe mode again. Only "stable" (SYSTEM_STABLE_UPTIME_MS of uptime in a
  * normal boot) clears the streak. In safe mode the firmware restarts itself
  * (SAFE_MODE_RETRY) after SYSTEM_SAFE_MODE_RETRY_MS: one normal attempt.
+ *
+ * Defaults boot (ISS-042, ADR 0022): safe mode on built-in defaults
+ * (configDefaults), the config module does not read the configuration files
+ * at all. It is for a crash that safe mode did not stop, i.e. a crash in a
+ * RECOVERY step (config load, Wi-Fi, web). The record remembers the mode of
+ * its last counted boot: lastBootSafe (safe mode, with or without defaults)
+ * and defaultsBoot (on defaults). Rules:
+ *  - A CRASH reset whose streak, after counting it, is
+ *    >= SYSTEM_DEFAULTS_BOOT_CRASH_STREAK AND whose crashed boot ran in safe
+ *    mode (lastBootSafe) is a defaults boot. A crash of a normal boot never
+ *    is: a configuration that only crashes a FIELD step (Modbus, MQTT,
+ *    acquisition) is caught by safe mode and only crashes in the normal
+ *    attempts of the hourly retry, so it stays in safe mode with the files
+ *    (files visible, site Wi-Fi up) whatever the streak, as before ISS-042.
+ *    A config that crashes a RECOVERY step crashes in every boot: boots 1-2
+ *    normal, 3-4 safe mode, from the 5th on defaults (boot 4 ran in safe
+ *    mode).
+ *  - A non-crash reset right after a defaults boot, except BROWNOUT (portal
+ *    save, "Restart normally", the hourly retry, a planned restart finished
+ *    by the RTC watchdog, power-on, EXT, OTHER), lowers a streak above
+ *    SYSTEM_SAFE_MODE_CRASH_STREAK to exactly that value (3; never raises
+ *    one) and is then the usual normal attempt with the files. A config that
+ *    still crashes goes to safe mode with the files at the next crash (4) and
+ *    back to defaults at the one after (5, crashed in safe mode): "returns to
+ *    defaults after two crashes" (ADR 0022). BROWNOUT keeps the streak (a
+ *    supply that browns out on every defaults boot must not cycle 3-4-5).
+ *  - Any other non-crash reset keeps the streak (ADR 0012).
+ * Decision matrix (streak after counting / lowering at this boot):
+ *   CRASH,     streak 1..2                               normal
+ *   CRASH,     streak 3..4                               safe mode, files
+ *   CRASH,     streak >= 5, crashed boot normal          safe mode, files
+ *   CRASH,     streak >= 5, crashed boot safe/defaults   safe mode, built-in defaults
+ *   not CRASH, not BROWNOUT, previous boot defaults      normal, files, streak min(streak, 3)
+ *   not CRASH, otherwise                                 normal, files (streak unchanged)
+ * Every boot sets lastBootSafe and defaultsBoot to its own decision.
+ * "Stable" still clears the streak.
+ *
+ * Persistence of the streak (ADR 0012, extended for ADR 0022): the RTC mirror
+ * is written at every boot and survives every reset except a power loss
+ * (panic, watchdogs, software), so a crash loop without power loss always
+ * reaches 5, with lastBootSafe from the boot that crashed. NVS gets every
+ * streak change up to SYSTEM_HEALTH_NVS_STREAK_CAP (= 5)
+ * (system_health_nvs_write_needed), so after a power loss NVS has the streak
+ * of the last boot that passed the "health record" step (capped at 5). The
+ * two mode flags have no NVS write rule of their own; they go along with
+ * every write (the usual way into defaults is the 4 -> 5 step, which is
+ * written). That suffices: lastBootSafe is only read at a crash reset, which
+ * keeps the RTC mirror (never older than NVS); after a power loss the
+ * power-on boot is a non-crash boot and sets it itself. defaultsBoot is read
+ * at a power-on only for the lowering, and the mode sequence after power-on
+ * is the same with or without it: the power-on boot is a normal attempt,
+ * its crash gives safe mode with the files (streak 4 if lowered, or >= 5 but
+ * crashed in a normal boot), the next crash gives defaults; only the streak
+ * number shown differs. (A write rule on the flags would write at boot rate
+ * in a crash / brownout alternation and break the ADR 0012 wear bound.)
+ * Crashes needed to reach defaults after power returns: max(2, 5 - streak)
+ * (a defaults boot needs a crash in safe mode first). Worst case after a power loss mid-loop
+ * (NVS readable and writable): the NVS blob write of the last boot was
+ * interrupted (NVS keeps the old blob, atomic), so NVS is one step behind:
+ * at most one crash more. If NVS was unreadable (READ_ERROR) or a write
+ * failed in those boots, NVS lags by those boots' steps; the portal / log
+ * show storageOk false.
  */
 
 #include <stdbool.h>
@@ -58,6 +120,9 @@ extern "C" {
 /* ------------------------------------------------------------- constants */
 
 #define SYSTEM_SAFE_MODE_CRASH_STREAK 3u
+/* ADR 0022: from this streak (two more crashes after safe mode began) safe
+ * mode runs on built-in defaults, the configuration files are not read. */
+#define SYSTEM_DEFAULTS_BOOT_CRASH_STREAK 5u
 
 /* The two times below may be overridden with -D only in the fault-injection
  * build (platformio.ini env:esp32-s3-relay-1ch-faultinject: 1 min / 2 min), so
@@ -79,6 +144,8 @@ extern "C" {
 #define SYSTEM_HEALTH_DETAIL_LEN 24
 /* Safe-mode reason text for the portal, NUL-terminated. */
 #define SYSTEM_HEALTH_REASON_LEN 96
+/* Defaults-boot reason text (system_health_defaults_reason), NUL-terminated. */
+#define SYSTEM_HEALTH_DEFAULTS_REASON_LEN 96
 
 #define SYSTEM_HEALTH_NOTE_MAGIC 0x45544F4Eu   /* "NOTE" */
 #define SYSTEM_HEALTH_RECORD_MAGIC 0x48544C48u /* "HLTH" */
@@ -205,7 +272,15 @@ typedef struct {
   uint32_t crashCount;    /* saturating */
   uint32_t brownoutCount; /* saturating */
   uint8_t crashStreak;    /* crashes since the last stable boot, saturating at 255 */
-  uint8_t reserved[3];
+  uint8_t defaultsBoot;   /* 1: the last counted boot ran on built-in defaults
+                             (ADR 0022), 0 otherwise. Was a reserved byte (always
+                             0) in older blobs of the same version and size, so
+                             they read as "not a defaults boot"; decode maps any
+                             value other than 1 to 0. */
+  uint8_t lastBootSafe;   /* 1: the last counted boot ran in safe mode (with or
+                             without defaults), 0 otherwise. Former reserved
+                             byte, same rules as defaultsBoot. */
+  uint8_t reserved[1];
   system_health_crash_t lastCrash; /* all zero: none recorded */
 } system_health_record_t;
 
@@ -251,6 +326,9 @@ system_health_source_t system_health_record_select(const system_health_record_t*
  * bound flash wear in a boot loop (the nvs partition is 20 KB and shared with
  * Wi-Fi / PHY data). */
 #define SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS 16u
+/* Every crash streak change up to this value is written to NVS at once (the
+ * highest threshold that has to survive a power loss: defaults boot). */
+#define SYSTEM_HEALTH_NVS_STREAK_CAP SYSTEM_DEFAULTS_BOOT_CRASH_STREAK
 
 /* Outcome of reading the NVS copy at boot. */
 typedef enum {
@@ -265,16 +343,25 @@ typedef enum {
  *  - READ_ERROR: never (this boot). A transient read error with a garbage
  *    mirror selects a fresh record; writing it would destroy a good NVS copy.
  *  - inNvs NULL (first boot, erased, corrupt, other version): yes.
- *  - The crash streak capped at SYSTEM_SAFE_MODE_CRASH_STREAK differs between
- *    inNvs and next: yes. So 0->1->2->3 and every clear to 0 are persisted, a
- *    streak above the threshold only through the lag rule (safe mode only
- *    needs ">= threshold" to survive a power-off).
+ *  - The crash streak capped at SYSTEM_HEALTH_NVS_STREAK_CAP differs between
+ *    inNvs and next: yes. So 0->1->2->3->4->5 and every clear to 0 are
+ *    persisted, a streak above 5 only through the lag rule (safe mode and
+ *    the defaults boot only need ">= threshold" to survive a power-off).
+ *  - defaultsBoot and lastBootSafe are never a reason of their own; they are
+ *    written along with every other write (see "Persistence" at the top for
+ *    why that suffices). A trigger on them would write at boot rate in a
+ *    crash / brownout alternation.
  *  - next->bootCount is SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS or more ahead of
  *    inNvs (or behind it): yes.
  *  - otherwise no.
  * In any boot loop (crash, brownout, planned) this is at most the streak
- * steps (<= SYSTEM_SAFE_MODE_CRASH_STREAK) plus one write per
- * SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS boots. A power-off loses at most the last
+ * steps (<= SYSTEM_HEALTH_NVS_STREAK_CAP) plus one write per
+ * SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS boots; a crash loop on defaults writes
+ * nothing more. A config that keeps crashing after each restart from defaults
+ * costs 3 writes per cycle (3, 4, 5); a cycle needs a non-crash reset (portal
+ * save, hourly retry, power cycle), so this is bounded by those. A loop of
+ * crashes and brownouts writes no more than a crash loop. A power-off
+ * loses at most the last
  * SYSTEM_HEALTH_NVS_MAX_LAG_BOOTS - 1 boots of counter increments.
  * next NULL: false. */
 bool system_health_nvs_write_needed(system_health_nvs_read_t read,
@@ -304,14 +391,25 @@ typedef struct {
   bool restartRecovered; /* system_health_restart_recovered(): planned restart
                             that needed the RTC watchdog (class PLANNED) */
   bool safeMode;
+  bool configDefaults;   /* ADR 0022: safe mode on built-in defaults, the
+                            configuration files are not read (implies safeMode) */
+  bool streakLowered;    /* ADR 0022: non-crash, non-brownout reset after a
+                            defaults boot, the streak was lowered to
+                            SYSTEM_SAFE_MODE_CRASH_STREAK */
   char reason[SYSTEM_HEALTH_REASON_LEN]; /* safe-mode reason, "" when not in safe mode */
 } system_health_decision_t;
 
 /* The boot update. next = prev with: bootCount + 1; BROWNOUT: brownoutCount
  * + 1; CRASH: crashCount + 1, crashStreak + 1, lastCrash filled from the
- * reason and the note. All counters saturate. note may be NULL (no note).
- * prev and next may be the same object. decision gets the class, safe mode
- * and its reason text ("3 crashes in a row, last: task watchdog (acquisition)").
+ * reason and the note; neither CRASH nor BROWNOUT after a defaults boot
+ * (prev->defaultsBoot): crashStreak lowered to SYSTEM_SAFE_MODE_CRASH_STREAK
+ * if above it; defaultsBoot = this boot's configDefaults, lastBootSafe = this
+ * boot's safeMode. configDefaults needs prev->lastBootSafe (or
+ * prev->defaultsBoot). All counters saturate. note may
+ * be NULL (no note).
+ * prev and next may be the same object. decision gets the class, safe mode,
+ * configDefaults (decision matrix at the top) and the safe-mode reason text
+ * ("3 crashes in a row, last: task watchdog (acquisition)").
  * No-op if prev, next or decision is NULL. */
 void system_health_on_boot(const system_health_record_t* prev, system_reset_reason_t reason,
                            const system_health_note_info_t* note, system_health_record_t* next,
@@ -323,6 +421,13 @@ void system_health_on_boot(const system_health_record_t* prev, system_reset_reas
  * note), "<detail>" appended in parentheses if non-empty, e.g.
  * "task watchdog (acquisition)". Always NUL-terminated (truncated to len). */
 void system_health_describe_crash(const system_health_crash_t* crash, char* buf, size_t len);
+
+/* Why this boot runs on built-in defaults, for the portal and logs (ADR 0022):
+ * "<streak> crashes in a row, also in safe mode: configuration files ignored,
+ * built-in defaults". Always NUL-terminated (truncated to
+ * len); fits SYSTEM_HEALTH_DEFAULTS_REASON_LEN for every streak. No-op if buf
+ * is NULL or len 0. */
+void system_health_defaults_reason(uint8_t crashStreak, char* buf, size_t len);
 
 /* Marks a normal boot stable: crashStreak = 0. Returns true if the record
  * changed (a write is needed). Never call it in safe mode. NULL: false. */

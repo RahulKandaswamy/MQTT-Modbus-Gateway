@@ -455,7 +455,7 @@ Leftovers from ISS-006.
   first scan waits a full interval after boot; `scanIntervalMs` < 500 ms is not honoured.
 - ~~`wifi_is_connected()` has no callers and can lie~~: removed with ISS-040.
 
-### ISS-042 · system, config, web, network · high · open
+### ISS-042 · system, config, web, network · high · fixed (`fix/iss-042-defaults-boot`)
 **Safe mode cannot stop a crash loop inside a recovery step.** Safe mode (ADR 0012) skips only
 the FIELD boot steps; config load, the web server, the hotspot and the Wi-Fi station still run.
 A file or input that crashes one of them (e.g. a config parse crash after a hand edit or an
@@ -464,7 +464,18 @@ just grows. Options: (a) after N crashes in safe mode, ignore the config files a
 built-in defaults (portal login `admin`/`admin`, files untouched, a portal save fixes them);
 (b) skip "wifi start" in safe mode and keep only the hotspot; (c) accept it. Also: a crash
 before the "health record" step (logger init, before `setup()`) is not counted.
-Done when: an owner decision, and a crash injected into config load ends in a reachable portal.
+Decided (Q-012 → ADR 0022): option (a), from a crash streak of 5 boot in safe mode on
+built-in defaults without reading the files.
+Done when: a crash injected into config load ends in a reachable portal on defaults within
+about 5 boots, the portal says why, and a portal save repairs it.
+Fixed (ADR 0022): health record decides a defaults boot (streak >= 5 with the crash in safe
+mode, kept in RTC mirror and NVS; leaving it except by brownout lowers the streak to 3; a
+FIELD-only crash never reaches defaults); config reads no file and never formats on that boot,
+hotspot only, recovery login, a save keeps the unread file as `<file>.crashed`; `/api/system`
+`health.safeMode.configDefaults`, portal banner, save confirmation and a stale-mode guard. Fault build: `fault crash-config on|off`. Host-tested (decision matrix,
+persistence incl. power loss, no file access). Not covered: a crash in the LittleFS mount or
+before "health record", a crash not caused by the files. **Not verified on hardware**
+(`hardware-test` test 34).
 
 ### ISS-043 · acquisition, modbus, mqtt, web · high · fixed (`fix/iss-043-stale-values`)
 **Library tasks are not watched; stale values stay valid.** The eModbus worker, the esp-mqtt
@@ -513,6 +524,9 @@ once and the upload marks the reboot pending.
 Also: `navigate()` (`portal/src/utils/router.js`) refills a page from the loaded configuration on
 every visit, so unsaved edits are lost when the user switches pages and comes back.
 
+Also (found with ISS-042): if `GET /api/config` fails when the page loads, the forms stay empty
+and Save is still possible; a successful tag upload does not call `markRebootPending()`, so a
+poll can briefly show the "reload the page" banner before the page reloads.
 ### ISS-046 · system, modbus, acquisition · low · open
 Hot-path logging and leftovers found during ISS-005.
 - Log floods: `system_service_read_request` (`src/system_service.cpp`) WARNs "Unknown system
