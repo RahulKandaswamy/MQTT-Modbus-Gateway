@@ -63,9 +63,11 @@ Tag: `git tag -a vX.Y.Z -m "vX.Y.Z: <one-line summary>"`.
 
 ## 5. GitHub Release
 
-Attach the CI `firmware` job artifacts from the tagged commit, renamed with the version
+Never attach `firmware.bin`: it contains the hotspot key and the repo is public (ADR 0020). The
+CI binaries use a throwaway key and are not for units. Build the tagged commit locally with the
+real key and give the owner these files to keep privately, renamed with the version
 (`mqtt-modbus-gateway-vX.Y.Z-firmware.bin`, `-bootloader.bin`, `-partitions.bin`,
-`-littlefs.bin`), plus SHA-256 sums. Body = the changelog section, plus a warning that
+`-littlefs.bin`), plus SHA-256 sums. GitHub Release body = the changelog section, plus a warning that
 `littlefs.bin` overwrites device configuration. Mark `-rc.N` releases as pre-release.
 `gh` is not installed on this machine; if it is still missing, give the user the steps for
 the GitHub web UI.

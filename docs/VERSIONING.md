@@ -125,7 +125,8 @@ Example: releasing **1.1.0** from `develop`.
    git push -u origin release/1.1
    git push origin v1.1.0-rc.1
    ```
-3. **Test on hardware.** Flash the CI binaries to test units. Fix problems directly on
+3. **Test on hardware.** Flash test units with a local build of the tag (real hotspot key,
+   section 7), not the CI binaries. Fix problems directly on
    `release/1.1` and tag `rc.2`, `rc.3`, … as needed.
 4. **Finalise.** Set the version to `1.1.0`, finish the changelog, commit, then open a pull
    request `release/1.1` → `main` and merge it once CI is green.
@@ -189,7 +190,12 @@ can detect and migrate configuration written by an older major version.
 
 ## 7. Release artifacts
 
-Every GitHub Release attaches the files produced by the CI `firmware` job:
+Binaries for units are built locally from the tag, with the real hotspot key in
+`secrets/hotspot_key.txt` (ADR 0020). `firmware.bin` contains that key, so never attach it to a
+GitHub Release or upload it anywhere public; keep it with the key backup. The CI `firmware` job
+uses a random key per run: it only proves that the code builds, do not flash it on customer units.
+
+The files of a release:
 
 | File | Flash address | Contents |
 |---|---|---|
@@ -198,7 +204,7 @@ Every GitHub Release attaches the files produced by the CI `firmware` job:
 | `firmware.bin` | `0x10000` | Application firmware (also used for OTA updates) |
 | `littlefs.bin` | per partition table | Web portal and default configuration (**overwrites device config**) |
 
-Name attached files with the version, e.g. `mqtt-modbus-gateway-v1.1.0-firmware.bin`, so a
+Name the files with the version, e.g. `mqtt-modbus-gateway-v1.1.0-firmware.bin`, so a
 binary can always be traced back to its release.
 
 ## 8. Commit messages and changelog

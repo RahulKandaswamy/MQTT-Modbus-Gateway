@@ -44,6 +44,12 @@ jobs:
           key: pio-esp32s3-${{ hashFiles('platformio.ini') }}
       - name: Install PlatformIO
         run: pip install --upgrade platformio
+      # The build needs a hotspot key (ADR 0020). This repo is public and the binaries
+      # below can be downloaded, so CI uses a random key per run and never the real
+      # one: do not add it as a repository secret. Do not flash CI binaries on
+      # customer units; their hotspot password cannot be computed.
+      - name: Create a throwaway hotspot key
+        run: python scripts/new_hotspot_key.py
       - name: Build firmware
         run: pio run -e esp32-s3-relay-1ch
       - name: Build LittleFS image
