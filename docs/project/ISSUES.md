@@ -291,8 +291,8 @@ Done when: version injected at build time from `git describe` (ADR-0003); portal
 value from `/api/system`.
 
 ### ISS-027 · release · medium · open
-CI has no release job: on a `v*` tag, build, check tag == firmware version, and attach
-versioned binaries + SHA-256 to a GitHub Release (`docs/VERSIONING.md` §7). Not a firmware
+CI has no release job: on a `v*` tag, build, check tag == firmware version, and create the
+GitHub Release without `firmware.bin` (it holds the hotspot key, `docs/VERSIONING.md` §7). Not a firmware
 module: done in the main session.
 
 ### ISS-028 · acquisition · low · open

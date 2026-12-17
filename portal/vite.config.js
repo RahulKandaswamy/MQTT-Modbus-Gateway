@@ -14,6 +14,20 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 //   PowerShell:  $env:GATEWAY_URL="http://192.168.1.50"; npm run dev
 const gatewayUrl = process.env.GATEWAY_URL || 'http://192.168.4.1';
 
+// Sources checked out with CRLF (Windows) would otherwise leave CR bytes in the
+// page, and CI's clean LF build would call the committed file stale.
+const lfOutput = {
+  name: 'lf-output',
+  enforce: 'post',
+  generateBundle(_options, bundle) {
+    for (const file of Object.values(bundle)) {
+      if (file.type === 'asset' && file.fileName.endsWith('.html')) {
+        file.source = String(file.source).replace(/\r/g, '');
+      }
+    }
+  },
+};
+
 export default defineConfig({
   build: {
     outDir: 'build',
@@ -28,6 +42,7 @@ export default defineConfig({
     },
   },
   plugins: [
-    viteSingleFile()
+    viteSingleFile(),
+    lfOutput,
   ]
 });
