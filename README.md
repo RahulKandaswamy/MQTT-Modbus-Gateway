@@ -1,19 +1,90 @@
 # MQTT-Modbus IoT Gateway
 
-Firmware for an ESP32-S3 industrial gateway that polls **Modbus RTU** devices over RS485,
-publishes tag values to an **MQTT** broker, accepts write commands over MQTT, and is
-configured through a built-in **web portal**.
+[![CI](https://github.com/RahulKandaswamy/MQTT-Modbus-Gateway/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/RahulKandaswamy/MQTT-Modbus-Gateway/actions/workflows/ci.yml)
 
+Firmware for an ESP32-S3 industrial gateway. It connects **Modbus RTU** devices on an RS485 bus
+to an **MQTT** broker: it polls the devices, publishes their values, and writes commands
+received over MQTT back to them. It is configured in the browser, through a web portal built
+into the firmware.
+
+The design goal is a unit that runs unattended for months and recovers from faults without
+anyone connecting a USB cable.
+
+**Built with:** C++ · ESP32-S3 (Arduino on ESP-IDF) · FreeRTOS · PlatformIO · eModbus ·
+vanilla JS + Vite · Unity tests · GitHub Actions
+
+**Status:** in development, working towards 0.2.0 on the `develop` branch. Unit tests and
+firmware builds run in CI; testing on real hardware is still in progress
+([status](docs/project/STATUS.md), [known issues](docs/project/ISSUES.md)).
+
+## How it works
+
+```mermaid
+flowchart LR
+  slaves["Modbus RTU devices"]
+  broker["MQTT broker"]
+  browser["Browser"]
+
+  subgraph gateway["Gateway (ESP32-S3)"]
+    acq["acquisition<br/>periodic scan"]
+    disp["protocol_dispatcher<br/>request queue"]
+    mb["modbus_service"]
+    store[("tag_runtime<br/>latest values")]
+    pub["publisher"]
+    sub["subscriber<br/>checks commands"]
+    mqtt["mqtt_service"]
+    web["web portal<br/>+ REST API"]
+    cfg[("LittleFS<br/>configuration")]
+  end
+
+  acq -- read --> disp
+  sub -- write --> disp
+  disp --> mb
+  mb <-- RS485 --> slaves
+  mb -- values --> store
+  store --> pub --> mqtt
+  mqtt -- commands --> sub
+  mqtt <--> broker
+  web <--> cfg
+  web <-- HTTP --> browser
 ```
-RS485 Modbus RTU slaves
-   ↑ read / ↓ write
-modbus_service ← protocol_dispatcher ← acquisition   (periodic scan of all readable tags)
-       │                              ← subscriber    (MQTT command → Modbus write)
-       ↓
-  tag_runtime (latest value of every tag)
-       ├→ publisher → mqtt_service → broker
-       └→ web_server (REST API) ← portal (single-file SPA served from LittleFS)
-```
+
+A **supervisor** task starts and stops the MQTT services as the network and broker come and go,
+and a **monitor** checks that every service task is still making progress.
+
+## Built for reliability
+
+| What goes wrong | What the gateway does | Design |
+|---|---|---|
+| A task hangs | A watchdog per task restarts the gateway and records which task it was | [ADR 0012](docs/decisions/0012-watchdog-reset-record-safe-mode.md) |
+| It keeps crashing | After 3 crashes in a row it boots in safe mode with the portal available; if it crashes there too, on built-in defaults | [ADR 0022](docs/decisions/0022-defaults-boot-after-crashes-in-safe-mode.md) |
+| Power fails during a save | Configuration files are swapped in atomically and the last good copy is kept | [ADR 0008](docs/decisions/0008-configuration-persistence.md) |
+| A network event is lost | The supervisor reads the real link state every second, so events only speed it up | [ADR 0018](docs/decisions/0018-link-facts-from-module-getters.md) |
+| A Modbus device stops answering | Health is tracked per device; the last value is held for a limited time, then expires | [ADR 0015](docs/decisions/0015-modbus-health-per-slave.md), [0016](docs/decisions/0016-hold-last-value-on-temporary-failures.md) |
+| An old command arrives after a reconnect | Retained and queued commands are ignored by default, so equipment never acts on a stale command | [ADR 0019](docs/decisions/0019-old-commands-ignored-after-reconnect.md) |
+| A command value is wrong | Wrong types and out-of-range values are rejected, never wrapped or cut off | [ADR 0019](docs/decisions/0019-old-commands-ignored-after-reconnect.md) |
+
+## Testing
+
+- **Unit tests on the PC:** decision logic (Modbus decoding, state machines, config parsing,
+  command checks, crash handling) is kept free of hardware code, so 1,400+ tests run without
+  a board: `pio test -e native`.
+- **CI** runs the tests, builds the firmware and checks the portal build on every push to
+  `develop`.
+- **Hardware:** a separate fault-injection firmware hangs tasks, crashes boots and drops events on
+  purpose, to check recovery on a real board
+  ([checklist](.claude/skills/hardware-test/SKILL.md)).
+
+## Where to look first
+
+- [docs/architecture/event-handling.md](docs/architecture/event-handling.md): how the gateway
+  reacts when Wi-Fi or the broker comes and goes, step by step
+- [docs/decisions/](docs/decisions/README.md): the design decisions and the reasons behind them
+- [src/system_supervisor_plan.cpp](src/system_supervisor_plan.cpp) and
+  [src/wifi_fsm.cpp](src/wifi_fsm.cpp): decision logic without hardware code
+- [CHANGELOG.md](CHANGELOG.md): what changed since v0.1.0
+
+The rest of this file is the reference: hardware, building, configuration and the REST API.
 
 ## Hardware
 
